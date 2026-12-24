@@ -4,9 +4,11 @@ import com.google.gson.JsonParser
 import com.veyo.nav.domain.model.AccessPoint
 import com.veyo.nav.domain.model.AccessPointType
 import com.veyo.nav.domain.model.BoundingBox
+import com.veyo.nav.domain.model.CoordinateParser
 import com.veyo.nav.domain.model.GeoPoint
 import com.veyo.nav.domain.model.Poi
 import com.veyo.nav.domain.model.PoiCategory
+import com.veyo.nav.domain.model.RouteGeometry
 import com.veyo.nav.domain.model.VehicleProfile
 import com.veyo.nav.domain.port.IPoiRepository
 import kotlinx.coroutines.Dispatchers
@@ -81,23 +83,129 @@ class TomTomSearchPoiRepository(
     ): List<Poi> {
         val key = apiKeyProvider()?.trim().orEmpty()
         val trimmed = query.trim()
-        if (key.isBlank() || trimmed.length < 2) {
+
+        // 1. Direct lat/lon coordinate input (works instantly even offline; enriched with address if online)
+        val parsedCoord = CoordinateParser.parse(trimmed)
+        if (parsedCoord != null) {
+            val resolvedAddr = if (key.isNotBlank()) {
+                TomTomReverseGeocoder(apiKeyProvider).reverseGeocode(parsedCoord)
+            } else {
+                null
+            }
+            val label = if (resolvedAddr != null) {
+                "$resolvedAddr (${String.format(Locale.US, "%.5f, %.5f", parsedCoord.latitude, parsedCoord.longitude)})"
+            } else {
+                String.format(Locale.US, "Coordinates: %.5f, %.5f", parsedCoord.latitude, parsedCoord.longitude)
+            }
+            return listOf(
+                Poi(
+                    id = "coord-${parsedCoord.latitude}-${parsedCoord.longitude}",
+                    name = label,
+                    category = PoiCategory.CITY_CENTER,
+                    centroid = parsedCoord,
+                ),
+            )
+        }
+
+        if (key.isBlank()) {
+            return fallback.search(query, bounds, categories)
+        }
+
+        // Empty query + selected POI category => TomTom nearby categorySearch within bounds radius!
+        if (trimmed.length < 2) {
+            if (categories.size == 1) {
+                val cat = categories.first()
+                val tomTomNearby = queryTomTomCategorySearch(key, cat, bounds)
+                val localHits = fallback.search(query, bounds, categories)
+                if (tomTomNearby.isEmpty()) return localHits
+                val merged = LinkedHashMap<String, Poi>()
+                tomTomNearby.forEach { merged[it.id] = it }
+                localHits.forEach { poi ->
+                    val dup = merged.values.any { existing ->
+                        RouteGeometry.distanceMeters(existing.centroid, poi.centroid) < 120.0
+                    }
+                    if (!dup) merged[poi.id] = poi
+                }
+                return merged.values.toList()
+            }
             return fallback.search(query, bounds, categories)
         }
 
         val tomTomHits = queryTomTomSearch(key, trimmed, bounds, categories)
-        if (tomTomHits.isEmpty()) {
-            return fallback.search(query, bounds, categories)
-        }
-        val localHits = fallback.search(query, bounds, categories)
+        val openHits = fallback.search(query, bounds, categories)
+        if (tomTomHits.isEmpty()) return openHits
+
         val merged = LinkedHashMap<String, Poi>()
         tomTomHits.forEach { merged[it.id] = it }
-        localHits.forEach { merged.putIfAbsent(it.id, it) }
+        openHits.forEach { poi ->
+            val duplicate = merged.values.any { existing ->
+                existing.name.equals(poi.name, ignoreCase = true) ||
+                    RouteGeometry.distanceMeters(existing.centroid, poi.centroid) < 120.0
+            }
+            if (!duplicate) {
+                merged[poi.id] = poi
+            }
+        }
         return merged.values.toList()
     }
 
     override suspend fun resolveAccessPoint(poi: Poi, vehicleProfile: VehicleProfile): AccessPoint? =
         fallback.resolveAccessPoint(poi, vehicleProfile)
+
+    private suspend fun queryTomTomCategorySearch(
+        apiKey: String,
+        category: PoiCategory,
+        bounds: BoundingBox,
+    ): List<Poi> = withContext(Dispatchers.IO) {
+        val centerLat = (bounds.southWest.latitude + bounds.northEast.latitude) * 0.5
+        val centerLon = (bounds.southWest.longitude + bounds.northEast.longitude) * 0.5
+        val radiusMeters = (
+            RouteGeometry.distanceMeters(
+                GeoPoint(centerLat, centerLon),
+                bounds.northEast,
+            )
+            ).toInt().coerceIn(2_000, 100_000)
+
+        val categoryQuery = when (category) {
+            PoiCategory.FUEL -> "petrol station"
+            PoiCategory.PARKING -> "parking"
+            PoiCategory.CAMPING -> "camping ground"
+            PoiCategory.REST_AREA -> "rest area"
+            PoiCategory.RESTAURANT -> "restaurant"
+            PoiCategory.EV_CHARGING -> "electric vehicle station"
+            PoiCategory.CITY_CENTER -> "city center"
+        }
+        val encodedCat = URLEncoder.encode(categoryQuery, "UTF-8")
+        val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
+        val url = URL(
+            String.format(
+                Locale.US,
+                "https://api.tomtom.com/search/2/categorySearch/%s.json?key=%s&lat=%.5f&lon=%.5f&radius=%d&limit=15&language=en-GB",
+                encodedCat,
+                encodedKey,
+                centerLat,
+                centerLon,
+                radiusMeters,
+            ),
+        )
+
+        runCatching {
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 4_000
+                readTimeout = 5_000
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("User-Agent", "VeyoNav/0.0.6")
+            }
+            try {
+                if (conn.responseCode !in 200..299) return@runCatching emptyList()
+                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                parseSearchResponse(body, setOf(category))
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrElse { emptyList() }
+    }
 
     private suspend fun queryTomTomSearch(
         apiKey: String,
@@ -112,7 +220,7 @@ class TomTomSearchPoiRepository(
         val url = URL(
             String.format(
                 Locale.US,
-                "https://api.tomtom.com/search/2/search/%s.json?key=%s&lat=%.5f&lon=%.5f&limit=10&language=en-GB",
+                "https://api.tomtom.com/search/2/search/%s.json?key=%s&lat=%.5f&lon=%.5f&limit=10&typeahead=true&language=en-GB",
                 encodedQuery,
                 encodedKey,
                 centerLat,

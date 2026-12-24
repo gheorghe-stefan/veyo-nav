@@ -5,6 +5,7 @@ import com.veyo.nav.domain.model.AccessPoint
 import com.veyo.nav.domain.model.AccessPointResolver
 import com.veyo.nav.domain.model.AccessPointType
 import com.veyo.nav.domain.model.BoundingBox
+import com.veyo.nav.domain.model.CoordinateParser
 import com.veyo.nav.domain.model.GeoPoint
 import com.veyo.nav.domain.model.Poi
 import com.veyo.nav.domain.model.PoiCategory
@@ -230,6 +231,20 @@ class HybridPoiRepository(
         categories: Set<PoiCategory>,
     ): List<Poi> {
         val normalized = query.trim()
+
+        // Direct lat/lon coordinate entry works 100% offline
+        val coord = CoordinateParser.parse(normalized)
+        if (coord != null) {
+            return listOf(
+                Poi(
+                    id = "coord-${coord.latitude}-${coord.longitude}",
+                    name = String.format(java.util.Locale.US, "Coordinates: %.5f, %.5f", coord.latitude, coord.longitude),
+                    category = PoiCategory.CITY_CENTER,
+                    centroid = coord,
+                ),
+            )
+        }
+
         val center = GeoPoint(
             latitude = (bounds.southWest.latitude + bounds.northEast.latitude) / 2.0,
             longitude = (bounds.southWest.longitude + bounds.northEast.longitude) / 2.0,
@@ -249,8 +264,13 @@ class HybridPoiRepository(
             return localMatches
         }
 
-        val onlineMatches = runCatching { queryNominatim(normalized, bounds, categories) }
+        val nominatimMatches = runCatching { queryNominatim(normalized, bounds, categories) }
             .getOrElse { emptyList() }
+        val onlineMatches = if (nominatimMatches.isNotEmpty()) {
+            nominatimMatches
+        } else {
+            runCatching { queryPhoton(normalized, center, categories) }.getOrElse { emptyList() }
+        }
 
         val merged = LinkedHashMap<String, Poi>()
         localMatches.forEach { merged[it.id] = it }
@@ -299,15 +319,79 @@ class HybridPoiRepository(
                 val obj = elem.asJsonObject
                 val lat = obj.get("lat")?.asString?.toDoubleOrNull() ?: continue
                 val lon = obj.get("lon")?.asString?.toDoubleOrNull() ?: continue
-                val displayName = obj.get("name")?.asString?.takeIf { it.isNotBlank() }
-                    ?: obj.get("display_name")?.asString?.substringBefore(",")
-                    ?: continue
+                val fullDisplay = obj.get("display_name")?.asString?.trim().orEmpty()
+                val displayName = if (fullDisplay.isNotBlank()) {
+                    fullDisplay.split(",").map { it.trim() }.filter { it.isNotBlank() }.take(3).joinToString(", ")
+                } else {
+                    obj.get("name")?.asString?.takeIf { it.isNotBlank() } ?: continue
+                }
                 val osmType = obj.get("type")?.asString.orEmpty().lowercase()
                 val category = inferCategory(osmType, categories)
                 if (categories.isNotEmpty() && category !in categories) continue
                 results += Poi(
                     id = "osm-${obj.get("place_id")?.asString ?: "$lat-$lon"}",
                     name = displayName,
+                    category = category,
+                    centroid = GeoPoint(lat, lon),
+                )
+            }
+            results
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private suspend fun queryPhoton(
+        query: String,
+        center: GeoPoint,
+        categories: Set<PoiCategory>,
+    ): List<Poi> = withContext(Dispatchers.IO) {
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        val url = URL(
+            String.format(
+                java.util.Locale.US,
+                "https://photon.komoot.io/api/?q=%s&lat=%.5f&lon=%.5f&limit=8",
+                encoded,
+                center.latitude,
+                center.longitude,
+            ),
+        )
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = connectTimeoutMs
+            readTimeout = readTimeoutMs
+            setRequestProperty("User-Agent", "VeyoNav/0.0.6 (Android)")
+            setRequestProperty("Accept", "application/json")
+        }
+        try {
+            if (conn.responseCode !in 200..299) return@withContext emptyList()
+            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val features = JsonParser.parseString(body).asJsonObject.getAsJsonArray("features")
+                ?: return@withContext emptyList()
+            val results = mutableListOf<Poi>()
+            for (elem in features) {
+                val obj = elem.asJsonObject
+                val coords = obj.getAsJsonObject("geometry")?.getAsJsonArray("coordinates") ?: continue
+                if (coords.size() < 2) continue
+                val lon = coords[0].asDouble
+                val lat = coords[1].asDouble
+                val props = obj.getAsJsonObject("properties") ?: continue
+                val parts = listOfNotNull(
+                    props.get("name")?.takeIf { !it.isJsonNull }?.asString,
+                    props.get("street")?.takeIf { !it.isJsonNull }?.asString?.let { st ->
+                        val hn = props.get("housenumber")?.takeIf { !it.isJsonNull }?.asString
+                        if (hn != null) "$st $hn" else st
+                    },
+                    props.get("city")?.takeIf { !it.isJsonNull }?.asString,
+                    props.get("country")?.takeIf { !it.isJsonNull }?.asString,
+                ).distinct()
+                val label = parts.joinToString(", ").takeIf { it.isNotBlank() } ?: continue
+                val osmVal = props.get("osm_value")?.takeIf { !it.isJsonNull }?.asString.orEmpty().lowercase()
+                val category = inferCategory(osmVal, categories)
+                if (categories.isNotEmpty() && category !in categories) continue
+                results += Poi(
+                    id = "photon-${props.get("osm_id")?.asString ?: "$lat-$lon"}",
+                    name = label,
                     category = category,
                     centroid = GeoPoint(lat, lon),
                 )

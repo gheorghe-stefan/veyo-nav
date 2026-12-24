@@ -196,6 +196,7 @@ class CorridorTimelineBuilder {
         items: Iterable<CorridorTimelineItem>,
         enabledTypes: Set<CorridorItemType> = CorridorItemType.entries.toSet(),
         currentVisibleCount: Int,
+        currentHorizonMeters: Double = 5_000.0,
         minHorizonMeters: Double = 5_000.0,
     ): Double {
         val maxOffset = (totalRouteLengthMeters - currentRouteDistanceMeters - minHorizonMeters)
@@ -203,6 +204,7 @@ class CorridorTimelineBuilder {
         if (maxOffset <= 0.0) return 0.0
 
         val currentWindowStart = currentRouteDistanceMeters + currentScrollOffsetMeters
+        val visibleEnd = currentWindowStart + currentHorizonMeters.coerceAtLeast(minHorizonMeters)
         val enabledSorted = items
             .asSequence()
             .filter { it.type in enabledTypes }
@@ -211,19 +213,20 @@ class CorridorTimelineBuilder {
 
         if (deltaMeters > 0.0) {
             val multiplier = when {
-                currentVisibleCount == 0 -> 6.0
-                currentVisibleCount == 1 -> 3.0
+                currentVisibleCount == 0 -> 5.0
+                currentVisibleCount == 1 -> 2.2
                 else -> 1.0
             }
             val boosted = deltaMeters * multiplier
             var nextOffset = currentScrollOffsetMeters + boosted
 
-            // Brake cleanly as the next unseen event ahead enters the window so we never fly past it
+            // Only brake for UNSEEN events strictly beyond the current visible window so visible
+            // events can always be scrolled past cleanly all the way to the finish flag.
             if (multiplier > 1.0) {
-                val nextAhead = enabledSorted.firstOrNull { it.routeDistanceMeters > currentWindowStart + minHorizonMeters }
-                if (nextAhead != null) {
-                    val arrivalOffset = (nextAhead.routeDistanceMeters - currentRouteDistanceMeters - minHorizonMeters * 0.85)
-                        .coerceAtLeast(currentScrollOffsetMeters)
+                val nextUnseen = enabledSorted.firstOrNull { it.routeDistanceMeters > visibleEnd }
+                if (nextUnseen != null) {
+                    val arrivalOffset = (nextUnseen.routeDistanceMeters - currentRouteDistanceMeters - minHorizonMeters * 0.85)
+                        .coerceAtLeast(currentScrollOffsetMeters + deltaMeters)
                     if (nextOffset > arrivalOffset) {
                         nextOffset = arrivalOffset
                     }
@@ -231,7 +234,7 @@ class CorridorTimelineBuilder {
             }
             return nextOffset.coerceIn(0.0, maxOffset)
         } else if (deltaMeters < 0.0) {
-            val multiplier = if (currentVisibleCount == 0) 4.0 else 1.0
+            val multiplier = if (currentVisibleCount == 0) 3.5 else 1.0
             return (currentScrollOffsetMeters + deltaMeters * multiplier).coerceIn(0.0, maxOffset)
         }
         return currentScrollOffsetMeters.coerceIn(0.0, maxOffset)

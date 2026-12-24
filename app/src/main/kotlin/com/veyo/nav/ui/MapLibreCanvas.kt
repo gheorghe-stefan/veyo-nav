@@ -29,6 +29,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.veyo.nav.domain.model.BoundingBox
+import com.veyo.nav.domain.model.CameraMode
 import com.veyo.nav.domain.model.CorridorItemType
 import com.veyo.nav.domain.model.CorridorTimelineItem
 import com.veyo.nav.domain.model.GeoPoint
@@ -88,6 +89,10 @@ private const val SELECTED_EVENT_SOURCE_ID = "veyo-selected-event-source"
 private const val SELECTED_EVENT_HALO_LAYER_ID = "veyo-selected-event-halo-layer"
 private const val SELECTED_EVENT_DOT_LAYER_ID = "veyo-selected-event-dot-layer"
 private const val SELECTED_EVENT_LABEL_LAYER_ID = "veyo-selected-event-label-layer"
+private const val SEARCH_PREVIEW_SOURCE_ID = "veyo-search-preview-source"
+private const val SEARCH_PREVIEW_HALO_LAYER_ID = "veyo-search-preview-halo-layer"
+private const val SEARCH_PREVIEW_DOT_LAYER_ID = "veyo-search-preview-dot-layer"
+private const val SEARCH_PREVIEW_LABEL_LAYER_ID = "veyo-search-preview-label-layer"
 private const val PINS_SOURCE_ID = "veyo-pins-source"
 private const val ORIGIN_LAYER_ID = "veyo-origin-layer"
 private const val WAYPOINT_LAYER_ID = "veyo-waypoint-layer"
@@ -134,16 +139,20 @@ fun MapLibreCanvas(
     panPois: List<Poi>,
     selectedCorridorItem: CorridorTimelineItem?,
     selectedMapIncident: TrafficIncident? = null,
+    previewedSearchPoi: Poi? = null,
     vehiclePosition: GeoPoint,
     vehicleBearingDegrees: Double,
     positionSource: PositionSource,
     isActivelyNavigating: Boolean,
     isCameraFollowing: Boolean,
+    cameraMode: CameraMode = CameraMode.TWO_D,
+    cameraModeToggleRequestId: Long = 0L,
     cameraCenterRequestId: Long,
     cameraFocusPoint: GeoPoint? = null,
     cameraFocusBounds: List<GeoPoint> = emptyList(),
     cameraFocusRequestId: Long = 0L,
     onMapClick: (GeoPoint) -> Unit,
+    onSearchPoiPinClick: () -> Unit = {},
     onTrafficIncidentClick: (String) -> Unit = {},
     onViewportIdle: (BoundingBox, Double) -> Unit = { _, _ -> },
     onUserPannedMap: () -> Unit,
@@ -163,6 +172,7 @@ fun MapLibreCanvas(
     val naviRightPaddingPx = with(density) { (if (isLandscape) 295.dp else 0.dp).toPx().toDouble() }
 
     val latestOnMapClick by rememberUpdatedState(onMapClick)
+    val latestOnSearchPoiPinClick by rememberUpdatedState(onSearchPoiPinClick)
     val latestOnTrafficIncidentClick by rememberUpdatedState(onTrafficIncidentClick)
     val latestOnViewportIdle by rememberUpdatedState(onViewportIdle)
     val latestOnUserPannedMap by rememberUpdatedState(onUserPannedMap)
@@ -215,6 +225,7 @@ fun MapLibreCanvas(
                 panPois = panPois,
                 selectedCorridorItem = selectedCorridorItem,
                 selectedMapIncident = selectedMapIncident,
+                previewedSearchPoi = previewedSearchPoi,
                 vehiclePosition = vehiclePosition,
                 vehicleBearingDegrees = vehicleBearingDegrees,
                 positionSource = positionSource,
@@ -242,6 +253,7 @@ fun MapLibreCanvas(
         panPois,
         selectedCorridorItem,
         selectedMapIncident,
+        previewedSearchPoi,
         vehiclePosition,
         vehicleBearingDegrees,
         positionSource,
@@ -265,6 +277,7 @@ fun MapLibreCanvas(
             panPois = panPois,
             selectedCorridorItem = selectedCorridorItem,
             selectedMapIncident = selectedMapIncident,
+            previewedSearchPoi = previewedSearchPoi,
             vehiclePosition = vehiclePosition,
             vehicleBearingDegrees = vehicleBearingDegrees,
             positionSource = positionSource,
@@ -284,25 +297,28 @@ fun MapLibreCanvas(
         }
     }
 
-    // Smooth lower-third 3D heading-up navigation camera while moving & following
+    // Smooth lower-third 3D (or flat 2D) heading-up navigation camera while moving & following
     LaunchedEffect(
         mapLibreMap,
         vehiclePosition,
         vehicleBearingDegrees,
         isActivelyNavigating,
         isCameraFollowing,
+        cameraMode,
         isLandscape,
     ) {
         if (!isActivelyNavigating || !isCameraFollowing) return@LaunchedEffect
         val map = mapLibreMap ?: return@LaunchedEffect
+        val tiltDeg = if (cameraMode == CameraMode.THREE_D) 60.0 else 0.0
+        val topPad = if (cameraMode == CameraMode.THREE_D) naviHorizonPaddingPx else 0.0
         map.easeCamera(
             CameraUpdateFactory.newCameraPosition(
                 CameraPosition.Builder()
                     .target(LatLng(vehiclePosition.latitude, vehiclePosition.longitude))
                     .bearing(vehicleBearingDegrees)
-                    .tilt(60.0)
-                    .zoom(16.5)
-                    .padding(0.0, naviHorizonPaddingPx, naviRightPaddingPx, 0.0)
+                    .tilt(tiltDeg)
+                    .zoom(if (cameraMode == CameraMode.THREE_D) 16.5 else 15.5)
+                    .padding(0.0, topPad, naviRightPaddingPx, 0.0)
                     .build(),
             ),
             200,
@@ -310,23 +326,23 @@ fun MapLibreCanvas(
         )
     }
 
-    // Flatten back to 2D overhead when idle or manually panning
-    LaunchedEffect(mapLibreMap, isActivelyNavigating, isCameraFollowing) {
+    // Explicit 2D / 3D toggle button press (works in idle, route preview, panning, AND navigation!)
+    LaunchedEffect(mapLibreMap, cameraModeToggleRequestId) {
+        if (cameraModeToggleRequestId == 0L) return@LaunchedEffect
         val map = mapLibreMap ?: return@LaunchedEffect
-        if (!isActivelyNavigating || !isCameraFollowing) {
-            if (map.cameraPosition.tilt > 1.0) {
-                map.animateCamera(
-                    CameraUpdateFactory.newCameraPosition(
-                        CameraPosition.Builder(map.cameraPosition)
-                            .tilt(0.0)
-                            .bearing(0.0)
-                            .padding(0.0, 0.0, naviRightPaddingPx, 0.0)
-                            .build(),
-                    ),
-                    350,
-                )
-            }
+        val cur = map.cameraPosition
+        val updated = if (cameraMode == CameraMode.THREE_D) {
+            CameraPosition.Builder(cur)
+                .tilt(58.0)
+                .zoom(cur.zoom.coerceAtLeast(14.0))
+                .build()
+        } else {
+            CameraPosition.Builder(cur)
+                .tilt(0.0)
+                .bearing(0.0)
+                .build()
         }
+        map.animateCamera(CameraUpdateFactory.newCameraPosition(updated), 380)
     }
 
     // Focus camera on a tapped Route Overview / TomTom Route Bar event or highlighted stretch (2D overhead view)
@@ -384,15 +400,15 @@ fun MapLibreCanvas(
             .target(LatLng(vehiclePosition.latitude, vehiclePosition.longitude))
         if (isActivelyNavigating) {
             builder
-                .tilt(60.0)
+                .tilt(if (cameraMode == CameraMode.THREE_D) 60.0 else 0.0)
                 .bearing(vehicleBearingDegrees)
-                .zoom(16.5)
-                .padding(0.0, naviHorizonPaddingPx, naviRightPaddingPx, 0.0)
+                .zoom(if (cameraMode == CameraMode.THREE_D) 16.5 else 15.5)
+                .padding(0.0, if (cameraMode == CameraMode.THREE_D) naviHorizonPaddingPx else 0.0, naviRightPaddingPx, 0.0)
         } else {
             builder
-                .tilt(0.0)
+                .tilt(if (cameraMode == CameraMode.THREE_D) 55.0 else 0.0)
                 .bearing(0.0)
-                .zoom(13.5)
+                .zoom(13.8)
                 .padding(0.0, 0.0, naviRightPaddingPx, 0.0)
         }
         map.animateCamera(CameraUpdateFactory.newCameraPosition(builder.build()), 450)
@@ -407,10 +423,19 @@ fun MapLibreCanvas(
             mapView.getMapAsync { map ->
                 map.uiSettings.apply {
                     isCompassEnabled = true
+                    isRotateGesturesEnabled = true
+                    isTiltGesturesEnabled = true
+                    isDisableRotateWhenScaling = false
+                    isIncreaseRotateThresholdWhenScaling = false
+                    isRotateVelocityAnimationEnabled = true
                     compassGravity = Gravity.TOP or Gravity.START
                     setCompassMargins(sideMarginPx, compassTopMarginPx, 0, 0)
                     setLogoMargins(sideMarginPx, 0, 0, bottomControlMarginPx)
                     setAttributionMargins(sideMarginPx, 0, 0, bottomControlMarginPx)
+                }
+                // Lower 2-finger rotation activation angle from stock 15.3° to 4.5° for effortless rotation
+                runCatching {
+                    map.gesturesManager.rotateGestureDetector.angleThreshold = 4.5f
                 }
                 map.cameraPosition = CameraPosition.Builder()
                     .target(LatLng(vehiclePosition.latitude, vehiclePosition.longitude))
@@ -443,6 +468,18 @@ fun MapLibreCanvas(
                         screenPt.x + incidentHitRadiusPx,
                         screenPt.y + incidentHitRadiusPx,
                     )
+                    val hitSearchPreview = runCatching {
+                        map.queryRenderedFeatures(
+                            hitBox,
+                            SEARCH_PREVIEW_DOT_LAYER_ID,
+                            SEARCH_PREVIEW_HALO_LAYER_ID,
+                            SEARCH_PREVIEW_LABEL_LAYER_ID,
+                        ).isNotEmpty()
+                    }.getOrDefault(false)
+                    if (hitSearchPreview) {
+                        latestOnSearchPoiPinClick()
+                        return@addOnMapClickListener true
+                    }
                     val hitIncidentId = runCatching {
                         map.queryRenderedFeatures(hitBox, TRAFFIC_BADGE_LAYER_ID, TRAFFIC_LINE_LAYER_ID)
                             .firstOrNull { it.hasProperty("incidentId") }
@@ -869,6 +906,43 @@ private fun ensureOverlayLayers(style: Style) {
         )
     }
 
+    // Clickable search-result preview pin + label (tapping it opens the standard Route-there menu)
+    if (style.getSource(SEARCH_PREVIEW_SOURCE_ID) == null) {
+        style.addSource(GeoJsonSource(SEARCH_PREVIEW_SOURCE_ID))
+    }
+    if (style.getLayer(SEARCH_PREVIEW_HALO_LAYER_ID) == null) {
+        style.addLayer(
+            CircleLayer(SEARCH_PREVIEW_HALO_LAYER_ID, SEARCH_PREVIEW_SOURCE_ID).withProperties(
+                PropertyFactory.circleColor(Color.parseColor("#0EA5E9")),
+                PropertyFactory.circleOpacity(0.30f),
+                PropertyFactory.circleRadius(22f),
+            ),
+        )
+    }
+    if (style.getLayer(SEARCH_PREVIEW_DOT_LAYER_ID) == null) {
+        style.addLayer(
+            CircleLayer(SEARCH_PREVIEW_DOT_LAYER_ID, SEARCH_PREVIEW_SOURCE_ID).withProperties(
+                PropertyFactory.circleColor(Color.parseColor("#0284C7")),
+                PropertyFactory.circleRadius(11f),
+                PropertyFactory.circleStrokeColor(Color.WHITE),
+                PropertyFactory.circleStrokeWidth(3f),
+            ),
+        )
+    }
+    if (style.getLayer(SEARCH_PREVIEW_LABEL_LAYER_ID) == null) {
+        style.addLayer(
+            SymbolLayer(SEARCH_PREVIEW_LABEL_LAYER_ID, SEARCH_PREVIEW_SOURCE_ID).withProperties(
+                PropertyFactory.textField(Expression.get("label")),
+                PropertyFactory.textSize(12.5f),
+                PropertyFactory.textOffset(arrayOf(0f, -1.9f)),
+                PropertyFactory.textColor(Color.WHITE),
+                PropertyFactory.textHaloColor(Color.parseColor("#0F172A")),
+                PropertyFactory.textHaloWidth(2.4f),
+                PropertyFactory.textAllowOverlap(true),
+            ),
+        )
+    }
+
     // Midpoint time & distance badges on Primary + Alternative routes during Route Planning mode
     if (style.getSource(ROUTE_LABELS_SOURCE_ID) == null) {
         style.addSource(GeoJsonSource(ROUTE_LABELS_SOURCE_ID))
@@ -918,6 +992,7 @@ private fun updateOverlays(
     panPois: List<Poi>,
     selectedCorridorItem: CorridorTimelineItem?,
     selectedMapIncident: TrafficIncident?,
+    previewedSearchPoi: Poi?,
     vehiclePosition: GeoPoint,
     vehicleBearingDegrees: Double,
     positionSource: PositionSource,
@@ -1161,6 +1236,18 @@ private fun updateOverlays(
             selStretchSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
             selSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
         }
+    }
+
+    // 6b. Previewed Search Result clickable pin + label
+    val searchPreviewSource = style.getSourceAs<GeoJsonSource>(SEARCH_PREVIEW_SOURCE_ID)
+    if (previewedSearchPoi != null) {
+        val pt = previewedSearchPoi.accessPoints.firstOrNull()?.location ?: previewedSearchPoi.centroid
+        val f = Feature.fromGeometry(Point.fromLngLat(pt.longitude, pt.latitude)).apply {
+            addStringProperty("label", "${previewedSearchPoi.name} (tap to route)")
+        }
+        searchPreviewSource?.setGeoJson(f)
+    } else {
+        searchPreviewSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
     }
 
     // 7. TomTom 3D directional arrow cursor

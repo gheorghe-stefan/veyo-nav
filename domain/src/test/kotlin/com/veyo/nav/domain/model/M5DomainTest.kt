@@ -165,7 +165,7 @@ class M5DomainTest {
             lengthMeters = 16_900.0,
         )
 
-        // Over an empty stretch, a 5 km scroll gesture accelerates 6x -> 30 km jump (never overshooting 90 km)
+        // Over an empty stretch, a 5 km scroll gesture accelerates 5x -> 25 km jump (never overshooting 90 km)
         val fastJump = builder.computeSmartScrollOffset(
             currentRouteDistanceMeters = 0.0,
             currentScrollOffsetMeters = 0.0,
@@ -173,20 +173,34 @@ class M5DomainTest {
             totalRouteLengthMeters = 150_000.0,
             items = listOf(farEvent),
             currentVisibleCount = 0,
+            currentHorizonMeters = 50_000.0,
         )
-        assertEquals(30_000.0, fastJump, 1e-6)
+        assertEquals(25_000.0, fastJump, 1e-6)
 
-        // When close to the far event, 6x boost brakes smoothly right before the event enters the window
+        // When approaching an unseen event beyond the visible window, 5x boost brakes cleanly right as it enters
         val braked = builder.computeSmartScrollOffset(
             currentRouteDistanceMeters = 0.0,
-            currentScrollOffsetMeters = 75_000.0,
+            currentScrollOffsetMeters = 70_000.0,
             deltaMeters = 10_000.0,
             totalRouteLengthMeters = 150_000.0,
             items = listOf(farEvent),
             currentVisibleCount = 0,
+            currentHorizonMeters = 15_000.0,
         )
         assertTrue(braked < farEvent.routeDistanceMeters)
         assertTrue(braked >= 85_000.0)
+
+        // When 1 event is ALREADY visible inside the window, scrolling continues smoothly past it to the finish!
+        val pastVisible = builder.computeSmartScrollOffset(
+            currentRouteDistanceMeters = 0.0,
+            currentScrollOffsetMeters = 80_000.0,
+            deltaMeters = 10_000.0,
+            totalRouteLengthMeters = 150_000.0,
+            items = listOf(farEvent),
+            currentVisibleCount = 1,
+            currentHorizonMeters = 70_000.0,
+        )
+        assertTrue(pastVisible > farEvent.routeDistanceMeters)
 
         // Over a dense section (>= 2 visible items), scroll stays precise 1x
         val precise = builder.computeSmartScrollOffset(
@@ -196,6 +210,7 @@ class M5DomainTest {
             totalRouteLengthMeters = 150_000.0,
             items = listOf(farEvent),
             currentVisibleCount = 3,
+            currentHorizonMeters = 30_000.0,
         )
         assertEquals(12_000.0, precise, 1e-6)
     }
@@ -238,5 +253,29 @@ class M5DomainTest {
         assertTrue(tunnelAware.maxAltitudeMeters <= 436.0)
         assertFalse(tunnelAware.hasSteepCamperGrade)
         assertTrue(tunnelAware.maxGradePercent < 1.0)
+    }
+
+    @Test
+    fun `coordinate parser accepts decimal lat lon formats and rejects invalid coordinates`() {
+        val comma = CoordinateParser.parse("47.5031, 9.7471")
+        assertNotNull(comma)
+        assertEquals(47.5031, comma!!.latitude, 1e-6)
+        assertEquals(9.7471, comma.longitude, 1e-6)
+
+        val space = CoordinateParser.parse("47.386051 9.517826")
+        assertNotNull(space)
+        assertEquals(47.386051, space!!.latitude, 1e-6)
+
+        val hemisphere = CoordinateParser.parse("46.8508°N, 9.5320°E")
+        assertNotNull(hemisphere)
+        assertEquals(46.8508, hemisphere!!.latitude, 1e-6)
+
+        val southernWest = CoordinateParser.parse("33.8688°S 70.6693°W")
+        assertNotNull(southernWest)
+        assertEquals(-33.8688, southernWest!!.latitude, 1e-6)
+        assertEquals(-70.6693, southernWest.longitude, 1e-6)
+
+        assertEquals(null, CoordinateParser.parse("95.0, 9.5"))
+        assertEquals(null, CoordinateParser.parse("Bahnhofstrasse 12, Zurich"))
     }
 }

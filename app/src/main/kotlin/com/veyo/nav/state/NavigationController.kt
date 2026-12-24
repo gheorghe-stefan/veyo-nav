@@ -4,6 +4,7 @@ import com.veyo.nav.data.corridor.EuropeanCorridorCatalog
 import com.veyo.nav.data.positioning.SimulatedPositioningEngine
 import com.veyo.nav.domain.model.AvoidedRouteSection
 import com.veyo.nav.domain.model.BoundingBox
+import com.veyo.nav.domain.model.CameraMode
 import com.veyo.nav.domain.model.CorridorEventProjector
 import com.veyo.nav.domain.model.CorridorItemType
 import com.veyo.nav.domain.model.CorridorLandmark
@@ -142,6 +143,8 @@ data class NavigationUiState(
     val styleFallbackIndex: Int = 0,
     val activePanel: NavPanel = NavPanel.NONE,
     val isCameraFollowing: Boolean = true,
+    val cameraMode: CameraMode = CameraMode.TWO_D,
+    val cameraModeToggleRequestId: Long = 0L,
     val cameraCenterRequestId: Long = 0L,
     val cameraFocusPoint: GeoPoint? = null,
     val cameraFocusBounds: List<GeoPoint> = emptyList(),
@@ -150,7 +153,9 @@ data class NavigationUiState(
     val statusBanner: String? = null,
     val searchQuery: String = "",
     val selectedPoiCategory: PoiCategory? = null,
+    val searchRadiusKm: Int = 20,
     val searchResults: List<Poi> = emptyList(),
+    val previewedSearchPoi: Poi? = null,
     val isSearching: Boolean = false,
     val offlinePacks: List<RegionPackStatus> = emptyList(),
     val isOriginCoveredOffline: Boolean = false,
@@ -559,7 +564,14 @@ class NavigationController(
         val state = _uiState.value
         val point = state.pendingMapTap ?: return
         val label = state.pendingMapTapLabel
-        _uiState.update { it.copy(pendingMapTap = null, pendingMapTapLabel = null, avoidedRouteSections = emptyList()) }
+        _uiState.update {
+            it.copy(
+                pendingMapTap = null,
+                pendingMapTapLabel = null,
+                previewedSearchPoi = null,
+                avoidedRouteSections = emptyList(),
+            )
+        }
         calculateRouteTo(
             destination = point,
             intermediateWaypoints = emptyList(),
@@ -618,19 +630,59 @@ class NavigationController(
         )
     }
 
+    /**
+     * Clicking a search result closes Search, drops a highlighted preview pin on the map,
+     * and re-centers the camera directly on it so the user can inspect it on the map first.
+     * Tapping that pin on the map then opens the usual Route-there / Add-stop menu.
+     */
     fun onPoiSelected(poi: Poi) {
+        scope.launch {
+            val profile = _uiState.value.vehicleProfile
+            val accessPoint = runCatching { poiRepository.resolveAccessPoint(poi, profile) }.getOrNull()
+            val target = accessPoint?.location ?: poi.centroid
+            _uiState.update {
+                it.copy(
+                    activePanel = NavPanel.NONE,
+                    previewedSearchPoi = poi,
+                    pendingMapTap = null,
+                    pendingMapTapLabel = null,
+                    selectedCorridorItem = null,
+                    selectedMapIncident = null,
+                    isCameraFollowing = false,
+                    cameraFocusPoint = target,
+                    cameraFocusBounds = emptyList(),
+                    cameraFocusRequestId = it.cameraFocusRequestId + 1L,
+                    statusBanner = "Tap pin on map to route to ${poi.name}",
+                )
+            }
+        }
+    }
+
+    /**
+     * Triggered when the user taps the previewed search result pin on the map:
+     * opens the standard Map Tap Action Menu (Route here, Set as start, Add stop, End here).
+     */
+    fun onPreviewedSearchPoiTapped() {
+        val poi = _uiState.value.previewedSearchPoi ?: return
         scope.launch {
             val profile = _uiState.value.vehicleProfile
             val accessPoint = runCatching { poiRepository.resolveAccessPoint(poi, profile) }.getOrNull()
             val arrival = accessPoint?.location ?: poi.centroid
             val apNote = accessPoint?.label?.let { " ($it)" }.orEmpty()
-            _uiState.update { it.copy(avoidedRouteSections = emptyList()) }
-            calculateRouteTo(
-                destination = arrival,
-                intermediateWaypoints = emptyList(),
-                label = "${poi.name}$apNote",
-            )
+            _uiState.update {
+                it.copy(
+                    pendingMapTap = arrival,
+                    pendingMapTapLabel = "${poi.name}$apNote",
+                    selectedCorridorItem = null,
+                    selectedMapIncident = null,
+                    statusBanner = null,
+                )
+            }
         }
+    }
+
+    fun closeActivePanel() {
+        _uiState.update { it.copy(activePanel = NavPanel.NONE) }
     }
 
     /**
@@ -1295,20 +1347,29 @@ class NavigationController(
         runPoiSearch(query = _uiState.value.searchQuery, category = next, debounceMs = 0L)
     }
 
+    fun onSearchRadiusSelected(radiusKm: Int) {
+        _uiState.update { it.copy(searchRadiusKm = radiusKm) }
+        runPoiSearch(query = _uiState.value.searchQuery, category = _uiState.value.selectedPoiCategory, debounceMs = 0L)
+    }
+
     private fun runPoiSearch(query: String, category: PoiCategory?, debounceMs: Long = 0L) {
         searchJob?.cancel()
         searchJob = scope.launch {
             if (debounceMs > 0L) delay(debounceMs)
             _uiState.update { it.copy(isSearching = true) }
             val center = _uiState.value.vehiclePosition
+            val radiusKm = _uiState.value.searchRadiusKm.toDouble().coerceIn(2.0, 150.0)
+            val latDelta = radiusKm / 111.32
+            val cosLat = kotlin.math.cos(Math.toRadians(center.latitude)).coerceAtLeast(0.2)
+            val lonDelta = radiusKm / (111.32 * cosLat)
             val bounds = BoundingBox(
                 southWest = GeoPoint(
-                    (center.latitude - 0.6).coerceIn(-89.0, 89.0),
-                    (center.longitude - 0.8).coerceIn(-179.0, 179.0),
+                    (center.latitude - latDelta).coerceIn(-89.0, 89.0),
+                    (center.longitude - lonDelta).coerceIn(-179.0, 179.0),
                 ),
                 northEast = GeoPoint(
-                    (center.latitude + 0.6).coerceIn(-89.0, 89.0),
-                    (center.longitude + 0.8).coerceIn(-179.0, 179.0),
+                    (center.latitude + latDelta).coerceIn(-89.0, 89.0),
+                    (center.longitude + lonDelta).coerceIn(-179.0, 179.0),
                 ),
             )
             val categories = category?.let { setOf(it) } ?: emptySet()
@@ -1420,6 +1481,7 @@ class NavigationController(
                 isLiveDrivingActive = true,
                 isDemoDriving = false,
                 isCameraFollowing = true,
+                cameraMode = CameraMode.THREE_D,
                 activePanel = NavPanel.NONE,
                 selectedCorridorItem = null,
                 selectedCorridorOpenedFromOverview = false,
@@ -1450,6 +1512,7 @@ class NavigationController(
                 isLiveDrivingActive = false,
                 activeInstruction = null,
                 isCameraFollowing = false,
+                cameraMode = CameraMode.TWO_D,
                 cameraFocusPoint = mid,
                 cameraFocusBounds = overviewBounds,
                 cameraFocusRequestId = it.cameraFocusRequestId + 1L,
@@ -1477,6 +1540,7 @@ class NavigationController(
                 it.copy(
                     isLiveDrivingActive = false,
                     isCameraFollowing = true,
+                    cameraMode = CameraMode.THREE_D,
                     activePanel = NavPanel.NONE,
                     selectedCorridorItem = null,
                     selectedCorridorOpenedFromOverview = false,
@@ -1653,6 +1717,7 @@ class NavigationController(
                 items = state.allCorridorItems,
                 enabledTypes = enabled,
                 currentVisibleCount = state.visibleCorridorItems.size,
+                currentHorizonMeters = state.corridorAdaptiveHorizonMeters,
             )
             val window = corridorBuilder.buildAdaptiveWindow(
                 currentRouteDistanceMeters = state.demoProgressMeters,
@@ -1758,6 +1823,20 @@ class NavigationController(
             MapThemeMode.NIGHT
         }
         setMapTheme(next)
+    }
+
+    fun toggleCameraMode() {
+        _uiState.update { state ->
+            val nextMode = if (state.cameraMode == CameraMode.THREE_D) {
+                CameraMode.TWO_D
+            } else {
+                CameraMode.THREE_D
+            }
+            state.copy(
+                cameraMode = nextMode,
+                cameraModeToggleRequestId = state.cameraModeToggleRequestId + 1L,
+            )
+        }
     }
 
     fun toggleTerrainHillshade() {
@@ -2018,6 +2097,7 @@ class NavigationController(
                 isCameraFollowing = true,
                 selectedCorridorItem = null,
                 selectedMapIncident = null,
+                previewedSearchPoi = null,
                 cameraCenterRequestId = it.cameraCenterRequestId + 1L,
             )
         }
