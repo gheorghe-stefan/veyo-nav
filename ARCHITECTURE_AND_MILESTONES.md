@@ -8,6 +8,8 @@
 - **Hybrid Open-Source Strategy:** Build the app shell, HUD, policy engine, guidance arbiter, corridor timeline, and POI-entrance resolver from scratch; integrate proven engines (MapLibre Native, Valhalla/pre-cut tiles, SQLite/R-tree) behind interfaces.
 - **Data-Driven Policies:** Vehicle dimensions/constraints and country tax rules (vignettes, tolls, tunnels, ferries) are data tables, never hardcoded flags.
 - **Empirical Tuning:** Phrasing, cost penalties, and dead-reckoning confidence are built to be tuned iteratively from real drives.
+- **Stability, Fallbacks & Crash Recovery:** Every external dependency (map provider, GPS, traffic, native core) has explicit fallback layers. Active navigation state (`NavigationSessionSnapshot`: active route, waypoints, vehicle profile, guidance state, map theme/provider) is persisted **atomically on every state transition** via `ISessionRepository` so that after any crash or OS process kill, Veyo automatically resumes the active route on restart without manual replanning while driving.
+- **Android Auto Ready:** All navigation, map, and route state lives in pure Kotlin state holders decoupled from Jetpack Compose / `Activity`, enabling a future `:car-app` (`androidx.car.app`) module using `NavigationTemplate` + `SurfaceCallback` without refactoring.
 
 ## 3. Target Tech Stack
 - **App / UI Layer:** Kotlin, Jetpack Compose, Coroutines/Flow.
@@ -29,7 +31,7 @@
 
 ## 5. Milestones
 - **M0 — Skeleton & Contracts:** Multi-module Gradle + CMake NDK setup, strict SOLID interfaces in `:domain`, JUnit5 test harness, CI-ready build.
-- **M1 — Open Map & Click-to-Route:** MapLibre 2D view, minimal icon bar (Route, Guidance, Traffic, Vehicle Profile, Settings), tap-to-set destination, mocked/pluggable A→B polyline + turn list.
+- **M1 — Open Map, Click-to-Route & Demo Drive:** MapLibre 2D view with `IMapStyleProvider` (Day/Night themes, MapTiler + OpenFreeMap fallback), minimal icon bar (Route, Guidance, Traffic, Vehicle Profile, Settings), tap-to-set destination, mocked/pluggable A→B polyline + turn list, atomic `ISessionRepository` crash-recovery persistence, **Demo Drive simulator** (`SimulatedPositioningEngine` playing along the route at segment speed limit with play/pause + speed multiplier), and **current speed / local speed limit HUD**.
 - **M2 — Offline Packs & Search:** Regional pack manager (downloadable chunks), offline/online POI search (campings, restaurants, parkings, city centers).
 - **M3 — Guidance & Tunnel Dead Reckoning:** `GuidanceArbiter` + TTS, synthetic GPS-dropout test harness, IMU/map-matched dead reckoning, off-route re-routing.
 - **M4 — Camper Profiles, Alternatives & Corridor Rail:** `VehicleProfile` + `JurisdictionRuleSet`, 1–2 alternatives, right-hand lookahead corridor timeline.
@@ -40,8 +42,11 @@
 - **Gemini Helium:** Fast single-module implementations, UI components, unit tests.
 - **Gemini Carbon:** Async audits, dead-reckoning/cost-matrix edge cases, unsticking complex bugs.
 
-## 7. Open Questions (Resolve Before M2/M4)
-- Offline storage budget on Pixel 8 Pro for Western Europe / DACH / Nordics / Balkans + DEM terrain.
-- Tile-baking pipeline location (local Linux/WSL script vs. small cloud VM/CI).
-- Exact toll/vignette default behavior (hard avoid vs. soft penalty vs. cost-delta warning).
-- Future Android Auto projection support.
+## 7. Resolved Decisions & Remaining Open Questions
+- **Map Provider Abstraction & Themes (Resolved):** Generic `IMapStyleProvider` supporting Day/Night/Auto themes and fallback chain: Offline `.pmtiles` packs (M2) → MapTiler (primary online, optional API key) → OpenFreeMap (free online fallback) → MapLibre local SQLite tile cache.
+- **Default Origin (Resolved):** Live Pixel 8 Pro GPS with fallback to `47.386051, 9.517826` (St. Gallen Rhine Valley).
+- **Offline Storage Budget (Resolved):** ~50 GB available on Pixel 8 Pro (sufficient for full-Europe offline `.pmtiles`, Valhalla routing tiles, 30m DEM terrain, and POI/AccessPoint DB).
+- **Tile-Baking Pipeline (Resolved):** Occasional offline build step (local PC/WSL or temporary VM) producing static regional packs transferred to the phone on Wi-Fi/USB; zero internet required while driving.
+- **Android Auto Projection (Resolved):** On the roadmap; keep UI state holders decoupled from Compose for `androidx.car.app` templates.
+- **Crash-Resilient Session Persistence (Resolved):** Atomic immediate persistence of active route, waypoints, guidance state, and settings via `ISessionRepository` for automatic zero-replan recovery on restart.
+- **Open Before M4:** Exact toll/vignette default behavior (hard avoid vs. soft penalty vs. cost-delta warning).
