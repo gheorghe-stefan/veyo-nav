@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Curved European road horizon lines -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M24,73 Q54,59 84,73"
+        android:strokeAlpha="0.6"
+        android:strokeColor="#FF2DD4BF"
+        android:strokeLineCap="round"
+        android:strokeWidth="3.6" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M33,80 Q54,71 75,80"
+        android:strokeAlpha="0.38"
+        android:strokeColor="#FF5EEAD4"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.4" />
+
+    <!-- Precision navigation compass chevron -->
+    <path android:pathData="M54,26 L75,67 L54,58 L33,67 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="54"
+                android:endY="67"
+                android:startX="54"
+                android:startY="26"
+                android:type="linear">
+                <item
+                    android:color="#FFFFFFFF"
+                    android:offset="0.0" />
+                <item
+                    android:color="#FF99F6E4"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle right-facet depth shading -->
+    <path
+        android:fillAlpha="0.22"
+        android:fillColor="#FF0F766E"
+        android:pathData="M54,26 L75,67 L54,58 Z" />
+</vector>

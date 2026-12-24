@@ -1,0 +1,150 @@
+package com.veyo.nav.domain.model
+
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertThrows
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+
+class CorridorTimelineBuilderTest {
+
+    private val builder = CorridorTimelineBuilder()
+
+    @Test
+    fun `sorts upcoming items ascending by route distance with deterministic id tie-breaker`() {
+        val items = listOf(
+            CorridorTimelineItem(
+                id = "tunnel-gotthard",
+                type = CorridorItemType.TUNNEL,
+                routeDistanceMeters = 45_000.0,
+                label = "Gotthard Tunnel",
+            ),
+            CorridorTimelineItem(
+                id = "parking-b",
+                type = CorridorItemType.PARKING,
+                routeDistanceMeters = 12_000.0,
+                label = "Rest Area B",
+            ),
+            CorridorTimelineItem(
+                id = "parking-a",
+                type = CorridorItemType.PARKING,
+                routeDistanceMeters = 12_000.0,
+                label = "Rest Area A",
+            ),
+            CorridorTimelineItem(
+                id = "toll-chiasso",
+                type = CorridorItemType.TOLL,
+                routeDistanceMeters = 80_000.0,
+                label = "Chiasso Toll",
+            ),
+        )
+
+        val result = builder.build(
+            currentRouteDistanceMeters = 10_000.0,
+            items = items,
+            config = CorridorTimelineConfig(lookaheadMeters = 100_000.0),
+        )
+
+        assertEquals(
+            listOf("parking-a", "parking-b", "tunnel-gotthard", "toll-chiasso"),
+            result.map { it.id },
+        )
+    }
+
+    @Test
+    fun `filters items outside current distance and lookahead threshold inclusively`() {
+        val items = listOf(
+            CorridorTimelineItem(
+                id = "behind",
+                type = CorridorItemType.PARKING,
+                routeDistanceMeters = 9_999.9,
+                label = "Passed Parking",
+            ),
+            CorridorTimelineItem(
+                id = "at-current",
+                type = CorridorItemType.TRAFFIC,
+                routeDistanceMeters = 10_000.0,
+                label = "Congestion Start",
+            ),
+            CorridorTimelineItem(
+                id = "within",
+                type = CorridorItemType.BORDER,
+                routeDistanceMeters = 35_000.0,
+                label = "CH -> IT Border",
+            ),
+            CorridorTimelineItem(
+                id = "at-threshold",
+                type = CorridorItemType.TOLL,
+                routeDistanceMeters = 60_000.0,
+                label = "Toll Plaza",
+            ),
+            CorridorTimelineItem(
+                id = "beyond",
+                type = CorridorItemType.TUNNEL,
+                routeDistanceMeters = 60_000.1,
+                label = "Distant Tunnel",
+            ),
+        )
+
+        val result = builder.build(
+            currentRouteDistanceMeters = 10_000.0,
+            items = items,
+            config = CorridorTimelineConfig(lookaheadMeters = 50_000.0),
+        )
+
+        assertEquals(listOf("at-current", "within", "at-threshold"), result.map { it.id })
+    }
+
+    @Test
+    fun `filters items by enabled corridor types`() {
+        val items = listOf(
+            CorridorTimelineItem("border-1", CorridorItemType.BORDER, 15_000.0, "Border"),
+            CorridorTimelineItem("toll-1", CorridorItemType.TOLL, 20_000.0, "Toll"),
+            CorridorTimelineItem("tunnel-1", CorridorItemType.TUNNEL, 25_000.0, "Tunnel"),
+            CorridorTimelineItem("parking-1", CorridorItemType.PARKING, 30_000.0, "Parking"),
+            CorridorTimelineItem("traffic-1", CorridorItemType.TRAFFIC, 35_000.0, "Traffic"),
+        )
+
+        val config = CorridorTimelineConfig(
+            lookaheadMeters = 50_000.0,
+            enabledTypes = setOf(CorridorItemType.BORDER, CorridorItemType.TUNNEL, CorridorItemType.TRAFFIC),
+        )
+
+        val result = builder.build(
+            currentRouteDistanceMeters = 0.0,
+            items = items,
+            config = config,
+        )
+
+        assertEquals(listOf("border-1", "tunnel-1", "traffic-1"), result.map { it.id })
+    }
+
+    @Test
+    fun `returns empty list when no types are enabled`() {
+        val items = listOf(
+            CorridorTimelineItem("toll-1", CorridorItemType.TOLL, 5_000.0, "Toll"),
+        )
+
+        val result = builder.build(
+            currentRouteDistanceMeters = 0.0,
+            items = items,
+            config = CorridorTimelineConfig(lookaheadMeters = 10_000.0, enabledTypes = emptySet()),
+        )
+
+        assertTrue(result.isEmpty())
+    }
+
+    @Test
+    fun `rejects negative current route distance or negative lookahead`() {
+        assertThrows(IllegalArgumentException::class.java) {
+            CorridorTimelineConfig(lookaheadMeters = -1.0)
+        }
+
+        assertThrows(IllegalArgumentException::class.java) {
+            builder.build(
+                currentRouteDistanceMeters = -10.0,
+                items = emptyList(),
+                config = CorridorTimelineConfig(lookaheadMeters = 10_000.0),
+            )
+        }
+    }
+}

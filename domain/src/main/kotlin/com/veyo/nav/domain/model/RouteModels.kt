@@ -1,0 +1,100 @@
+package com.veyo.nav.domain.model
+
+data class Waypoint(
+    val location: GeoPoint,
+    val label: String? = null,
+)
+
+/**
+ * Input contract for route calculation.
+ */
+data class RouteRequest(
+    val vehicleProfile: VehicleProfile,
+    val waypoints: List<Waypoint>,
+    val jurisdictionPolicy: JurisdictionPolicy = JurisdictionPolicy(),
+    val allowFerries: Boolean = vehicleProfile.ferryPreference != FerryPreference.AVOID,
+    val maxAlternatives: Int = MAX_ALTERNATIVES,
+) {
+    init {
+        require(waypoints.size >= 2) {
+            "RouteRequest requires at least 2 waypoints, was ${waypoints.size}"
+        }
+        require(maxAlternatives in 0..MAX_ALTERNATIVES) {
+            "maxAlternatives must be in 0..$MAX_ALTERNATIVES, was $maxAlternatives"
+        }
+    }
+
+    companion object {
+        const val MAX_ALTERNATIVES: Int = 2
+    }
+}
+
+enum class ManeuverType {
+    DEPART,
+    STRAIGHT,
+    SLIGHT_LEFT,
+    LEFT,
+    SHARP_LEFT,
+    SLIGHT_RIGHT,
+    RIGHT,
+    SHARP_RIGHT,
+    UTURN,
+    ROUNDABOUT_ENTER,
+    ROUNDABOUT_EXIT,
+    MERGE,
+    KEEP_LEFT,
+    KEEP_RIGHT,
+    FERRY_BOARD,
+    FERRY_EXIT,
+    ARRIVE,
+}
+
+data class RouteStep(
+    val distanceFromStartMeters: Double,
+    val lengthMeters: Double,
+    val maneuver: ManeuverType,
+    val roadName: String? = null,
+    val instructionHint: String? = null,
+) {
+    init {
+        require(distanceFromStartMeters.isFinite() && distanceFromStartMeters >= 0.0) {
+            "distanceFromStartMeters must be >= 0, was $distanceFromStartMeters"
+        }
+        require(lengthMeters.isFinite() && lengthMeters >= 0.0) {
+            "lengthMeters must be >= 0, was $lengthMeters"
+        }
+    }
+}
+
+data class Route(
+    val id: String,
+    val geometry: List<GeoPoint>,
+    val totalDistanceMeters: Double,
+    val estimatedDurationSeconds: Long,
+    val steps: List<RouteStep>,
+    val summary: String = "",
+) {
+    init {
+        require(id.isNotBlank()) { "Route id must not be blank" }
+        require(totalDistanceMeters.isFinite() && totalDistanceMeters >= 0.0) {
+            "totalDistanceMeters must be >= 0, was $totalDistanceMeters"
+        }
+        require(estimatedDurationSeconds >= 0L) {
+            "estimatedDurationSeconds must be >= 0, was $estimatedDurationSeconds"
+        }
+    }
+}
+
+/**
+ * Primary route plus up to 2 alternatives.
+ */
+data class RouteResult(
+    val primary: Route,
+    val alternatives: List<Route> = emptyList(),
+) {
+    init {
+        require(alternatives.size <= RouteRequest.MAX_ALTERNATIVES) {
+            "RouteResult allows at most ${RouteRequest.MAX_ALTERNATIVES} alternatives, was ${alternatives.size}"
+        }
+    }
+}
