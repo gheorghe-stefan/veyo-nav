@@ -5,6 +5,14 @@ data class Waypoint(
     val label: String? = null,
 )
 
+enum class RouteOptimization {
+    /** Minimize travel time (default). */
+    FASTEST,
+
+    /** Minimize travel distance. */
+    SHORTEST,
+}
+
 /**
  * Input contract for route calculation.
  */
@@ -14,6 +22,8 @@ data class RouteRequest(
     val jurisdictionPolicy: JurisdictionPolicy = JurisdictionPolicy(),
     val allowFerries: Boolean = vehicleProfile.ferryPreference != FerryPreference.AVOID,
     val maxAlternatives: Int = MAX_ALTERNATIVES,
+    val excludedLocations: List<GeoPoint> = emptyList(),
+    val optimization: RouteOptimization = RouteOptimization.FASTEST,
 ) {
     init {
         require(waypoints.size >= 2) {
@@ -79,6 +89,7 @@ data class Route(
     val estimatedDurationSeconds: Long,
     val steps: List<RouteStep>,
     val summary: String = "",
+    val dynamicCorridorItems: List<CorridorTimelineItem> = emptyList(),
 ) {
     init {
         require(id.isNotBlank()) { "Route id must not be blank" }

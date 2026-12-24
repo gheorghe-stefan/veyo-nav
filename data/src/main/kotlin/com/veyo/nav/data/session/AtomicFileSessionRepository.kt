@@ -1,16 +1,20 @@
 package com.veyo.nav.data.session
 
+import com.veyo.nav.domain.model.CorridorProximityPreset
 import com.veyo.nav.domain.model.FerryPreference
 import com.veyo.nav.domain.model.GeoPoint
 import com.veyo.nav.domain.model.ManeuverType
 import com.veyo.nav.domain.model.MapProviderId
 import com.veyo.nav.domain.model.MapThemeMode
 import com.veyo.nav.domain.model.NavigationSessionSnapshot
+import com.veyo.nav.domain.model.PoiCategory
 import com.veyo.nav.domain.model.Route
+import com.veyo.nav.domain.model.RouteOptimization
 import com.veyo.nav.domain.model.RouteStep
 import com.veyo.nav.domain.model.TollHandling
 import com.veyo.nav.domain.model.VehicleProfile
 import com.veyo.nav.domain.model.VehicleType
+import com.veyo.nav.domain.model.VoiceGuidanceMode
 import com.veyo.nav.domain.port.ISessionRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -101,6 +105,7 @@ class AtomicFileSessionRepository(
         setProperty("map.theme", s.mapTheme.name)
         setProperty("map.provider", s.preferredProvider.name)
         s.mapTilerApiKey?.let { setProperty("map.maptilerKey", it) }
+        s.tomTomApiKey?.let { setProperty("api.tomtomKey", it) }
         setProperty("policy.tollHandling", s.tollHandling.name)
         setProperty("policy.countryCount", s.countryTollOverrides.size.toString())
         s.countryTollOverrides.entries.forEachIndexed { idx, (code, handling) ->
@@ -108,6 +113,11 @@ class AtomicFileSessionRepository(
             setProperty("policy.country.$idx.handling", handling.name)
         }
         setProperty("corridor.lookaheadMeters", s.corridorLookaheadMeters.toString())
+        setProperty("corridor.proximity", s.corridorProximity.name)
+        setProperty("voice.mode", s.voiceGuidanceMode.name)
+        setProperty("map.panPois", s.panPoiCategories.joinToString(",") { it.name })
+        setProperty("route.optimization", s.routeOptimization.name)
+        setProperty("navi.liveActive", s.isLiveNavigationActive.toString())
 
         setProperty("demo.driving", s.isDemoDriving.toString())
         setProperty("demo.progress", s.demoProgressMeters.toString())
@@ -212,6 +222,16 @@ class AtomicFileSessionRepository(
             }
         }
 
+        val panPoisRaw = p.getProperty("map.panPois")
+        val panPoiCategories = if (panPoisRaw == null) {
+            setOf(PoiCategory.CAMPING, PoiCategory.PARKING, PoiCategory.FUEL, PoiCategory.REST_AREA)
+        } else {
+            panPoisRaw.split(",")
+                .filter { it.isNotBlank() }
+                .mapNotNull { runCatching { PoiCategory.valueOf(it) }.getOrNull() }
+                .toSet()
+        }
+
         return NavigationSessionSnapshot(
             origin = origin,
             destination = destination,
@@ -223,11 +243,29 @@ class AtomicFileSessionRepository(
                 p.getProperty("map.provider", MapProviderId.MAPTILER.name),
             ),
             mapTilerApiKey = p.getProperty("map.maptilerKey"),
+            tomTomApiKey = p.getProperty("api.tomtomKey"),
             tollHandling = TollHandling.valueOf(
                 p.getProperty("policy.tollHandling", TollHandling.WARN.name),
             ),
             countryTollOverrides = countryOverrides,
             corridorLookaheadMeters = p.getProperty("corridor.lookaheadMeters", "100000.0").toDouble(),
+            corridorProximity = runCatching {
+                CorridorProximityPreset.valueOf(
+                    p.getProperty("corridor.proximity", CorridorProximityPreset.TIGHT.name),
+                )
+            }.getOrDefault(CorridorProximityPreset.TIGHT),
+            voiceGuidanceMode = runCatching {
+                VoiceGuidanceMode.valueOf(
+                    p.getProperty("voice.mode", VoiceGuidanceMode.FULL.name),
+                )
+            }.getOrDefault(VoiceGuidanceMode.FULL),
+            panPoiCategories = panPoiCategories,
+            routeOptimization = runCatching {
+                RouteOptimization.valueOf(
+                    p.getProperty("route.optimization", RouteOptimization.FASTEST.name),
+                )
+            }.getOrDefault(RouteOptimization.FASTEST),
+            isLiveNavigationActive = p.getProperty("navi.liveActive", "false").toBoolean(),
             isDemoDriving = p.getProperty("demo.driving", "false").toBoolean(),
             demoProgressMeters = p.getProperty("demo.progress", "0.0").toDouble(),
             demoSpeedMultiplier = p.getProperty("demo.multiplier", "1.0").toDouble(),

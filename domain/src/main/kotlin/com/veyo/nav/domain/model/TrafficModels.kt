@@ -13,11 +13,14 @@ enum class TrafficSeverity {
 data class TrafficIncident(
     val id: String,
     val location: GeoPoint,
+    val geometry: List<GeoPoint> = emptyList(),
     val routeDistanceMeters: Double? = null,
     val lengthMeters: Double,
     val delaySeconds: Long,
     val severity: TrafficSeverity,
     val description: String,
+    val categoryLabel: String? = null,
+    val isPersistentHazard: Boolean = false,
 ) {
     init {
         require(id.isNotBlank()) { "TrafficIncident id must not be blank" }

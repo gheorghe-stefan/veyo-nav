@@ -1,7 +1,21 @@
 package com.veyo.nav.domain.model
 
 /**
- * Geo-located European corridor event (border, toll, tunnel, camper parking/rest area)
+ * Road-class-aware lateral distance limits for projecting corridor POIs onto a route
+ * so highway petrol stations / rest areas never imply huge detours.
+ */
+enum class CorridorProximityPreset(
+    val highwayPoiMeters: Double,
+    val localPoiMeters: Double,
+    val infrastructureMeters: Double,
+) {
+    TIGHT(highwayPoiMeters = 250.0, localPoiMeters = 550.0, infrastructureMeters = 450.0),
+    NORMAL(highwayPoiMeters = 450.0, localPoiMeters = 900.0, infrastructureMeters = 750.0),
+    WIDE(highwayPoiMeters = 1_200.0, localPoiMeters = 2_200.0, infrastructureMeters = 1_800.0),
+}
+
+/**
+ * Geo-located European corridor event (border, toll, tunnel, car train, ferry, camper parking/fuel)
  * that can be projected onto any active [Route] polyline to populate the Corridor Rail.
  */
 data class CorridorLandmark(
@@ -14,6 +28,8 @@ data class CorridorLandmark(
     val lengthMeters: Double = 0.0,
     val sideACountryCode: String? = null,
     val sideBCountryCode: String? = null,
+    val sideATerminalName: String? = null,
+    val sideBTerminalName: String? = null,
     val sideABearingFromLocationDegrees: Double? = null,
 )
 
@@ -34,15 +50,17 @@ data class RouteJurisdictionSummary(
 }
 
 /**
- * Projects geo-located [CorridorLandmark]s and [TrafficIncident]s onto a [Route]'s distance `s`
- * (keeping only events within [maxLateralDistanceMeters] of the route geometry).
+ * Projects geo-located [CorridorLandmark]s and [TrafficIncident]s onto a [Route]'s distance `s`,
+ * applying road-class-aware lateral proximity limits (tighter on motorways to avoid detours).
  */
 class CorridorEventProjector(
-    private val maxLateralDistanceMeters: Double = 2_500.0,
+    private val maxLateralDistanceMeters: Double? = null,
 ) {
     init {
-        require(maxLateralDistanceMeters > 0.0) {
-            "maxLateralDistanceMeters must be > 0, was $maxLateralDistanceMeters"
+        if (maxLateralDistanceMeters != null) {
+            require(maxLateralDistanceMeters > 0.0) {
+                "maxLateralDistanceMeters must be > 0, was $maxLateralDistanceMeters"
+            }
         }
     }
 
@@ -50,32 +68,52 @@ class CorridorEventProjector(
         route: Route,
         landmarks: Iterable<CorridorLandmark>,
         trafficIncidents: Iterable<TrafficIncident> = emptyList(),
+        proximityPreset: CorridorProximityPreset = CorridorProximityPreset.NORMAL,
     ): List<CorridorTimelineItem> {
         if (route.geometry.size < 2) return emptyList()
         val projected = mutableListOf<CorridorTimelineItem>()
 
+        // 1. Include dynamic route-level items (e.g., extracted directly from Valhalla /trace_attributes)
+        projected.addAll(route.dynamicCorridorItems)
+
+        // 2. Project geo-located landmarks with road-class-aware lateral limits
         for (landmark in landmarks) {
             val proj = RouteGeometry.projectOntoRoute(route, landmark.location)
-            if (proj.crossTrackMeters <= maxLateralDistanceMeters) {
+            val activeStep = RouteGeometry.activeStepAt(route, proj.alongTrackMeters)
+            val isHighway = (activeStep?.speedLimitKmh ?: 0) >= 100
+            val allowedLateral = maxLateralDistanceMeters ?: when (landmark.type) {
+                CorridorItemType.FUEL, CorridorItemType.PARKING ->
+                    if (isHighway) proximityPreset.highwayPoiMeters else proximityPreset.localPoiMeters
+                else -> proximityPreset.infrastructureMeters
+            }
+            if (proj.crossTrackMeters <= allowedLateral) {
                 val (fromCountry, toCountry) = resolveBorderDirection(landmark, proj.segmentBearingDegrees)
-                projected += CorridorTimelineItem(
-                    id = landmark.id,
-                    type = landmark.type,
-                    routeDistanceMeters = proj.alongTrackMeters,
-                    label = landmark.label,
-                    details = landmark.details,
-                    location = landmark.location,
-                    lengthMeters = landmark.lengthMeters,
-                    fromCountryCode = fromCountry,
-                    toCountryCode = toCountry,
-                )
+                val directionalLabel = resolveDirectionalLabel(landmark, proj.segmentBearingDegrees)
+                val alreadyDynamic = route.dynamicCorridorItems.any { existing ->
+                    existing.type == landmark.type &&
+                        kotlin.math.abs(existing.routeDistanceMeters - proj.alongTrackMeters) < 1_500.0
+                }
+                if (!alreadyDynamic) {
+                    projected += CorridorTimelineItem(
+                        id = landmark.id,
+                        type = landmark.type,
+                        routeDistanceMeters = proj.alongTrackMeters,
+                        label = directionalLabel,
+                        details = landmark.details,
+                        location = landmark.location,
+                        lengthMeters = landmark.lengthMeters,
+                        fromCountryCode = fromCountry,
+                        toCountryCode = toCountry,
+                    )
+                }
             }
         }
 
+        // 3. Project active traffic incidents / lane closures
         for (incident in trafficIncidents) {
             val dist = incident.routeDistanceMeters ?: run {
                 val proj = RouteGeometry.projectOntoRoute(route, incident.location)
-                if (proj.crossTrackMeters <= maxLateralDistanceMeters) proj.alongTrackMeters else null
+                if (proj.crossTrackMeters <= (maxLateralDistanceMeters ?: 800.0)) proj.alongTrackMeters else null
             }
             if (dist != null) {
                 val itemType = if (incident.severity == TrafficSeverity.CLOSED) {
@@ -111,6 +149,18 @@ class CorridorEventProjector(
         return if (diff <= 90.0) a to b else b to a
     }
 
+    private fun resolveDirectionalLabel(
+        landmark: CorridorLandmark,
+        travelBearingDegrees: Double,
+    ): String {
+        val termA = landmark.sideATerminalName ?: return landmark.label
+        val termB = landmark.sideBTerminalName ?: return landmark.label
+        val aToBBearing = landmark.sideABearingFromLocationDegrees ?: return "${landmark.label} ($termA → $termB)"
+        val diff = kotlin.math.abs(((travelBearingDegrees - aToBBearing + 540.0) % 360.0) - 180.0)
+        val (from, to) = if (diff <= 90.0) termA to termB else termB to termA
+        return "${landmark.label} ($from → $to)"
+    }
+
     fun summarizeJurisdictions(
         route: Route,
         landmarks: Iterable<CorridorLandmark>,
@@ -118,22 +168,20 @@ class CorridorEventProjector(
         if (route.geometry.size < 2) {
             return RouteJurisdictionSummary(0, 0, 0, emptyList())
         }
+        val items = projectOntoRoute(route, landmarks)
         var borders = 0
         var tolls = 0
         var tunnels = 0
         val countries = LinkedHashSet<String>()
 
-        for (landmark in landmarks) {
-            val proj = RouteGeometry.projectOntoRoute(route, landmark.location)
-            if (proj.crossTrackMeters <= maxLateralDistanceMeters) {
-                when (landmark.type) {
-                    CorridorItemType.BORDER -> borders++
-                    CorridorItemType.TOLL -> tolls++
-                    CorridorItemType.TUNNEL -> tunnels++
-                    else -> Unit
-                }
-                landmark.countryCode?.uppercase()?.let { countries += it }
+        for (item in items) {
+            when (item.type) {
+                CorridorItemType.BORDER -> borders++
+                CorridorItemType.TOLL -> tolls++
+                CorridorItemType.TUNNEL -> tunnels++
+                else -> Unit
             }
+            item.toCountryCode?.uppercase()?.let { countries += it }
         }
         return RouteJurisdictionSummary(
             borderCount = borders,

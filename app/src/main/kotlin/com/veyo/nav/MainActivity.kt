@@ -1,93 +1,81 @@
 package com.veyo.nav
 
 import android.Manifest
+import android.app.PictureInPictureParams
 import android.content.pm.PackageManager
-import android.location.LocationManager
+import android.content.res.Configuration
+import android.os.Build
 import android.os.Bundle
 import android.os.StatFs
+import android.util.Rational
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.graphics.Color
 import androidx.core.content.ContextCompat
-import com.veyo.nav.data.map.DefaultMapStyleProvider
-import com.veyo.nav.data.poi.HybridPoiRepository
-import com.veyo.nav.data.positioning.SimulatedPositioningEngine
-import com.veyo.nav.data.routing.FallbackRoutingEngine
-import com.veyo.nav.data.routing.StubRoutingEngine
-import com.veyo.nav.data.routing.ValhallaOnlineRoutingEngine
-import com.veyo.nav.data.session.AtomicFileSessionRepository
-import com.veyo.nav.domain.model.DeadReckoningKinematics
-import com.veyo.nav.domain.model.DeadReckoningStepResult
-import com.veyo.nav.domain.model.GeoPoint
 import com.veyo.nav.domain.model.MapThemeMode
-import com.veyo.nav.guidance.VoiceGuidanceSpeaker
-import com.veyo.nav.nativecore.NativeCoreBridge
-import com.veyo.nav.packs.MapLibreOfflinePackManager
-import com.veyo.nav.state.NavigationController
+import com.veyo.nav.service.NavigationForegroundService
 import com.veyo.nav.ui.VeyoNavigationScreen
-import java.io.File
+import kotlinx.coroutines.flow.MutableStateFlow
 
 /**
- * Minimal Compose shell wiring M3 Voice TTS Guidance, C++17 Tunnel Dead Reckoning,
- * Off-Route Rerouting, Auto 3D Navi Camera, Valhalla road routing, offline packs, and crash recovery.
+ * Thin Compose viewport bound to the process-scoped [VeyoApplication] navigation session.
+ * Supports Android Picture-in-Picture (window-in-window) during active navigation and delegates
+ * background survival + taskbar route progress summary to [NavigationForegroundService].
  */
 class MainActivity : ComponentActivity() {
 
-    private lateinit var controller: NavigationController
-    private var voiceSpeaker: VoiceGuidanceSpeaker? = null
+    private val isInPipMode = MutableStateFlow(false)
 
-    private val locationPermissionLauncher = registerForActivityResult(
+    private val veyoApp: VeyoApplication
+        get() = application as VeyoApplication
+
+    private val runtimePermissionsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { grants ->
-        val granted = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+        val locationGranted = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
             grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
-        if (granted) {
-            tryUpdateLastKnownOrigin()
+        if (locationGranted) {
+            veyoApp.liveGnssEngine.start()
+            if (veyoApp.controller.uiState.value.activeRoute != null) {
+                NavigationForegroundService.syncWithRouteState(applicationContext, hasActiveRoute = true)
+            }
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val speaker = VoiceGuidanceSpeaker(applicationContext)
-        voiceSpeaker = speaker
-
-        val nativeKinematics = DeadReckoningKinematics { dist, speed, accel, dt, outage, total ->
-            val res = NativeCoreBridge.advanceDeadReckoning(dist, speed, accel, dt, outage, total)
-            DeadReckoningStepResult(
-                nextDistanceMeters = res[0],
-                nextSpeedMps = res[1],
-                confidence = res[2],
-            )
-        }
-
-        val sessionFile = File(filesDir, "veyo_session.properties")
-        val routingEngine = FallbackRoutingEngine(
-            primary = ValhallaOnlineRoutingEngine(),
-            fallback = StubRoutingEngine(),
-        )
-        controller = NavigationController(
-            routingEngine = routingEngine,
-            styleProvider = DefaultMapStyleProvider(),
-            sessionRepository = AtomicFileSessionRepository(sessionFile),
-            poiRepository = HybridPoiRepository(enableOnlineNominatim = true),
-            offlinePackManager = MapLibreOfflinePackManager(applicationContext),
-            onSpeakInstruction = { instruction -> speaker.speak(instruction) },
-            simulator = SimulatedPositioningEngine(kinematics = nativeKinematics),
-        )
-
-        requestOrReadLocation()
-        val nativeStatus = NativeCoreBridge.healthCheck()
+        requestRuntimePermissions()
         val freeStorageGb = computeFreeStorageGb()
 
         setContent {
+            val controller = veyoApp.controller
             val uiState by controller.uiState.collectAsState()
+            val powerState by veyoApp.telemetryLogger.powerSnapshot.collectAsState()
+            val pipActive by isInPipMode.collectAsState()
+
+            // Keep screen awake automatically while a route is active
+            LaunchedEffect(uiState.activeRoute != null) {
+                if (uiState.activeRoute != null) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
+
+            // Configure seamless Android 12+ auto-PiP whenever actively navigating (Start or Demo)
+            LaunchedEffect(uiState.isActivelyNavigating) {
+                updatePipParams(autoEnter = uiState.isActivelyNavigating)
+            }
+
             val colors = if (uiState.activeStyle.effectiveTheme == MapThemeMode.NIGHT) {
                 darkColorScheme(
                     primary = Color(0xFF38BDF8),
@@ -117,20 +105,72 @@ class MainActivity : ComponentActivity() {
                 VeyoNavigationScreen(
                     controller = controller,
                     appVersion = BuildConfig.VERSION_NAME,
-                    nativeCoreStatus = nativeStatus,
+                    nativeCoreStatus = veyoApp.nativeCoreStatus,
                     freeStorageGb = freeStorageGb,
+                    powerSnapshot = powerState,
+                    isInPipMode = pipActive,
+                    onDumpThreads = { veyoApp.telemetryLogger.dumpThreadsNow("manual") },
                 )
             }
         }
     }
 
-    override fun onDestroy() {
-        super.onDestroy()
-        if (::controller.isInitialized) {
-            controller.dispose()
+    override fun onStart() {
+        super.onStart()
+        if (hasLocationPermission()) {
+            veyoApp.liveGnssEngine.start()
+            if (veyoApp.controller.uiState.value.activeRoute != null) {
+                NavigationForegroundService.syncWithRouteState(applicationContext, hasActiveRoute = true)
+            }
         }
-        voiceSpeaker?.shutdown()
-        voiceSpeaker = null
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // Keep GNSS running in the background during active navigation (backed by NavigationForegroundService);
+        // pause GNSS when idle or merely previewing a route in the background to conserve battery.
+        if (!veyoApp.controller.uiState.value.isActivelyNavigating) {
+            veyoApp.liveGnssEngine.stop()
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        // Fallback PiP trigger for gestures/devices where autoEnterEnabled isn't used
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            veyoApp.controller.uiState.value.isActivelyNavigating &&
+            !isInPictureInPictureMode
+        ) {
+            runCatching {
+                enterPictureInPictureMode(buildPipParams(autoEnter = true))
+            }
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        isInPipMode.value = isInPictureInPictureMode
+    }
+
+    private fun updatePipParams(autoEnter: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching {
+                setPictureInPictureParams(buildPipParams(autoEnter))
+            }
+        }
+    }
+
+    private fun buildPipParams(autoEnter: Boolean): PictureInPictureParams {
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(Rational(16, 10))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setAutoEnterEnabled(autoEnter)
+            builder.setSeamlessResizeEnabled(true)
+        }
+        return builder.build()
     }
 
     private fun computeFreeStorageGb(): Double = runCatching {
@@ -138,30 +178,31 @@ class MainActivity : ComponentActivity() {
         stat.availableBytes.toDouble() / (1024.0 * 1024.0 * 1024.0)
     }.getOrDefault(0.0)
 
-    private fun requestOrReadLocation() {
+    private fun hasLocationPermission(): Boolean {
         val fine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)
         val coarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION)
-        if (fine == PackageManager.PERMISSION_GRANTED || coarse == PackageManager.PERMISSION_GRANTED) {
-            tryUpdateLastKnownOrigin()
-        } else {
-            locationPermissionLauncher.launch(
-                arrayOf(
-                    Manifest.permission.ACCESS_FINE_LOCATION,
-                    Manifest.permission.ACCESS_COARSE_LOCATION,
-                ),
-            )
-        }
+        return fine == PackageManager.PERMISSION_GRANTED || coarse == PackageManager.PERMISSION_GRANTED
     }
 
-    @Suppress("MissingPermission")
-    private fun tryUpdateLastKnownOrigin() {
-        val lm = getSystemService(LOCATION_SERVICE) as? LocationManager ?: return
-        val providers = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
-        val best = providers
-            .mapNotNull { provider -> runCatching { lm.getLastKnownLocation(provider) }.getOrNull() }
-            .maxByOrNull { it.time }
-        if (best != null) {
-            controller.updateLiveOrigin(GeoPoint(best.latitude, best.longitude))
+    private fun requestRuntimePermissions() {
+        val missing = mutableListOf<String>()
+        if (!hasLocationPermission()) {
+            missing += Manifest.permission.ACCESS_FINE_LOCATION
+            missing += Manifest.permission.ACCESS_COARSE_LOCATION
+        } else {
+            veyoApp.liveGnssEngine.start()
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val hasNotif = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!hasNotif) {
+                missing += Manifest.permission.POST_NOTIFICATIONS
+            }
+        }
+        if (missing.isNotEmpty()) {
+            runtimePermissionsLauncher.launch(missing.toTypedArray())
         }
     }
 }

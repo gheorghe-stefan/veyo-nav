@@ -4,11 +4,45 @@ enum class CorridorItemType {
     BORDER,
     TOLL,
     TUNNEL,
+    CAR_TRAIN,
+    FERRY,
     PARKING,
     FUEL,
     TRAFFIC,
     CLOSED_LANE,
     DIVERSION,
+    ;
+
+    /**
+     * Whether this corridor item represents an individually avoidable route decision
+     * surfaced in Route Overview (toll stretches, car trains, ferries, tunnels).
+     */
+    val isRouteDecisionSection: Boolean
+        get() = this == TOLL || this == CAR_TRAIN || this == FERRY || this == TUNNEL
+
+    /**
+     * Whether the user can tap "Avoid" on this specific section or live traffic hazard.
+     */
+    val isAvoidableSection: Boolean
+        get() = isRouteDecisionSection || this == TRAFFIC || this == CLOSED_LANE
+}
+
+/**
+ * A specific route decision (e.g. a single toll stretch, tunnel, car train, or ferry)
+ * that the user explicitly chose to avoid on the current trip without disabling all
+ * other features globally.
+ */
+data class AvoidedRouteSection(
+    val id: String,
+    val label: String,
+    val type: CorridorItemType,
+    val excludePoints: List<GeoPoint>,
+) {
+    init {
+        require(id.isNotBlank()) { "AvoidedRouteSection id must not be blank" }
+        require(label.isNotBlank()) { "AvoidedRouteSection label must not be blank" }
+        require(excludePoints.isNotEmpty()) { "AvoidedRouteSection requires at least one excludePoint" }
+    }
 }
 
 /**
@@ -143,5 +177,63 @@ class CorridorTimelineBuilder {
             horizonMeters = expandedHorizon,
             items = upcoming,
         )
+    }
+
+    /**
+     * Event-aware Route Bar scroll helper:
+     * - Over dense sections: moves smoothly at 1× precision.
+     * - Over empty stretches (no visible events in the current window): accelerates 6× through the
+     *   dead zone and automatically brakes right as the next event cluster enters the window so
+     *   you reach upcoming incidents/tolls/ferries quickly without overshooting them.
+     * - Over sparse stretches (<= 1 visible item): accelerates 3× toward the next event cluster.
+     * - Never scrolls backward behind the vehicle (`>= 0.0`).
+     */
+    fun computeSmartScrollOffset(
+        currentRouteDistanceMeters: Double,
+        currentScrollOffsetMeters: Double,
+        deltaMeters: Double,
+        totalRouteLengthMeters: Double,
+        items: Iterable<CorridorTimelineItem>,
+        enabledTypes: Set<CorridorItemType> = CorridorItemType.entries.toSet(),
+        currentVisibleCount: Int,
+        minHorizonMeters: Double = 5_000.0,
+    ): Double {
+        val maxOffset = (totalRouteLengthMeters - currentRouteDistanceMeters - minHorizonMeters)
+            .coerceAtLeast(0.0)
+        if (maxOffset <= 0.0) return 0.0
+
+        val currentWindowStart = currentRouteDistanceMeters + currentScrollOffsetMeters
+        val enabledSorted = items
+            .asSequence()
+            .filter { it.type in enabledTypes }
+            .sortedBy { it.routeDistanceMeters }
+            .toList()
+
+        if (deltaMeters > 0.0) {
+            val multiplier = when {
+                currentVisibleCount == 0 -> 6.0
+                currentVisibleCount == 1 -> 3.0
+                else -> 1.0
+            }
+            val boosted = deltaMeters * multiplier
+            var nextOffset = currentScrollOffsetMeters + boosted
+
+            // Brake cleanly as the next unseen event ahead enters the window so we never fly past it
+            if (multiplier > 1.0) {
+                val nextAhead = enabledSorted.firstOrNull { it.routeDistanceMeters > currentWindowStart + minHorizonMeters }
+                if (nextAhead != null) {
+                    val arrivalOffset = (nextAhead.routeDistanceMeters - currentRouteDistanceMeters - minHorizonMeters * 0.85)
+                        .coerceAtLeast(currentScrollOffsetMeters)
+                    if (nextOffset > arrivalOffset) {
+                        nextOffset = arrivalOffset
+                    }
+                }
+            }
+            return nextOffset.coerceIn(0.0, maxOffset)
+        } else if (deltaMeters < 0.0) {
+            val multiplier = if (currentVisibleCount == 0) 4.0 else 1.0
+            return (currentScrollOffsetMeters + deltaMeters * multiplier).coerceIn(0.0, maxOffset)
+        }
+        return currentScrollOffsetMeters.coerceIn(0.0, maxOffset)
     }
 }

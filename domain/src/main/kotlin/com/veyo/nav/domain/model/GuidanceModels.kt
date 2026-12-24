@@ -8,6 +8,30 @@ enum class GuidancePriority {
 }
 
 /**
+ * Google-Maps-style 3-state voice instruction control:
+ * - [FULL]: Speaker with 3 waves — speaks all staged turn prompts and alerts.
+ * - [ALERTS_ONLY]: Speaker with `!` — speaks only HIGH / CRITICAL alerts (imminent turns, detours, arrival).
+ * - [MUTED]: Crossed-out speaker — completely silent.
+ */
+enum class VoiceGuidanceMode {
+    FULL,
+    ALERTS_ONLY,
+    MUTED;
+
+    fun shouldSpeak(priority: GuidancePriority): Boolean = when (this) {
+        FULL -> true
+        ALERTS_ONLY -> priority == GuidancePriority.HIGH || priority == GuidancePriority.CRITICAL
+        MUTED -> false
+    }
+
+    fun next(): VoiceGuidanceMode = when (this) {
+        FULL -> ALERTS_ONLY
+        ALERTS_ONLY -> MUTED
+        MUTED -> FULL
+    }
+}
+
+/**
  * Throttled turn instruction produced by an [com.veyo.nav.domain.port.IGuidanceArbiter].
  */
 data class TurnInstruction(

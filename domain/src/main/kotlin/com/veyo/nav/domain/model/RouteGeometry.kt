@@ -178,4 +178,135 @@ object RouteGeometry {
             activeStep = step,
         )
     }
+
+    /**
+     * Extracts the exact sub-polyline along [route] covering `[startDistanceMeters, startDistanceMeters + lengthMeters]`,
+     * interpolating precise start/end endpoints and retaining all intermediate geometry vertices.
+     */
+    fun slicePolyline(
+        route: Route,
+        startDistanceMeters: Double,
+        lengthMeters: Double,
+    ): List<GeoPoint> {
+        if (route.geometry.size < 2 || !lengthMeters.isFinite() || lengthMeters <= 0.0) {
+            return emptyList()
+        }
+        val totalLen = polylineLengthMeters(route.geometry)
+        if (totalLen <= 0.0) return emptyList()
+
+        val clampedStart = startDistanceMeters.coerceIn(0.0, totalLen)
+        val clampedEnd = (clampedStart + lengthMeters).coerceIn(clampedStart, totalLen)
+        if (clampedEnd - clampedStart < 1.0) return emptyList()
+
+        val result = mutableListOf<GeoPoint>()
+        var accumulated = 0.0
+        var started = false
+
+        for (i in 0 until route.geometry.lastIndex) {
+            val a = route.geometry[i]
+            val b = route.geometry[i + 1]
+            val segLen = distanceMeters(a, b)
+            if (segLen <= 0.0) continue
+            val segEnd = accumulated + segLen
+
+            if (!started && segEnd >= clampedStart) {
+                val frac = ((clampedStart - accumulated) / segLen).coerceIn(0.0, 1.0)
+                result += interpolate(a, b, frac)
+                started = true
+            }
+
+            if (started) {
+                if (segEnd < clampedEnd) {
+                    if (result.lastOrNull() != b) result += b
+                } else {
+                    val frac = ((clampedEnd - accumulated) / segLen).coerceIn(0.0, 1.0)
+                    val endPt = interpolate(a, b, frac)
+                    if (result.lastOrNull() != endPt) result += endPt
+                    break
+                }
+            }
+            accumulated = segEnd
+        }
+
+        return if (result.size >= 2) result else emptyList()
+    }
+
+    /**
+     * Returns the visual center point of a [CorridorTimelineItem]: the midpoint along its stretch
+     * when [CorridorTimelineItem.lengthMeters] > 0, or its pin location otherwise.
+     */
+    fun midpointOfStretch(route: Route, item: CorridorTimelineItem): GeoPoint {
+        if (route.geometry.size >= 2 && item.lengthMeters > 0.0) {
+            val midDist = item.routeDistanceMeters + item.lengthMeters * 0.5
+            return sampleAlongRoute(route, midDist).location
+        }
+        return item.location ?: sampleAlongRoute(route, item.routeDistanceMeters).location
+    }
+
+    /**
+     * Samples 1..[maxSamples] exclusion points along [item] so Valhalla's `exclude_locations`
+     * cleanly routes around ONLY that specific toll stretch, tunnel, ferry, or car train.
+     */
+    fun avoidanceSamplePoints(
+        route: Route,
+        item: CorridorTimelineItem,
+        maxSamples: Int = 3,
+    ): List<GeoPoint> {
+        require(maxSamples >= 1) { "maxSamples must be >= 1" }
+        if (route.geometry.size < 2) {
+            return listOfNotNull(item.location)
+        }
+        if (item.lengthMeters < 400.0 || maxSamples == 1) {
+            return listOf(midpointOfStretch(route, item))
+        }
+        val count = if (item.lengthMeters >= 2_500.0) maxSamples.coerceAtMost(3) else 2
+        val fractions = when (count) {
+            3 -> listOf(0.22, 0.50, 0.78)
+            else -> listOf(0.30, 0.70)
+        }
+        return fractions.map { frac ->
+            val d = item.routeDistanceMeters + item.lengthMeters * frac
+            sampleAlongRoute(route, d).location
+        }.distinct()
+    }
+
+    private fun interpolate(a: GeoPoint, b: GeoPoint, fraction: Double): GeoPoint = GeoPoint(
+        latitude = a.latitude + (b.latitude - a.latitude) * fraction,
+        longitude = a.longitude + (b.longitude - a.longitude) * fraction,
+    )
+
+    /**
+     * Splits a [route] into contiguous ~[chunkLengthMeters] segments and returns padded
+     * [BoundingBox]es sized safely under TomTom's 10,000 km² per-request limit, enabling
+     * full-corridor live traffic & hazard scanning (even 4+ hours ahead).
+     */
+    fun corridorBoundingBoxes(
+        route: Route,
+        chunkLengthMeters: Double = 65_000.0,
+        padDegrees: Double = 0.035,
+        maxChunks: Int = 12,
+    ): List<BoundingBox> {
+        if (route.geometry.size < 2) return emptyList()
+        val totalLen = polylineLengthMeters(route.geometry)
+        if (totalLen <= 0.0) return emptyList()
+
+        val chunkCount = kotlin.math.ceil(totalLen / chunkLengthMeters).toInt().coerceIn(1, maxChunks)
+        val stepLen = totalLen / chunkCount.toDouble()
+        val boxes = mutableListOf<BoundingBox>()
+
+        for (c in 0 until chunkCount) {
+            val startD = c * stepLen
+            val slice = slicePolyline(route, startD, stepLen)
+            if (slice.isEmpty()) continue
+            val minLat = (slice.minOf { it.latitude } - padDegrees).coerceIn(-89.0, 89.0)
+            val maxLat = (slice.maxOf { it.latitude } + padDegrees).coerceIn(-89.0, 89.0)
+            val minLon = (slice.minOf { it.longitude } - padDegrees).coerceIn(-179.0, 179.0)
+            val maxLon = (slice.maxOf { it.longitude } + padDegrees).coerceIn(-179.0, 179.0)
+            boxes += BoundingBox(
+                southWest = GeoPoint(minLat, minLon),
+                northEast = GeoPoint(maxLat, maxLon),
+            )
+        }
+        return boxes
+    }
 }

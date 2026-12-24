@@ -64,7 +64,7 @@ class M4DataTest {
             steps = emptyList(),
         )
 
-        val projected = CorridorEventProjector().projectOntoRoute(
+        val projected = CorridorEventProjector(maxLateralDistanceMeters = 2_500.0).projectOntoRoute(
             route = route,
             landmarks = EuropeanCorridorCatalog.allLandmarks,
         )

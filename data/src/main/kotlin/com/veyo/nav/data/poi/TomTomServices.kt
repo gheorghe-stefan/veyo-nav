@@ -1,0 +1,211 @@
+package com.veyo.nav.data.poi
+
+import com.google.gson.JsonParser
+import com.veyo.nav.domain.model.AccessPoint
+import com.veyo.nav.domain.model.AccessPointType
+import com.veyo.nav.domain.model.BoundingBox
+import com.veyo.nav.domain.model.GeoPoint
+import com.veyo.nav.domain.model.Poi
+import com.veyo.nav.domain.model.PoiCategory
+import com.veyo.nav.domain.model.VehicleProfile
+import com.veyo.nav.domain.port.IPoiRepository
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.util.Locale
+
+/**
+ * Reverse geocodes any tapped map coordinate into a clean European street/town label via TomTom
+ * Search API v2 (`reverseGeocode`), returning `null` cleanly when no key is set or offline.
+ */
+class TomTomReverseGeocoder(
+    private val apiKeyProvider: () -> String?,
+) {
+    suspend fun reverseGeocode(point: GeoPoint): String? = withContext(Dispatchers.IO) {
+        val key = apiKeyProvider()?.trim().orEmpty()
+        if (key.isBlank()) return@withContext null
+
+        val pos = String.format(Locale.US, "%.6f,%.6f", point.latitude, point.longitude)
+        val keyEncoded = URLEncoder.encode(key, "UTF-8")
+        val url = URL("https://api.tomtom.com/search/2/reverseGeocode/$pos.json?key=$keyEncoded&language=en-GB")
+
+        runCatching {
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 3_500
+                readTimeout = 4_500
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("User-Agent", "VeyoNav/0.0.6")
+            }
+            try {
+                if (conn.responseCode !in 200..299) return@runCatching null
+                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                parseReverseGeocode(body)
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrNull()
+    }
+
+    internal fun parseReverseGeocode(json: String): String? {
+        val root = JsonParser.parseString(json).asJsonObject
+        val first = root.getAsJsonArray("addresses")?.firstOrNull()?.asJsonObject ?: return null
+        val addr = first.getAsJsonObject("address") ?: return null
+        val freeform = addr.get("freeformAddress")?.takeIf { !it.isJsonNull }?.asString?.takeIf { it.isNotBlank() }
+        if (freeform != null) return freeform
+
+        val parts = listOfNotNull(
+            addr.get("streetName")?.takeIf { !it.isJsonNull }?.asString?.takeIf { it.isNotBlank() },
+            addr.get("municipality")?.takeIf { !it.isJsonNull }?.asString?.takeIf { it.isNotBlank() },
+            addr.get("countryCode")?.takeIf { !it.isJsonNull }?.asString?.takeIf { it.isNotBlank() },
+        )
+        return parts.joinToString(", ").takeIf { it.isNotBlank() }
+    }
+}
+
+/**
+ * Decorates any fallback [IPoiRepository] (e.g. [HybridPoiRepository]) with TomTom Fuzzy Search v2
+ * when a TomTom API key is configured, seamlessly falling back to offline/Nominatim otherwise.
+ */
+class TomTomSearchPoiRepository(
+    private val apiKeyProvider: () -> String?,
+    private val fallback: IPoiRepository,
+) : IPoiRepository {
+
+    override suspend fun search(
+        query: String,
+        bounds: BoundingBox,
+        categories: Set<PoiCategory>,
+    ): List<Poi> {
+        val key = apiKeyProvider()?.trim().orEmpty()
+        val trimmed = query.trim()
+        if (key.isBlank() || trimmed.length < 2) {
+            return fallback.search(query, bounds, categories)
+        }
+
+        val tomTomHits = queryTomTomSearch(key, trimmed, bounds, categories)
+        if (tomTomHits.isEmpty()) {
+            return fallback.search(query, bounds, categories)
+        }
+        val localHits = fallback.search(query, bounds, categories)
+        val merged = LinkedHashMap<String, Poi>()
+        tomTomHits.forEach { merged[it.id] = it }
+        localHits.forEach { merged.putIfAbsent(it.id, it) }
+        return merged.values.toList()
+    }
+
+    override suspend fun resolveAccessPoint(poi: Poi, vehicleProfile: VehicleProfile): AccessPoint? =
+        fallback.resolveAccessPoint(poi, vehicleProfile)
+
+    private suspend fun queryTomTomSearch(
+        apiKey: String,
+        query: String,
+        bounds: BoundingBox,
+        categories: Set<PoiCategory>,
+    ): List<Poi> = withContext(Dispatchers.IO) {
+        val centerLat = (bounds.southWest.latitude + bounds.northEast.latitude) * 0.5
+        val centerLon = (bounds.southWest.longitude + bounds.northEast.longitude) * 0.5
+        val encodedQuery = URLEncoder.encode(query, "UTF-8")
+        val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
+        val url = URL(
+            String.format(
+                Locale.US,
+                "https://api.tomtom.com/search/2/search/%s.json?key=%s&lat=%.5f&lon=%.5f&limit=10&language=en-GB",
+                encodedQuery,
+                encodedKey,
+                centerLat,
+                centerLon,
+            ),
+        )
+
+        runCatching {
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 4_000
+                readTimeout = 5_000
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("User-Agent", "VeyoNav/0.0.6")
+            }
+            try {
+                if (conn.responseCode !in 200..299) return@runCatching emptyList()
+                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                parseSearchResponse(body, categories)
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrElse { emptyList() }
+    }
+
+    internal fun parseSearchResponse(
+        json: String,
+        categories: Set<PoiCategory>,
+    ): List<Poi> {
+        val root = JsonParser.parseString(json).asJsonObject
+        val results = root.getAsJsonArray("results") ?: return emptyList()
+        val pois = mutableListOf<Poi>()
+
+        for (elem in results) {
+            val obj = elem.asJsonObject
+            val id = obj.get("id")?.asString ?: continue
+            val pos = obj.getAsJsonObject("position") ?: continue
+            val lat = pos.get("lat")?.asDouble ?: continue
+            val lon = pos.get("lon")?.asDouble ?: continue
+            val centroid = GeoPoint(lat, lon)
+
+            val poiObj = obj.getAsJsonObject("poi")
+            val addrObj = obj.getAsJsonObject("address")
+            val name = poiObj?.get("name")?.takeIf { !it.isJsonNull }?.asString
+                ?: addrObj?.get("freeformAddress")?.takeIf { !it.isJsonNull }?.asString
+                ?: continue
+            val addrHint = addrObj?.get("municipality")?.takeIf { !it.isJsonNull }?.asString
+            val displayName = if (poiObj != null && addrHint != null && addrHint !in name) {
+                "$name, $addrHint"
+            } else {
+                name
+            }
+
+            val catStr = poiObj?.getAsJsonArray("categories")
+                ?.joinToString(" ") { it.asString.lowercase() }
+                .orEmpty()
+            val mappedCategory = when {
+                "camp" in catStr || "caravan" in catStr -> PoiCategory.CAMPING
+                "petrol" in catStr || "fuel" in catStr || "gas" in catStr -> PoiCategory.FUEL
+                "electric" in catStr || "charging" in catStr -> PoiCategory.EV_CHARGING
+                "rest area" in catStr || "service" in catStr -> PoiCategory.REST_AREA
+                "parking" in catStr -> PoiCategory.PARKING
+                "restaurant" in catStr || "cafe" in catStr || "food" in catStr -> PoiCategory.RESTAURANT
+                else -> PoiCategory.CITY_CENTER
+            }
+            if (categories.isNotEmpty() && mappedCategory !in categories) continue
+
+            val entryPoints = obj.getAsJsonArray("entryPoints")
+            val accessPoints = buildList {
+                if (entryPoints != null && entryPoints.size() > 0) {
+                    val epPos = entryPoints[0].asJsonObject.getAsJsonObject("position")
+                    val epLat = epPos?.get("lat")?.asDouble
+                    val epLon = epPos?.get("lon")?.asDouble
+                    if (epLat != null && epLon != null) {
+                        add(
+                            AccessPoint(
+                                location = GeoPoint(epLat, epLon),
+                                type = AccessPointType.ENTRANCE,
+                                label = "Main Entrance",
+                            ),
+                        )
+                    }
+                }
+            }
+
+            pois += Poi(
+                id = "tt-poi-$id",
+                name = displayName,
+                category = mappedCategory,
+                centroid = centroid,
+                accessPoints = accessPoints,
+            )
+        }
+        return pois
+    }
+}

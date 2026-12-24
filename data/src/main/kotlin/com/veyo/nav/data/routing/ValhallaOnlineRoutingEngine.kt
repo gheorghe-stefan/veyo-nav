@@ -3,11 +3,15 @@ package com.veyo.nav.data.routing
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.veyo.nav.domain.model.CorridorItemType
+import com.veyo.nav.domain.model.CorridorTimelineItem
 import com.veyo.nav.domain.model.GeoPoint
 import com.veyo.nav.domain.model.JurisdictionPolicy
 import com.veyo.nav.domain.model.ManeuverType
 import com.veyo.nav.domain.model.PolylineDecoder
 import com.veyo.nav.domain.model.Route
+import com.veyo.nav.domain.model.RouteGeometry
+import com.veyo.nav.domain.model.RouteOptimization
 import com.veyo.nav.domain.model.RouteRequest
 import com.veyo.nav.domain.model.RouteResult
 import com.veyo.nav.domain.model.RouteStep
@@ -15,6 +19,9 @@ import com.veyo.nav.domain.model.TollHandling
 import com.veyo.nav.domain.model.VehicleType
 import com.veyo.nav.domain.port.IRoutingEngine
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
@@ -44,63 +51,99 @@ class ValhallaOnlineRoutingEngine(
             val avoidCountries = countriesToAvoidTolls(request.jurisdictionPolicy)
             val hasMixedCountryPolicy = hasMixedPerCountryTollPolicy(request.jurisdictionPolicy)
 
+            val baseExclusions = request.excludedLocations.take(MAX_EXCLUDE_LOCATIONS)
+
             // Pass 1: if mixed (e.g., CH allowed + AT avoided), keep use_tolls enabled so CH highways stay usable.
             val firstResponseJson = postJson(
                 url = endpointUrl,
                 payload = buildRequestPayload(
                     request = request,
                     forceAllowTollsForSelectiveAvoidance = hasMixedCountryPolicy,
-                    excludeLocations = emptyList(),
+                    excludeLocations = baseExclusions,
                 ),
             )
-            var bestResult = parseResponse(firstResponseJson, request.vehicleProfile.type)
-
-            if (!hasMixedCountryPolicy || avoidCountries.isEmpty()) {
-                return@withContext bestResult
-            }
-
-            // Pass 2..3: dynamically detect any toll/vignette edges inside forbidden countries via /trace_attributes
-            // and exclude those exact edges so allowed countries' highways stay active!
-            val accumulatedExclusions = mutableListOf<GeoPoint>()
+            var bestResult = parseResponse(firstResponseJson, request.vehicleProfile.type, request.optimization)
             var currentJson = firstResponseJson
-            repeat(2) {
-                val forbiddenPoints = runCatching {
-                    findForbiddenCountryTollPoints(
-                        routeJson = currentJson,
-                        avoidCountries = avoidCountries,
-                        vehicleType = request.vehicleProfile.type,
-                    )
-                }.getOrElse { emptyList() }
 
-                if (forbiddenPoints.isEmpty()) {
-                    return@withContext bestResult
-                }
+            if (hasMixedCountryPolicy && avoidCountries.isNotEmpty()) {
+                val accumulatedExclusions = baseExclusions.toMutableList()
+                repeat(2) {
+                    val forbiddenPoints = runCatching {
+                        findForbiddenCountryTollPoints(
+                            routeJson = currentJson,
+                            avoidCountries = avoidCountries,
+                            vehicleType = request.vehicleProfile.type,
+                        )
+                    }.getOrElse { emptyList() }
 
-                forbiddenPoints.forEach { pt ->
-                    if (accumulatedExclusions.size < MAX_EXCLUDE_LOCATIONS) {
-                        accumulatedExclusions += pt
+                    if (forbiddenPoints.isEmpty()) return@repeat
+
+                    forbiddenPoints.forEach { pt ->
+                        if (accumulatedExclusions.size < MAX_EXCLUDE_LOCATIONS) {
+                            accumulatedExclusions += pt
+                        }
                     }
+
+                    val refinedJson = runCatching {
+                        postJson(
+                            url = endpointUrl,
+                            payload = buildRequestPayload(
+                                request = request,
+                                forceAllowTollsForSelectiveAvoidance = true,
+                                excludeLocations = accumulatedExclusions,
+                            ),
+                        )
+                    }.getOrNull() ?: return@repeat
+
+                    val refinedResult = runCatching {
+                        parseResponse(refinedJson, request.vehicleProfile.type, request.optimization)
+                    }.getOrNull() ?: return@repeat
+
+                    bestResult = refinedResult
+                    currentJson = refinedJson
                 }
-
-                val refinedJson = runCatching {
-                    postJson(
-                        url = endpointUrl,
-                        payload = buildRequestPayload(
-                            request = request,
-                            forceAllowTollsForSelectiveAvoidance = true,
-                            excludeLocations = accumulatedExclusions,
-                        ),
-                    )
-                }.getOrNull() ?: return@withContext bestResult
-
-                val refinedResult = runCatching {
-                    parseResponse(refinedJson, request.vehicleProfile.type)
-                }.getOrNull() ?: return@withContext bestResult
-
-                bestResult = refinedResult
-                currentJson = refinedJson
             }
 
+            // Enrich BOTH primary AND alternative routes in parallel with dynamic borders, tunnels,
+            // tolls, car trains, and ferries from /trace_attributes (also feeds tunnel-aware elevation!).
+            val parsedRoot = runCatching { JsonParser.parseString(currentJson).asJsonObject }.getOrNull()
+            if (parsedRoot != null) {
+                val primaryTrip = parsedRoot.getAsJsonObject("trip")
+                val altArray = parsedRoot.getAsJsonArray("alternates")
+                coroutineScope {
+                    val primaryDeferred = async {
+                        if (primaryTrip != null) {
+                            runCatching {
+                                extractDynamicCorridorForTrip(primaryTrip, request.vehicleProfile.type)
+                            }.getOrElse { emptyList() }
+                        } else {
+                            emptyList()
+                        }
+                    }
+                    val altDeferreds = bestResult.alternatives.mapIndexed { idx, _ ->
+                        async {
+                            val altTrip = altArray?.takeIf { idx < it.size() }
+                                ?.get(idx)?.asJsonObject?.getAsJsonObject("trip")
+                            if (altTrip != null) {
+                                runCatching {
+                                    extractDynamicCorridorForTrip(altTrip, request.vehicleProfile.type)
+                                }.getOrElse { emptyList() }
+                            } else {
+                                emptyList()
+                            }
+                        }
+                    }
+
+                    val primaryDynamic = primaryDeferred.await()
+                    val altDynamics = altDeferreds.awaitAll()
+                    bestResult = bestResult.copy(
+                        primary = bestResult.primary.copy(dynamicCorridorItems = primaryDynamic),
+                        alternatives = bestResult.alternatives.mapIndexed { idx, alt ->
+                            alt.copy(dynamicCorridorItems = altDynamics.getOrElse(idx) { emptyList() })
+                        },
+                    )
+                }
+            }
             bestResult
         }
 
@@ -183,6 +226,9 @@ class ValhallaOnlineRoutingEngine(
             addProperty("use_ferry", if (request.allowFerries) 0.5 else 0.0)
             addProperty("use_tolls", tollWeight)
             addProperty("use_highways", highwayWeight)
+            if (request.optimization == RouteOptimization.SHORTEST) {
+                addProperty("shortest", true)
+            }
             if (isCamper) {
                 addProperty("height", request.vehicleProfile.heightMeters)
                 addProperty("width", request.vehicleProfile.widthMeters)
@@ -249,6 +295,274 @@ class ValhallaOnlineRoutingEngine(
         return sampleEvenly(forbiddenPoints, maxSamples = 6)
     }
 
+    private fun extractDynamicCorridorForTrip(
+        trip: JsonObject,
+        vehicleType: VehicleType,
+    ): List<CorridorTimelineItem> {
+        val legs = trip.getAsJsonArray("legs") ?: return emptyList()
+        val costing = if (vehicleType == VehicleType.CAMPER) "truck" else "auto"
+        val items = mutableListOf<CorridorTimelineItem>()
+        var legStartMeters = 0.0
+
+        for (legIdx in 0 until legs.size()) {
+            val leg = legs[legIdx].asJsonObject
+            val shape = leg.get("shape")?.asString ?: continue
+            val decoded = PolylineDecoder.decode(shape, precision = 6)
+            if (decoded.size < 2) continue
+
+            val tracePayload = JsonObject().apply {
+                addProperty("encoded_polyline", shape)
+                addProperty("shape_match", "edge_walk")
+                addProperty("costing", costing)
+                add(
+                    "filters",
+                    JsonObject().apply {
+                        add(
+                            "attributes",
+                            JsonArray().apply {
+                                add("edge.toll")
+                                add("edge.tunnel")
+                                add("edge.use")
+                                add("edge.length")
+                                add("edge.names")
+                                add("edge.begin_shape_index")
+                                add("edge.end_shape_index")
+                                add("node.admin_index")
+                                add("admin.country_code")
+                            },
+                        )
+                        addProperty("action", "include")
+                    },
+                )
+            }.toString()
+
+            val traceBody = postJson(traceEndpointUrl, tracePayload)
+            items += parseDynamicCorridorFromTrace(
+                traceJson = traceBody,
+                decodedShape = decoded,
+                legOffsetMeters = legStartMeters,
+                legIndex = legIdx,
+            )
+            legStartMeters += RouteGeometry.polylineLengthMeters(decoded)
+        }
+        return items
+    }
+
+    /**
+     * Dynamically extracts country borders, tunnels, toll stretches, car trains (`rail_ferry`),
+     * and car ferries (`ferry`) directly from Valhalla `/trace_attributes` with zero hardcoded routes.
+     */
+    internal fun parseDynamicCorridorFromTrace(
+        traceJson: String,
+        decodedShape: List<GeoPoint>,
+        legOffsetMeters: Double = 0.0,
+        legIndex: Int = 0,
+    ): List<CorridorTimelineItem> {
+        val traceRoot = JsonParser.parseString(traceJson).asJsonObject
+        val admins = traceRoot.getAsJsonArray("admins")
+        val countryCodes = if (admins != null) {
+            (0 until admins.size()).map { idx ->
+                admins[idx].asJsonObject.get("country_code")?.asString?.uppercase().orEmpty()
+            }
+        } else {
+            emptyList()
+        }
+        val edges = traceRoot.getAsJsonArray("edges") ?: return emptyList()
+
+        val items = mutableListOf<CorridorTimelineItem>()
+        var cumulativeMeters = legOffsetMeters
+        var prevCountry: String? = null
+        var activeTunnelStart: Double? = null
+        var activeTunnelLen = 0.0
+        var activeTunnelLoc: GeoPoint? = null
+        var activeTunnelName: String? = null
+
+        var activeTollStart: Double? = null
+        var activeTollLen = 0.0
+        var activeTollLoc: GeoPoint? = null
+        var activeTollCountry: String? = null
+        var activeTollName: String? = null
+
+        var activeFerryStart: Double? = null
+        var activeFerryLen = 0.0
+        var activeFerryLoc: GeoPoint? = null
+        var activeFerryName: String? = null
+
+        var activeCarTrainStart: Double? = null
+        var activeCarTrainLen = 0.0
+        var activeCarTrainLoc: GeoPoint? = null
+        var activeCarTrainName: String? = null
+
+        fun flushTunnel(idx: Int) {
+            val start = activeTunnelStart ?: return
+            if (activeTunnelLen >= 350.0) {
+                items += CorridorTimelineItem(
+                    id = "dyn-tunnel-$legIndex-$idx",
+                    type = CorridorItemType.TUNNEL,
+                    routeDistanceMeters = start,
+                    label = activeTunnelName ?: "Tunnel (${(activeTunnelLen / 1000.0).let { "%.1f km".format(java.util.Locale.US, it) }})",
+                    details = "OSM tunnel",
+                    location = activeTunnelLoc,
+                    lengthMeters = activeTunnelLen,
+                )
+            }
+            activeTunnelStart = null
+            activeTunnelLen = 0.0
+            activeTunnelLoc = null
+            activeTunnelName = null
+        }
+
+        fun flushToll(idx: Int) {
+            val start = activeTollStart ?: return
+            if (activeTollLen >= 400.0) {
+                val ctry = activeTollCountry?.let { "$it " }.orEmpty()
+                val roadSuffix = activeTollName?.let { ": $it" }.orEmpty()
+                items += CorridorTimelineItem(
+                    id = "dyn-toll-$legIndex-$idx",
+                    type = CorridorItemType.TOLL,
+                    routeDistanceMeters = start,
+                    label = "${ctry}Toll / Vignette$roadSuffix",
+                    details = "${"%.1f km".format(java.util.Locale.US, activeTollLen / 1000.0)}",
+                    location = activeTollLoc,
+                    lengthMeters = activeTollLen,
+                    toCountryCode = activeTollCountry,
+                )
+            }
+            activeTollStart = null
+            activeTollLen = 0.0
+            activeTollLoc = null
+            activeTollCountry = null
+            activeTollName = null
+        }
+
+        fun flushFerry(idx: Int) {
+            val start = activeFerryStart ?: return
+            items += CorridorTimelineItem(
+                id = "dyn-ferry-$legIndex-$idx",
+                type = CorridorItemType.FERRY,
+                routeDistanceMeters = start,
+                label = activeFerryName?.let { "Car Ferry: $it" } ?: "Car Ferry Crossing",
+                details = "Vehicle ferry",
+                location = activeFerryLoc,
+                lengthMeters = activeFerryLen,
+            )
+            activeFerryStart = null
+            activeFerryLen = 0.0
+            activeFerryLoc = null
+            activeFerryName = null
+        }
+
+        fun flushCarTrain(idx: Int) {
+            val start = activeCarTrainStart ?: return
+            items += CorridorTimelineItem(
+                id = "dyn-cartrain-$legIndex-$idx",
+                type = CorridorItemType.CAR_TRAIN,
+                routeDistanceMeters = start,
+                label = activeCarTrainName?.let { "Car Train: $it" } ?: "Car Train Shuttle",
+                details = "Autoverlad",
+                location = activeCarTrainLoc,
+                lengthMeters = activeCarTrainLen,
+            )
+            activeCarTrainStart = null
+            activeCarTrainLen = 0.0
+            activeCarTrainLoc = null
+            activeCarTrainName = null
+        }
+
+        for (i in 0 until edges.size()) {
+            val edge = edges[i].asJsonObject
+            val edgeLenMeters = (edge.get("length")?.asDouble ?: 0.0) * 1_000.0
+            val bsi = (edge.get("begin_shape_index")?.asInt ?: 0).coerceIn(0, decodedShape.lastIndex)
+            val edgeStartLoc = decodedShape[bsi]
+            val adminIdx = edge.getAsJsonObject("end_node")?.get("admin_index")?.asInt
+            val country = adminIdx?.let { countryCodes.getOrNull(it) }?.takeIf { it.length == 2 }
+            val names = edge.getAsJsonArray("names")?.firstOrNull()?.asString?.takeIf { it.isNotBlank() }
+            val use = edge.get("use")?.asString.orEmpty().lowercase()
+            val isTunnel = edge.get("tunnel")?.asBoolean == true
+            val isToll = edge.get("toll")?.asBoolean == true
+
+            // Country border transition
+            if (country != null && prevCountry != null && country != prevCountry) {
+                items += CorridorTimelineItem(
+                    id = "dyn-border-$legIndex-$i-$prevCountry-$country",
+                    type = CorridorItemType.BORDER,
+                    routeDistanceMeters = cumulativeMeters,
+                    label = "Border $prevCountry → $country",
+                    details = "International crossing",
+                    location = edgeStartLoc,
+                    fromCountryCode = prevCountry,
+                    toCountryCode = country,
+                )
+            }
+            if (country != null) prevCountry = country
+
+            // Merge consecutive Car Train (rail_ferry) edges into a single stretch
+            if (use == "rail_ferry") {
+                if (activeCarTrainStart == null) {
+                    activeCarTrainStart = cumulativeMeters
+                    activeCarTrainLoc = edgeStartLoc
+                    activeCarTrainName = names
+                } else if (activeCarTrainName == null && names != null) {
+                    activeCarTrainName = names
+                }
+                activeCarTrainLen += edgeLenMeters
+            } else {
+                flushCarTrain(i)
+            }
+
+            // Merge consecutive Car Ferry (ferry) edges into a single stretch
+            if (use == "ferry") {
+                if (activeFerryStart == null) {
+                    activeFerryStart = cumulativeMeters
+                    activeFerryLoc = edgeStartLoc
+                    activeFerryName = names
+                } else if (activeFerryName == null && names != null) {
+                    activeFerryName = names
+                }
+                activeFerryLen += edgeLenMeters
+            } else {
+                flushFerry(i)
+            }
+
+            if (isTunnel) {
+                if (activeTunnelStart == null) {
+                    activeTunnelStart = cumulativeMeters
+                    activeTunnelLoc = edgeStartLoc
+                    activeTunnelName = names
+                } else if (activeTunnelName == null && names != null) {
+                    activeTunnelName = names
+                }
+                activeTunnelLen += edgeLenMeters
+            } else {
+                flushTunnel(i)
+            }
+
+            if (isToll) {
+                if (activeTollStart != null && country != null && activeTollCountry != null && country != activeTollCountry) {
+                    flushToll(i)
+                }
+                if (activeTollStart == null) {
+                    activeTollStart = cumulativeMeters
+                    activeTollLoc = edgeStartLoc
+                    activeTollCountry = country
+                    activeTollName = names
+                } else if (activeTollName == null && names != null) {
+                    activeTollName = names
+                }
+                activeTollLen += edgeLenMeters
+            } else {
+                flushToll(i)
+            }
+
+            cumulativeMeters += edgeLenMeters
+        }
+        flushCarTrain(edges.size())
+        flushFerry(edges.size())
+        flushTunnel(edges.size())
+        flushToll(edges.size())
+        return items
+    }
+
     internal fun extractForbiddenPointsFromTrace(
         traceJson: String,
         decodedShape: List<GeoPoint>,
@@ -313,16 +627,21 @@ class ValhallaOnlineRoutingEngine(
         }
     }
 
-    internal fun parseResponse(json: String, vehicleType: VehicleType): RouteResult {
+    internal fun parseResponse(
+        json: String,
+        vehicleType: VehicleType,
+        optimization: RouteOptimization = RouteOptimization.FASTEST,
+    ): RouteResult {
         val root = JsonParser.parseString(json).asJsonObject
         val trip = root.getAsJsonObject("trip")
             ?: throw IllegalStateException("Missing 'trip' object in Valhalla response")
 
+        val modeTag = if (optimization == RouteOptimization.SHORTEST) "shortest" else "fastest"
         val primary = parseTrip(
             trip = trip,
             id = "valhalla-primary",
             vehicleType = vehicleType,
-            summaryPrefix = "Paved (${vehicleType.name.lowercase()})",
+            summaryPrefix = "Paved (${vehicleType.name.lowercase()}, $modeTag)",
         )
 
         val alternatives = mutableListOf<Route>()
@@ -445,6 +764,6 @@ class ValhallaOnlineRoutingEngine(
     companion object {
         const val DEFAULT_VALHALLA_ENDPOINT = "https://valhalla1.openstreetmap.de/route"
         const val DEFAULT_VALHALLA_TRACE_ENDPOINT = "https://valhalla1.openstreetmap.de/trace_attributes"
-        private const val MAX_EXCLUDE_LOCATIONS = 12
+        private const val MAX_EXCLUDE_LOCATIONS = 24
     }
 }
