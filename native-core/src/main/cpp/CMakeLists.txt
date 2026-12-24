@@ -13,3 +13,4 @@ add_library(
 )
 
 target_compile_options(veyo_native_core PRIVATE -Wall -Wextra)
+target_link_options(veyo_native_core PRIVATE "-Wl,-z,max-page-size=16384")
