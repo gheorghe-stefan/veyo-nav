@@ -1,6 +1,10 @@
 package com.veyo.nav.ui
 
+import android.content.res.Configuration
 import android.graphics.Color
+import android.view.Gravity
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -10,12 +14,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.veyo.nav.domain.model.GeoPoint
+import com.veyo.nav.domain.model.PositionSource
 import com.veyo.nav.domain.model.Route
 import org.maplibre.android.MapLibre
 import org.maplibre.android.camera.CameraPosition
@@ -24,16 +32,25 @@ import org.maplibre.android.geometry.LatLng
 import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
+import org.maplibre.android.style.expressions.Expression
 import org.maplibre.android.style.layers.CircleLayer
+import org.maplibre.android.style.layers.FillExtrusionLayer
+import org.maplibre.android.style.layers.HillshadeLayer
 import org.maplibre.android.style.layers.LineLayer
 import org.maplibre.android.style.layers.Property
 import org.maplibre.android.style.layers.PropertyFactory
 import org.maplibre.android.style.sources.GeoJsonSource
+import org.maplibre.android.style.sources.RasterDemSource
+import org.maplibre.android.style.sources.TileSet
+import org.maplibre.android.style.sources.VectorSource
 import org.maplibre.geojson.Feature
 import org.maplibre.geojson.FeatureCollection
 import org.maplibre.geojson.LineString
 import org.maplibre.geojson.Point
 
+private const val DEM_SOURCE_ID = "veyo-dem-source"
+private const val HILLSHADE_LAYER_ID = "veyo-hillshade-layer"
+private const val BUILDINGS_3D_LAYER_ID = "veyo-buildings-3d-layer"
 private const val ROUTE_SOURCE_ID = "veyo-route-source"
 private const val ROUTE_CASING_LAYER_ID = "veyo-route-casing-layer"
 private const val ROUTE_LINE_LAYER_ID = "veyo-route-line-layer"
@@ -45,16 +62,29 @@ private const val TAPPED_LAYER_ID = "veyo-tapped-layer"
 private const val VEHICLE_SOURCE_ID = "veyo-vehicle-source"
 private const val VEHICLE_HALO_LAYER_ID = "veyo-vehicle-halo-layer"
 private const val VEHICLE_DOT_LAYER_ID = "veyo-vehicle-dot-layer"
+private const val AWS_TERRARIUM_DEM_URL =
+    "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
 
+/**
+ * MapLibre Native canvas supporting:
+ * - Safe inset bounds for MapLibre's compass & attribution so nothing overlaps the status bar / battery icon
+ * - True lower-third **3D Heading-Up Navigation Camera** (`tilt = 60°`, `zoom = 16.5`) while moving & following
+ * - Flat **2D Overhead Mode** (`tilt = 0°`, `bearing = 0°`) when idle or panning manually
+ * - **3D Extruded Buildings** (`FillExtrusionLayer`) + **30m Alpine DEM Hillshade** (`RasterDemSource`)
+ */
 @Composable
 fun MapLibreCanvas(
     styleUri: String,
+    isNightTheme: Boolean,
+    terrainHillshadeEnabled: Boolean,
     origin: GeoPoint,
     destination: GeoPoint?,
     intermediateWaypoints: List<GeoPoint>,
     pendingMapTap: GeoPoint?,
     activeRoute: Route?,
     vehiclePosition: GeoPoint,
+    vehicleBearingDegrees: Double,
+    positionSource: PositionSource,
     isDemoDriving: Boolean,
     isCameraFollowing: Boolean,
     cameraCenterRequestId: Long,
@@ -64,7 +94,17 @@ fun MapLibreCanvas(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val density = LocalDensity.current
+    val configuration = LocalConfiguration.current
+    val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     val lifecycleOwner = LocalLifecycleOwner.current
+    val statusBarTopPx = WindowInsets.statusBars.getTop(density)
+    val compassTopMarginPx = statusBarTopPx + with(density) { (if (isLandscape) 148.dp else 196.dp).roundToPx() }
+    val sideMarginPx = with(density) { 14.dp.roundToPx() }
+    val bottomControlMarginPx = with(density) { (if (isLandscape) 24.dp else 112.dp).roundToPx() }
+    val naviHorizonPaddingPx = with(density) { (if (isLandscape) 96.dp else 180.dp).toPx().toDouble() }
+    val naviRightPaddingPx = with(density) { (if (isLandscape) 260.dp else 0.dp).toPx().toDouble() }
+
     val latestOnMapClick by rememberUpdatedState(onMapClick)
     val latestOnUserPannedMap by rememberUpdatedState(onUserPannedMap)
     val latestOnStyleLoadFailed by rememberUpdatedState(onStyleLoadFailed)
@@ -99,41 +139,128 @@ fun MapLibreCanvas(
         if (loadedStyleUri == styleUri) return@LaunchedEffect
         loadedStyleUri = styleUri
         map.setStyle(Style.Builder().fromUri(styleUri)) { style ->
+            ensureTerrainAnd3dLayers(style, isNightTheme, terrainHillshadeEnabled)
             ensureOverlayLayers(style)
-            updateOverlays(style, origin, destination, intermediateWaypoints, pendingMapTap, activeRoute, vehiclePosition)
+            updateOverlays(
+                style = style,
+                origin = origin,
+                destination = destination,
+                intermediateWaypoints = intermediateWaypoints,
+                pendingMapTap = pendingMapTap,
+                activeRoute = activeRoute,
+                vehiclePosition = vehiclePosition,
+                positionSource = positionSource,
+            )
         }
     }
 
-    LaunchedEffect(mapLibreMap, origin, destination, intermediateWaypoints, pendingMapTap, activeRoute, vehiclePosition) {
+    LaunchedEffect(mapLibreMap, terrainHillshadeEnabled, isNightTheme) {
+        val style = mapLibreMap?.style ?: return@LaunchedEffect
+        if (!style.isFullyLoaded) return@LaunchedEffect
+        ensureTerrainAnd3dLayers(style, isNightTheme, terrainHillshadeEnabled)
+    }
+
+    LaunchedEffect(
+        mapLibreMap,
+        origin,
+        destination,
+        intermediateWaypoints,
+        pendingMapTap,
+        activeRoute,
+        vehiclePosition,
+        positionSource,
+    ) {
         val style = mapLibreMap?.style ?: return@LaunchedEffect
         if (!style.isFullyLoaded) return@LaunchedEffect
         ensureOverlayLayers(style)
-        updateOverlays(style, origin, destination, intermediateWaypoints, pendingMapTap, activeRoute, vehiclePosition)
-    }
-
-    LaunchedEffect(mapLibreMap, vehiclePosition, isDemoDriving, isCameraFollowing) {
-        if (!isDemoDriving || !isCameraFollowing) return@LaunchedEffect
-        val map = mapLibreMap ?: return@LaunchedEffect
-        map.animateCamera(
-            CameraUpdateFactory.newLatLng(
-                LatLng(vehiclePosition.latitude, vehiclePosition.longitude),
-            ),
-            200,
+        updateOverlays(
+            style = style,
+            origin = origin,
+            destination = destination,
+            intermediateWaypoints = intermediateWaypoints,
+            pendingMapTap = pendingMapTap,
+            activeRoute = activeRoute,
+            vehiclePosition = vehiclePosition,
+            positionSource = positionSource,
         )
     }
 
-    LaunchedEffect(mapLibreMap, cameraCenterRequestId) {
-        if (cameraCenterRequestId == 0L) return@LaunchedEffect
+    // Keep MapLibre compass & logo margins synced on rotation
+    LaunchedEffect(mapLibreMap, isLandscape, compassTopMarginPx, bottomControlMarginPx) {
         val map = mapLibreMap ?: return@LaunchedEffect
-        map.animateCamera(
+        map.uiSettings.apply {
+            compassGravity = Gravity.TOP or Gravity.START
+            setCompassMargins(sideMarginPx, compassTopMarginPx, 0, 0)
+            setLogoMargins(sideMarginPx, 0, 0, bottomControlMarginPx)
+            setAttributionMargins(sideMarginPx, 0, 0, bottomControlMarginPx)
+        }
+    }
+
+    // Smooth lower-third 3D heading-up navigation camera while moving & following
+    LaunchedEffect(
+        mapLibreMap,
+        vehiclePosition,
+        vehicleBearingDegrees,
+        isDemoDriving,
+        isCameraFollowing,
+        isLandscape,
+    ) {
+        if (!isDemoDriving || !isCameraFollowing) return@LaunchedEffect
+        val map = mapLibreMap ?: return@LaunchedEffect
+        map.easeCamera(
             CameraUpdateFactory.newCameraPosition(
                 CameraPosition.Builder()
                     .target(LatLng(vehiclePosition.latitude, vehiclePosition.longitude))
-                    .zoom(13.5)
+                    .bearing(vehicleBearingDegrees)
+                    .tilt(60.0)
+                    .zoom(16.5)
+                    .padding(0.0, naviHorizonPaddingPx, naviRightPaddingPx, 0.0)
                     .build(),
             ),
-            500,
+            200,
+            false,
         )
+    }
+
+    // Flatten back to 2D overhead when idle or manually panning
+    LaunchedEffect(mapLibreMap, isDemoDriving, isCameraFollowing) {
+        val map = mapLibreMap ?: return@LaunchedEffect
+        if (!isDemoDriving || !isCameraFollowing) {
+            if (map.cameraPosition.tilt > 1.0) {
+                map.animateCamera(
+                    CameraUpdateFactory.newCameraPosition(
+                        CameraPosition.Builder(map.cameraPosition)
+                            .tilt(0.0)
+                            .bearing(0.0)
+                            .padding(0.0, 0.0, naviRightPaddingPx, 0.0)
+                            .build(),
+                    ),
+                    350,
+                )
+            }
+        }
+    }
+
+    // Explicit Re-center / Center button press
+    LaunchedEffect(mapLibreMap, cameraCenterRequestId) {
+        if (cameraCenterRequestId == 0L) return@LaunchedEffect
+        val map = mapLibreMap ?: return@LaunchedEffect
+        val builder = CameraPosition.Builder()
+            .target(LatLng(vehiclePosition.latitude, vehiclePosition.longitude))
+        if (isDemoDriving) {
+            builder
+                .tilt(60.0)
+                .bearing(vehicleBearingDegrees)
+                .zoom(16.5)
+                .padding(0.0, naviHorizonPaddingPx, naviRightPaddingPx, 0.0)
+        } else {
+            builder
+                .tilt(0.0)
+                .bearing(0.0)
+                .zoom(13.5)
+                .padding(0.0, 0.0, naviRightPaddingPx, 0.0)
+        }
+        map.animateCamera(CameraUpdateFactory.newCameraPosition(builder.build()), 450)
     }
 
     AndroidView(
@@ -143,9 +270,17 @@ fun MapLibreCanvas(
                 latestOnStyleLoadFailed()
             }
             mapView.getMapAsync { map ->
+                map.uiSettings.apply {
+                    isCompassEnabled = true
+                    compassGravity = Gravity.TOP or Gravity.START
+                    setCompassMargins(sideMarginPx, compassTopMarginPx, 0, 0)
+                    setLogoMargins(sideMarginPx, 0, 0, bottomControlMarginPx)
+                    setAttributionMargins(sideMarginPx, 0, 0, bottomControlMarginPx)
+                }
                 map.cameraPosition = CameraPosition.Builder()
                     .target(LatLng(vehiclePosition.latitude, vehiclePosition.longitude))
                     .zoom(13.0)
+                    .tilt(0.0)
                     .build()
                 map.addOnCameraMoveStartedListener { reason ->
                     if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE) {
@@ -161,6 +296,100 @@ fun MapLibreCanvas(
             mapView
         },
     )
+}
+
+private fun ensureTerrainAnd3dLayers(
+    style: Style,
+    isNightTheme: Boolean,
+    terrainHillshadeEnabled: Boolean,
+) {
+    // 1. 30m Alpine DEM Hillshade (free AWS Terrarium elevation tiles)
+    runCatching {
+        if (style.getSource(DEM_SOURCE_ID) == null) {
+            val tileSet = TileSet("2.2.0", AWS_TERRARIUM_DEM_URL).apply {
+                encoding = "terrarium"
+                minZoom = 0f
+                maxZoom = 14f
+            }
+            style.addSource(RasterDemSource(DEM_SOURCE_ID, tileSet, 256))
+        }
+        val existingHillshade = style.getLayer(HILLSHADE_LAYER_ID)
+        val visibility = if (terrainHillshadeEnabled) Property.VISIBLE else Property.NONE
+        if (existingHillshade == null) {
+            val hillshade = HillshadeLayer(HILLSHADE_LAYER_ID, DEM_SOURCE_ID).withProperties(
+                PropertyFactory.hillshadeExaggeration(if (isNightTheme) 0.55f else 0.7f),
+                PropertyFactory.hillshadeShadowColor(
+                    if (isNightTheme) Color.parseColor("#020617") else Color.parseColor("#334155"),
+                ),
+                PropertyFactory.hillshadeHighlightColor(
+                    if (isNightTheme) Color.parseColor("#334155") else Color.parseColor("#FFFFFF"),
+                ),
+                PropertyFactory.hillshadeAccentColor(
+                    if (isNightTheme) Color.parseColor("#0F172A") else Color.parseColor("#64748B"),
+                ),
+                PropertyFactory.visibility(visibility),
+            )
+            // Place below roads/labels when possible so streets remain razor-sharp
+            val anchorLayer = style.layers.firstOrNull { layer ->
+                layer.id.contains("road", ignoreCase = true) ||
+                    layer.id.contains("highway", ignoreCase = true) ||
+                    layer.id.contains("water", ignoreCase = true)
+            }
+            if (anchorLayer != null) {
+                style.addLayerBelow(hillshade, anchorLayer.id)
+            } else {
+                style.addLayer(hillshade)
+            }
+        } else {
+            existingHillshade.setProperties(PropertyFactory.visibility(visibility))
+        }
+    }
+
+    // 2. 3D Extruded Buildings (visible in both Day & Night themes when zoomed in & tilted)
+    runCatching {
+        if (style.getLayer(BUILDINGS_3D_LAYER_ID) == null) {
+            val vectorSource = style.sources
+                .filterIsInstance<VectorSource>()
+                .firstOrNull { src ->
+                    src.id.contains("openmaptiles", ignoreCase = true) ||
+                        src.id.contains("maptiler", ignoreCase = true)
+                }
+            if (vectorSource != null) {
+                val buildingColor = if (isNightTheme) {
+                    Color.parseColor("#2B3B52")
+                } else {
+                    Color.parseColor("#CBD5E1")
+                }
+                val buildings3d = FillExtrusionLayer(BUILDINGS_3D_LAYER_ID, vectorSource.id).apply {
+                    sourceLayer = "building"
+                    minZoom = 14.5f
+                    setProperties(
+                        PropertyFactory.fillExtrusionColor(buildingColor),
+                        PropertyFactory.fillExtrusionOpacity(0.75f),
+                        PropertyFactory.fillExtrusionHeight(
+                            Expression.coalesce(
+                                Expression.get("render_height"),
+                                Expression.literal(12.0f),
+                            ),
+                        ),
+                        PropertyFactory.fillExtrusionBase(
+                            Expression.coalesce(
+                                Expression.get("render_min_height"),
+                                Expression.literal(0.0f),
+                            ),
+                        ),
+                        PropertyFactory.fillExtrusionVerticalGradient(true),
+                    )
+                }
+                val labelAnchor = style.layers.firstOrNull { it.id.contains("label", ignoreCase = true) }
+                if (labelAnchor != null) {
+                    style.addLayerBelow(buildings3d, labelAnchor.id)
+                } else {
+                    style.addLayer(buildings3d)
+                }
+            }
+        }
+    }
 }
 
 private fun ensureOverlayLayers(style: Style) {
@@ -198,10 +427,9 @@ private fun ensureOverlayLayers(style: Style) {
                 PropertyFactory.circleRadius(7f),
                 PropertyFactory.circleStrokeColor(Color.WHITE),
                 PropertyFactory.circleStrokeWidth(2.5f),
-            ).withFilter(org.maplibre.android.style.expressions.Expression.eq(
-                org.maplibre.android.style.expressions.Expression.get("kind"),
-                org.maplibre.android.style.expressions.Expression.literal("origin"),
-            )),
+            ).withFilter(
+                Expression.eq(Expression.get("kind"), Expression.literal("origin")),
+            ),
         )
     }
     if (style.getLayer(WAYPOINT_LAYER_ID) == null) {
@@ -211,10 +439,9 @@ private fun ensureOverlayLayers(style: Style) {
                 PropertyFactory.circleRadius(7.5f),
                 PropertyFactory.circleStrokeColor(Color.WHITE),
                 PropertyFactory.circleStrokeWidth(2.5f),
-            ).withFilter(org.maplibre.android.style.expressions.Expression.eq(
-                org.maplibre.android.style.expressions.Expression.get("kind"),
-                org.maplibre.android.style.expressions.Expression.literal("waypoint"),
-            )),
+            ).withFilter(
+                Expression.eq(Expression.get("kind"), Expression.literal("waypoint")),
+            ),
         )
     }
     if (style.getLayer(DEST_LAYER_ID) == null) {
@@ -224,10 +451,9 @@ private fun ensureOverlayLayers(style: Style) {
                 PropertyFactory.circleRadius(8f),
                 PropertyFactory.circleStrokeColor(Color.WHITE),
                 PropertyFactory.circleStrokeWidth(2.5f),
-            ).withFilter(org.maplibre.android.style.expressions.Expression.eq(
-                org.maplibre.android.style.expressions.Expression.get("kind"),
-                org.maplibre.android.style.expressions.Expression.literal("destination"),
-            )),
+            ).withFilter(
+                Expression.eq(Expression.get("kind"), Expression.literal("destination")),
+            ),
         )
     }
     if (style.getLayer(TAPPED_LAYER_ID) == null) {
@@ -237,10 +463,9 @@ private fun ensureOverlayLayers(style: Style) {
                 PropertyFactory.circleRadius(8.5f),
                 PropertyFactory.circleStrokeColor(Color.WHITE),
                 PropertyFactory.circleStrokeWidth(2.5f),
-            ).withFilter(org.maplibre.android.style.expressions.Expression.eq(
-                org.maplibre.android.style.expressions.Expression.get("kind"),
-                org.maplibre.android.style.expressions.Expression.literal("tapped"),
-            )),
+            ).withFilter(
+                Expression.eq(Expression.get("kind"), Expression.literal("tapped")),
+            ),
         )
     }
 
@@ -276,6 +501,7 @@ private fun updateOverlays(
     pendingMapTap: GeoPoint?,
     activeRoute: Route?,
     vehiclePosition: GeoPoint,
+    positionSource: PositionSource,
 ) {
     val routeSource = style.getSourceAs<GeoJsonSource>(ROUTE_SOURCE_ID)
     if (activeRoute != null && activeRoute.geometry.size >= 2) {
@@ -310,6 +536,14 @@ private fun updateOverlays(
     }
     style.getSourceAs<GeoJsonSource>(PINS_SOURCE_ID)
         ?.setGeoJson(FeatureCollection.fromFeatures(pinFeatures))
+
+    val dotColor = when (positionSource) {
+        PositionSource.GNSS -> Color.parseColor("#0F766E")
+        PositionSource.DEAD_RECKONING -> Color.parseColor("#F59E0B")
+        PositionSource.LOST -> Color.parseColor("#EF4444")
+    }
+    style.getLayerAs<CircleLayer>(VEHICLE_DOT_LAYER_ID)
+        ?.setProperties(PropertyFactory.circleColor(dotColor))
 
     style.getSourceAs<GeoJsonSource>(VEHICLE_SOURCE_ID)
         ?.setGeoJson(Feature.fromGeometry(Point.fromLngLat(vehiclePosition.longitude, vehiclePosition.latitude)))

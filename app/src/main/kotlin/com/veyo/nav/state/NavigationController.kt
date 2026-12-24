@@ -2,19 +2,25 @@ package com.veyo.nav.state
 
 import com.veyo.nav.data.positioning.SimulatedPositioningEngine
 import com.veyo.nav.domain.model.BoundingBox
+import com.veyo.nav.domain.model.DefaultGuidanceArbiter
+import com.veyo.nav.domain.model.FusedPosition
 import com.veyo.nav.domain.model.GeoPoint
 import com.veyo.nav.domain.model.MapProviderId
 import com.veyo.nav.domain.model.MapStyleSpec
 import com.veyo.nav.domain.model.MapThemeMode
 import com.veyo.nav.domain.model.NavigationSessionSnapshot
+import com.veyo.nav.domain.model.OffRouteDetector
 import com.veyo.nav.domain.model.Poi
 import com.veyo.nav.domain.model.PoiCategory
+import com.veyo.nav.domain.model.PositionSource
 import com.veyo.nav.domain.model.RegionPackStatus
 import com.veyo.nav.domain.model.Route
 import com.veyo.nav.domain.model.RouteGeometry
 import com.veyo.nav.domain.model.RouteRequest
+import com.veyo.nav.domain.model.TurnInstruction
 import com.veyo.nav.domain.model.VehicleProfile
 import com.veyo.nav.domain.model.Waypoint
+import com.veyo.nav.domain.port.IGuidanceArbiter
 import com.veyo.nav.domain.port.IMapStyleProvider
 import com.veyo.nav.domain.port.IOfflinePackManager
 import com.veyo.nav.domain.port.IPoiRepository
@@ -54,13 +60,20 @@ data class NavigationUiState(
     val isRouting: Boolean = false,
     val vehiclePosition: GeoPoint = DEFAULT_HOME_ORIGIN,
     val vehicleBearingDegrees: Double = 0.0,
+    val positionSource: PositionSource = PositionSource.GNSS,
+    val positionConfidence: Double = 1.0,
     val currentSpeedKmh: Int = 0,
     val currentSpeedLimitKmh: Int? = null,
+    val activeInstruction: TurnInstruction? = null,
+    val isVoiceMuted: Boolean = false,
+    val isTunnelDropoutSimulated: Boolean = false,
+    val isOffRouteDriftSimulated: Boolean = false,
     val demoProgressMeters: Double = 0.0,
     val isDemoDriving: Boolean = false,
     val demoSpeedMultiplier: Double = 1.0,
     val vehicleProfile: VehicleProfile = VehicleProfile.defaultCar(),
     val mapTheme: MapThemeMode = MapThemeMode.AUTO,
+    val terrainHillshadeEnabled: Boolean = true,
     val preferredProvider: MapProviderId = MapProviderId.MAPTILER,
     val mapTilerApiKey: String = "",
     val activeStyle: MapStyleSpec,
@@ -90,7 +103,8 @@ data class NavigationUiState(
 
 /**
  * Pure Kotlin navigation state holder (decoupled from Compose/Activity for Android Auto readiness).
- * Persists [NavigationSessionSnapshot] atomically on every state change for crash recovery.
+ * Wires M3 GuidanceArbiter + TTS, OffRouteDetector + automatic rerouting, tunnel dead reckoning,
+ * and atomic session persistence.
  */
 class NavigationController(
     private val routingEngine: IRoutingEngine,
@@ -98,6 +112,9 @@ class NavigationController(
     private val sessionRepository: ISessionRepository,
     private val poiRepository: IPoiRepository,
     private val offlinePackManager: IOfflinePackManager,
+    private val guidanceArbiter: IGuidanceArbiter = DefaultGuidanceArbiter(),
+    private val offRouteDetector: OffRouteDetector = OffRouteDetector(),
+    private val onSpeakInstruction: (TurnInstruction) -> Unit = {},
     private val simulator: SimulatedPositioningEngine = SimulatedPositioningEngine(),
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
 ) {
@@ -128,8 +145,6 @@ class NavigationController(
                 if (playback == null) return@collect
                 _uiState.update { state ->
                     state.copy(
-                        vehiclePosition = playback.location,
-                        vehicleBearingDegrees = playback.bearingDegrees,
                         currentSpeedKmh = playback.speedKmh.toInt(),
                         currentSpeedLimitKmh = playback.speedLimitKmh,
                         demoProgressMeters = playback.distanceMeters,
@@ -145,10 +160,68 @@ class NavigationController(
             }
         }
         scope.launch {
+            simulator.positions.collect { position ->
+                handleFusedPosition(position)
+            }
+        }
+        scope.launch {
             simulator.isPlaying.collect { playing ->
                 _uiState.update { it.copy(isDemoDriving = playing) }
             }
         }
+    }
+
+    private fun handleFusedPosition(position: FusedPosition) {
+        val state = _uiState.value
+        val route = state.activeRoute
+        val now = position.timestampEpochMs
+
+        val instruction = if (route != null) {
+            guidanceArbiter.evaluate(route, position, now)
+        } else {
+            null
+        }
+
+        if (instruction != null && instruction.shouldSpeak && !state.isVoiceMuted) {
+            onSpeakInstruction(instruction)
+        }
+
+        _uiState.update {
+            it.copy(
+                vehiclePosition = position.location,
+                vehicleBearingDegrees = position.bearingDegrees,
+                positionSource = position.source,
+                positionConfidence = position.confidence,
+                activeInstruction = instruction,
+            )
+        }
+
+        if (route != null && !state.isRouting) {
+            val offRoute = offRouteDetector.evaluate(route, position, now)
+            if (offRoute.shouldReroute) {
+                triggerAutomaticReroute(fromLocation = position.location)
+            }
+        }
+    }
+
+    private fun triggerAutomaticReroute(fromLocation: GeoPoint) {
+        val state = _uiState.value
+        val dest = state.destination ?: return
+        val wasPlaying = state.isDemoDriving
+        simulator.setOffRouteDriftActive(false)
+        _uiState.update {
+            it.copy(
+                origin = fromLocation,
+                isOffRouteDriftSimulated = false,
+                statusBanner = "Off-route (>50m) — recalculating...",
+            )
+        }
+        calculateRouteTo(
+            destination = dest,
+            intermediateWaypoints = state.intermediateWaypoints,
+            label = state.destinationLabel,
+            autoStartDemo = wasPlaying,
+        )
     }
 
     private fun observeOfflinePacks() {
@@ -197,6 +270,8 @@ class NavigationController(
             }
 
             if (route != null) {
+                guidanceArbiter.reset()
+                offRouteDetector.reset()
                 simulator.setSpeedMultiplier(saved.demoSpeedMultiplier)
                 simulator.loadRoute(route, saved.demoProgressMeters)
                 if (saved.isDemoDriving) {
@@ -260,9 +335,6 @@ class NavigationController(
         }
     }
 
-    /**
-     * Inserts tapped point C as an intermediate stop before final destination B (A -> C -> B).
-     */
     fun addPendingTapAsWaypoint() {
         val state = _uiState.value
         val tapped = state.pendingMapTap ?: return
@@ -276,9 +348,6 @@ class NavigationController(
         )
     }
 
-    /**
-     * Moves current destination B into intermediate stops and makes tapped point C the new final destination (A -> B -> C).
-     */
     fun extendRouteToPendingTap() {
         val state = _uiState.value
         val tapped = state.pendingMapTap ?: return
@@ -310,6 +379,7 @@ class NavigationController(
         destination: GeoPoint,
         intermediateWaypoints: List<GeoPoint>,
         label: String?,
+        autoStartDemo: Boolean = false,
     ) {
         scope.launch {
             val state = _uiState.value
@@ -342,12 +412,16 @@ class NavigationController(
             }
 
             val route = result.primary
+            guidanceArbiter.reset()
+            offRouteDetector.reset()
             simulator.setSpeedMultiplier(state.demoSpeedMultiplier)
             simulator.loadRoute(route, 0.0)
             lastPersistedProgressMeters = 0.0
 
             val fallbackNotice = if (route.id.startsWith("stub")) {
                 "Offline fallback route (no routing server)"
+            } else if (autoStartDemo) {
+                "Rerouted — resuming navigation"
             } else {
                 label?.let { "Route to $it" }
             }
@@ -361,13 +435,20 @@ class NavigationController(
                     alternativeRoutes = result.alternatives,
                     isRouting = false,
                     vehiclePosition = start,
+                    positionSource = PositionSource.GNSS,
+                    positionConfidence = 1.0,
+                    isTunnelDropoutSimulated = false,
+                    isOffRouteDriftSimulated = false,
                     demoProgressMeters = 0.0,
-                    isDemoDriving = false,
+                    isDemoDriving = autoStartDemo,
                     currentSpeedKmh = 0,
                     currentSpeedLimitKmh = route.steps.firstOrNull()?.speedLimitKmh,
                     statusBanner = fallbackNotice,
-                    activePanel = NavPanel.ROUTE,
+                    activePanel = if (autoStartDemo) NavPanel.NONE else NavPanel.ROUTE,
                 )
+            }
+            if (autoStartDemo) {
+                simulator.start()
             }
             persistCurrentState()
         }
@@ -378,6 +459,8 @@ class NavigationController(
         val currentPrimary = state.activeRoute ?: return
         val newAlternatives = (state.alternativeRoutes.filter { it.id != route.id } + currentPrimary)
             .take(RouteRequest.MAX_ALTERNATIVES)
+        guidanceArbiter.reset()
+        offRouteDetector.reset()
         simulator.stop()
         simulator.loadRoute(route, 0.0)
         lastPersistedProgressMeters = 0.0
@@ -392,6 +475,32 @@ class NavigationController(
             )
         }
         persistCurrentState()
+    }
+
+    fun toggleVoiceMute() {
+        _uiState.update { it.copy(isVoiceMuted = !it.isVoiceMuted) }
+    }
+
+    fun toggleTunnelDropout() {
+        val next = !_uiState.value.isTunnelDropoutSimulated
+        simulator.setTunnelDropoutActive(next)
+        _uiState.update {
+            it.copy(
+                isTunnelDropoutSimulated = next,
+                statusBanner = if (next) "Tunnel mode: GPS lost → Dead Reckoning active" else "GNSS signal restored",
+            )
+        }
+    }
+
+    fun toggleOffRouteDrift() {
+        val next = !_uiState.value.isOffRouteDriftSimulated
+        simulator.setOffRouteDriftActive(next)
+        _uiState.update {
+            it.copy(
+                isOffRouteDriftSimulated = next,
+                statusBanner = if (next) "Simulating 90m off-route drift (reroutes in 3s)..." else null,
+            )
+        }
     }
 
     fun onSearchQueryChanged(query: String) {
@@ -454,6 +563,7 @@ class NavigationController(
             _uiState.update {
                 it.copy(
                     isCameraFollowing = true,
+                    activePanel = NavPanel.NONE,
                     cameraCenterRequestId = it.cameraCenterRequestId + 1L,
                 )
             }
@@ -475,6 +585,8 @@ class NavigationController(
 
     fun clearRoute() {
         simulator.clear()
+        guidanceArbiter.reset()
+        offRouteDetector.reset()
         lastPersistedProgressMeters = 0.0
         _uiState.update { state ->
             state.copy(
@@ -484,8 +596,13 @@ class NavigationController(
                 pendingMapTap = null,
                 activeRoute = null,
                 alternativeRoutes = emptyList(),
+                activeInstruction = null,
                 vehiclePosition = state.origin,
                 vehicleBearingDegrees = 0.0,
+                positionSource = PositionSource.GNSS,
+                positionConfidence = 1.0,
+                isTunnelDropoutSimulated = false,
+                isOffRouteDriftSimulated = false,
                 currentSpeedKmh = 0,
                 currentSpeedLimitKmh = null,
                 demoProgressMeters = 0.0,
@@ -532,6 +649,10 @@ class NavigationController(
             MapThemeMode.NIGHT
         }
         setMapTheme(next)
+    }
+
+    fun toggleTerrainHillshade() {
+        _uiState.update { it.copy(terrainHillshadeEnabled = !it.terrainHillshadeEnabled) }
     }
 
     fun setPreferredProvider(provider: MapProviderId) {

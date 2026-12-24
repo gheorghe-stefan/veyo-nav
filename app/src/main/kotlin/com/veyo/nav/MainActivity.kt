@@ -17,12 +17,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.core.content.ContextCompat
 import com.veyo.nav.data.map.DefaultMapStyleProvider
 import com.veyo.nav.data.poi.HybridPoiRepository
+import com.veyo.nav.data.positioning.SimulatedPositioningEngine
 import com.veyo.nav.data.routing.FallbackRoutingEngine
 import com.veyo.nav.data.routing.StubRoutingEngine
 import com.veyo.nav.data.routing.ValhallaOnlineRoutingEngine
 import com.veyo.nav.data.session.AtomicFileSessionRepository
+import com.veyo.nav.domain.model.DeadReckoningKinematics
+import com.veyo.nav.domain.model.DeadReckoningStepResult
 import com.veyo.nav.domain.model.GeoPoint
 import com.veyo.nav.domain.model.MapThemeMode
+import com.veyo.nav.guidance.VoiceGuidanceSpeaker
 import com.veyo.nav.nativecore.NativeCoreBridge
 import com.veyo.nav.packs.MapLibreOfflinePackManager
 import com.veyo.nav.state.NavigationController
@@ -30,12 +34,13 @@ import com.veyo.nav.ui.VeyoNavigationScreen
 import java.io.File
 
 /**
- * Minimal Compose shell wiring M2 MapLibre 2D, real Valhalla road routing with offline stub fallback,
- * regional offline pack downloads, hybrid POI + AccessPoint search, Demo Drive, and atomic crash recovery.
+ * Minimal Compose shell wiring M3 Voice TTS Guidance, C++17 Tunnel Dead Reckoning,
+ * Off-Route Rerouting, Auto 3D Navi Camera, Valhalla road routing, offline packs, and crash recovery.
  */
 class MainActivity : ComponentActivity() {
 
     private lateinit var controller: NavigationController
+    private var voiceSpeaker: VoiceGuidanceSpeaker? = null
 
     private val locationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
@@ -50,6 +55,18 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        val speaker = VoiceGuidanceSpeaker(applicationContext)
+        voiceSpeaker = speaker
+
+        val nativeKinematics = DeadReckoningKinematics { dist, speed, accel, dt, outage, total ->
+            val res = NativeCoreBridge.advanceDeadReckoning(dist, speed, accel, dt, outage, total)
+            DeadReckoningStepResult(
+                nextDistanceMeters = res[0],
+                nextSpeedMps = res[1],
+                confidence = res[2],
+            )
+        }
+
         val sessionFile = File(filesDir, "veyo_session.properties")
         val routingEngine = FallbackRoutingEngine(
             primary = ValhallaOnlineRoutingEngine(),
@@ -61,6 +78,8 @@ class MainActivity : ComponentActivity() {
             sessionRepository = AtomicFileSessionRepository(sessionFile),
             poiRepository = HybridPoiRepository(enableOnlineNominatim = true),
             offlinePackManager = MapLibreOfflinePackManager(applicationContext),
+            onSpeakInstruction = { instruction -> speaker.speak(instruction) },
+            simulator = SimulatedPositioningEngine(kinematics = nativeKinematics),
         )
 
         requestOrReadLocation()
@@ -110,6 +129,8 @@ class MainActivity : ComponentActivity() {
         if (::controller.isInitialized) {
             controller.dispose()
         }
+        voiceSpeaker?.shutdown()
+        voiceSpeaker = null
     }
 
     private fun computeFreeStorageGb(): Double = runCatching {

@@ -16,10 +16,87 @@ data class SampledRoutePoint(
 )
 
 /**
+ * Result of projecting an arbitrary [GeoPoint] onto the closest point on a [Route] polyline.
+ */
+data class RouteProjection(
+    val snappedLocation: GeoPoint,
+    val alongTrackMeters: Double,
+    val crossTrackMeters: Double,
+    val segmentBearingDegrees: Double,
+)
+
+/**
  * Pure geodesic utilities for paved-road route polylines (WGS84 spherical approximation).
  */
 object RouteGeometry {
     private const val EARTH_RADIUS_METERS = 6_371_000.0
+    private const val METERS_PER_DEGREE_LAT = 111_320.0
+
+    fun offsetPointMeters(origin: GeoPoint, northMeters: Double, eastMeters: Double): GeoPoint {
+        val dLat = northMeters / METERS_PER_DEGREE_LAT
+        val cosLat = cos(Math.toRadians(origin.latitude)).coerceAtLeast(1e-6)
+        val dLon = eastMeters / (METERS_PER_DEGREE_LAT * cosLat)
+        return GeoPoint(
+            latitude = (origin.latitude + dLat).coerceIn(-90.0, 90.0),
+            longitude = (origin.longitude + dLon).coerceIn(-180.0, 180.0),
+        )
+    }
+
+    fun projectOntoRoute(route: Route, point: GeoPoint): RouteProjection {
+        require(route.geometry.isNotEmpty()) { "Route geometry must not be empty" }
+        if (route.geometry.size == 1) {
+            val only = route.geometry.first()
+            return RouteProjection(
+                snappedLocation = only,
+                alongTrackMeters = 0.0,
+                crossTrackMeters = distanceMeters(only, point),
+                segmentBearingDegrees = 0.0,
+            )
+        }
+
+        val cosRefLat = cos(Math.toRadians(point.latitude)).coerceAtLeast(1e-6)
+        var bestCrossTrack = Double.POSITIVE_INFINITY
+        var bestAlongTrack = 0.0
+        var bestSnapped = route.geometry.first()
+        var bestBearing = 0.0
+        var accumulated = 0.0
+
+        for (i in 0 until route.geometry.lastIndex) {
+            val a = route.geometry[i]
+            val b = route.geometry[i + 1]
+            val segLen = distanceMeters(a, b)
+
+            val ax = (a.longitude - point.longitude) * METERS_PER_DEGREE_LAT * cosRefLat
+            val ay = (a.latitude - point.latitude) * METERS_PER_DEGREE_LAT
+            val bx = (b.longitude - point.longitude) * METERS_PER_DEGREE_LAT * cosRefLat
+            val by = (b.latitude - point.latitude) * METERS_PER_DEGREE_LAT
+
+            val dx = bx - ax
+            val dy = by - ay
+            val lenSq = dx * dx + dy * dy
+            val t = if (lenSq <= 1e-9) 0.0 else (-(ax * dx + ay * dy) / lenSq).coerceIn(0.0, 1.0)
+
+            val projLat = a.latitude + (b.latitude - a.latitude) * t
+            val projLon = a.longitude + (b.longitude - a.longitude) * t
+            val snapped = GeoPoint(projLat, projLon)
+            val crossTrack = distanceMeters(point, snapped)
+
+            if (crossTrack < bestCrossTrack) {
+                bestCrossTrack = crossTrack
+                bestAlongTrack = accumulated + segLen * t
+                bestSnapped = snapped
+                bestBearing = bearingDegrees(a, b)
+            }
+            accumulated += segLen
+        }
+
+        return RouteProjection(
+            snappedLocation = bestSnapped,
+            alongTrackMeters = bestAlongTrack,
+            crossTrackMeters = bestCrossTrack,
+            segmentBearingDegrees = bestBearing,
+        )
+    }
 
     fun distanceMeters(a: GeoPoint, b: GeoPoint): Double {
         val lat1 = Math.toRadians(a.latitude)
