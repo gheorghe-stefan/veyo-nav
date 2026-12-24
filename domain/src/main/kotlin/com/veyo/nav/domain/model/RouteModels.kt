@@ -55,6 +55,7 @@ data class RouteStep(
     val maneuver: ManeuverType,
     val roadName: String? = null,
     val instructionHint: String? = null,
+    val speedLimitKmh: Int? = null,
 ) {
     init {
         require(distanceFromStartMeters.isFinite() && distanceFromStartMeters >= 0.0) {
@@ -62,6 +63,11 @@ data class RouteStep(
         }
         require(lengthMeters.isFinite() && lengthMeters >= 0.0) {
             "lengthMeters must be >= 0, was $lengthMeters"
+        }
+        if (speedLimitKmh != null) {
+            require(speedLimitKmh > 0) {
+                "speedLimitKmh must be positive when specified, was $speedLimitKmh"
+            }
         }
     }
 }
