@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.location.LocationManager
 import android.os.Bundle
+import android.os.StatFs
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -15,18 +16,22 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.graphics.Color
 import androidx.core.content.ContextCompat
 import com.veyo.nav.data.map.DefaultMapStyleProvider
+import com.veyo.nav.data.poi.HybridPoiRepository
+import com.veyo.nav.data.routing.FallbackRoutingEngine
 import com.veyo.nav.data.routing.StubRoutingEngine
+import com.veyo.nav.data.routing.ValhallaOnlineRoutingEngine
 import com.veyo.nav.data.session.AtomicFileSessionRepository
 import com.veyo.nav.domain.model.GeoPoint
 import com.veyo.nav.domain.model.MapThemeMode
 import com.veyo.nav.nativecore.NativeCoreBridge
+import com.veyo.nav.packs.MapLibreOfflinePackManager
 import com.veyo.nav.state.NavigationController
 import com.veyo.nav.ui.VeyoNavigationScreen
 import java.io.File
 
 /**
- * Minimal Compose shell wiring the M1 MapLibre 2D view, crash-resilient session persistence,
- * and Demo Drive controller. No business logic lives in the Activity.
+ * Minimal Compose shell wiring M2 MapLibre 2D, real Valhalla road routing with offline stub fallback,
+ * regional offline pack downloads, hybrid POI + AccessPoint search, Demo Drive, and atomic crash recovery.
  */
 class MainActivity : ComponentActivity() {
 
@@ -46,14 +51,21 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         val sessionFile = File(filesDir, "veyo_session.properties")
+        val routingEngine = FallbackRoutingEngine(
+            primary = ValhallaOnlineRoutingEngine(),
+            fallback = StubRoutingEngine(),
+        )
         controller = NavigationController(
-            routingEngine = StubRoutingEngine(),
+            routingEngine = routingEngine,
             styleProvider = DefaultMapStyleProvider(),
             sessionRepository = AtomicFileSessionRepository(sessionFile),
+            poiRepository = HybridPoiRepository(enableOnlineNominatim = true),
+            offlinePackManager = MapLibreOfflinePackManager(applicationContext),
         )
 
         requestOrReadLocation()
         val nativeStatus = NativeCoreBridge.healthCheck()
+        val freeStorageGb = computeFreeStorageGb()
 
         setContent {
             val uiState by controller.uiState.collectAsState()
@@ -87,6 +99,7 @@ class MainActivity : ComponentActivity() {
                     controller = controller,
                     appVersion = BuildConfig.VERSION_NAME,
                     nativeCoreStatus = nativeStatus,
+                    freeStorageGb = freeStorageGb,
                 )
             }
         }
@@ -98,6 +111,11 @@ class MainActivity : ComponentActivity() {
             controller.dispose()
         }
     }
+
+    private fun computeFreeStorageGb(): Double = runCatching {
+        val stat = StatFs(filesDir.absolutePath)
+        stat.availableBytes.toDouble() / (1024.0 * 1024.0 * 1024.0)
+    }.getOrDefault(0.0)
 
     private fun requestOrReadLocation() {
         val fine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION)

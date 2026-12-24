@@ -39,7 +39,9 @@ private const val ROUTE_CASING_LAYER_ID = "veyo-route-casing-layer"
 private const val ROUTE_LINE_LAYER_ID = "veyo-route-line-layer"
 private const val PINS_SOURCE_ID = "veyo-pins-source"
 private const val ORIGIN_LAYER_ID = "veyo-origin-layer"
+private const val WAYPOINT_LAYER_ID = "veyo-waypoint-layer"
 private const val DEST_LAYER_ID = "veyo-dest-layer"
+private const val TAPPED_LAYER_ID = "veyo-tapped-layer"
 private const val VEHICLE_SOURCE_ID = "veyo-vehicle-source"
 private const val VEHICLE_HALO_LAYER_ID = "veyo-vehicle-halo-layer"
 private const val VEHICLE_DOT_LAYER_ID = "veyo-vehicle-dot-layer"
@@ -49,6 +51,8 @@ fun MapLibreCanvas(
     styleUri: String,
     origin: GeoPoint,
     destination: GeoPoint?,
+    intermediateWaypoints: List<GeoPoint>,
+    pendingMapTap: GeoPoint?,
     activeRoute: Route?,
     vehiclePosition: GeoPoint,
     isDemoDriving: Boolean,
@@ -96,15 +100,15 @@ fun MapLibreCanvas(
         loadedStyleUri = styleUri
         map.setStyle(Style.Builder().fromUri(styleUri)) { style ->
             ensureOverlayLayers(style)
-            updateOverlays(style, origin, destination, activeRoute, vehiclePosition)
+            updateOverlays(style, origin, destination, intermediateWaypoints, pendingMapTap, activeRoute, vehiclePosition)
         }
     }
 
-    LaunchedEffect(mapLibreMap, origin, destination, activeRoute, vehiclePosition) {
+    LaunchedEffect(mapLibreMap, origin, destination, intermediateWaypoints, pendingMapTap, activeRoute, vehiclePosition) {
         val style = mapLibreMap?.style ?: return@LaunchedEffect
         if (!style.isFullyLoaded) return@LaunchedEffect
         ensureOverlayLayers(style)
-        updateOverlays(style, origin, destination, activeRoute, vehiclePosition)
+        updateOverlays(style, origin, destination, intermediateWaypoints, pendingMapTap, activeRoute, vehiclePosition)
     }
 
     LaunchedEffect(mapLibreMap, vehiclePosition, isDemoDriving, isCameraFollowing) {
@@ -200,6 +204,19 @@ private fun ensureOverlayLayers(style: Style) {
             )),
         )
     }
+    if (style.getLayer(WAYPOINT_LAYER_ID) == null) {
+        style.addLayer(
+            CircleLayer(WAYPOINT_LAYER_ID, PINS_SOURCE_ID).withProperties(
+                PropertyFactory.circleColor(Color.parseColor("#F59E0B")),
+                PropertyFactory.circleRadius(7.5f),
+                PropertyFactory.circleStrokeColor(Color.WHITE),
+                PropertyFactory.circleStrokeWidth(2.5f),
+            ).withFilter(org.maplibre.android.style.expressions.Expression.eq(
+                org.maplibre.android.style.expressions.Expression.get("kind"),
+                org.maplibre.android.style.expressions.Expression.literal("waypoint"),
+            )),
+        )
+    }
     if (style.getLayer(DEST_LAYER_ID) == null) {
         style.addLayer(
             CircleLayer(DEST_LAYER_ID, PINS_SOURCE_ID).withProperties(
@@ -210,6 +227,19 @@ private fun ensureOverlayLayers(style: Style) {
             ).withFilter(org.maplibre.android.style.expressions.Expression.eq(
                 org.maplibre.android.style.expressions.Expression.get("kind"),
                 org.maplibre.android.style.expressions.Expression.literal("destination"),
+            )),
+        )
+    }
+    if (style.getLayer(TAPPED_LAYER_ID) == null) {
+        style.addLayer(
+            CircleLayer(TAPPED_LAYER_ID, PINS_SOURCE_ID).withProperties(
+                PropertyFactory.circleColor(Color.parseColor("#A855F7")),
+                PropertyFactory.circleRadius(8.5f),
+                PropertyFactory.circleStrokeColor(Color.WHITE),
+                PropertyFactory.circleStrokeWidth(2.5f),
+            ).withFilter(org.maplibre.android.style.expressions.Expression.eq(
+                org.maplibre.android.style.expressions.Expression.get("kind"),
+                org.maplibre.android.style.expressions.Expression.literal("tapped"),
             )),
         )
     }
@@ -242,6 +272,8 @@ private fun updateOverlays(
     style: Style,
     origin: GeoPoint,
     destination: GeoPoint?,
+    intermediateWaypoints: List<GeoPoint>,
+    pendingMapTap: GeoPoint?,
     activeRoute: Route?,
     vehiclePosition: GeoPoint,
 ) {
@@ -257,11 +289,23 @@ private fun updateOverlays(
     pinFeatures += Feature.fromGeometry(Point.fromLngLat(origin.longitude, origin.latitude)).apply {
         addStringProperty("kind", "origin")
     }
+    intermediateWaypoints.forEach { wp ->
+        pinFeatures += Feature.fromGeometry(Point.fromLngLat(wp.longitude, wp.latitude)).apply {
+            addStringProperty("kind", "waypoint")
+        }
+    }
     if (destination != null) {
         pinFeatures += Feature.fromGeometry(
             Point.fromLngLat(destination.longitude, destination.latitude),
         ).apply {
             addStringProperty("kind", "destination")
+        }
+    }
+    if (pendingMapTap != null) {
+        pinFeatures += Feature.fromGeometry(
+            Point.fromLngLat(pendingMapTap.longitude, pendingMapTap.latitude),
+        ).apply {
+            addStringProperty("kind", "tapped")
         }
     }
     style.getSourceAs<GeoJsonSource>(PINS_SOURCE_ID)

@@ -1,22 +1,30 @@
 package com.veyo.nav.state
 
 import com.veyo.nav.data.positioning.SimulatedPositioningEngine
+import com.veyo.nav.domain.model.BoundingBox
 import com.veyo.nav.domain.model.GeoPoint
 import com.veyo.nav.domain.model.MapProviderId
 import com.veyo.nav.domain.model.MapStyleSpec
 import com.veyo.nav.domain.model.MapThemeMode
 import com.veyo.nav.domain.model.NavigationSessionSnapshot
+import com.veyo.nav.domain.model.Poi
+import com.veyo.nav.domain.model.PoiCategory
+import com.veyo.nav.domain.model.RegionPackStatus
 import com.veyo.nav.domain.model.Route
 import com.veyo.nav.domain.model.RouteGeometry
 import com.veyo.nav.domain.model.RouteRequest
 import com.veyo.nav.domain.model.VehicleProfile
 import com.veyo.nav.domain.model.Waypoint
 import com.veyo.nav.domain.port.IMapStyleProvider
+import com.veyo.nav.domain.port.IOfflinePackManager
+import com.veyo.nav.domain.port.IPoiRepository
 import com.veyo.nav.domain.port.IRoutingEngine
 import com.veyo.nav.domain.port.ISessionRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -31,12 +39,19 @@ enum class NavPanel {
     TRAFFIC,
     VEHICLE,
     SETTINGS,
+    SEARCH,
+    PACKS,
 }
 
 data class NavigationUiState(
     val origin: GeoPoint = DEFAULT_HOME_ORIGIN,
     val destination: GeoPoint? = null,
+    val destinationLabel: String? = null,
+    val intermediateWaypoints: List<GeoPoint> = emptyList(),
+    val pendingMapTap: GeoPoint? = null,
     val activeRoute: Route? = null,
+    val alternativeRoutes: List<Route> = emptyList(),
+    val isRouting: Boolean = false,
     val vehiclePosition: GeoPoint = DEFAULT_HOME_ORIGIN,
     val vehicleBearingDegrees: Double = 0.0,
     val currentSpeedKmh: Int = 0,
@@ -55,6 +70,12 @@ data class NavigationUiState(
     val cameraCenterRequestId: Long = 0L,
     val restoredFromCrash: Boolean = false,
     val statusBanner: String? = null,
+    val searchQuery: String = "",
+    val selectedPoiCategory: PoiCategory? = null,
+    val searchResults: List<Poi> = emptyList(),
+    val isSearching: Boolean = false,
+    val offlinePacks: List<RegionPackStatus> = emptyList(),
+    val isOriginCoveredOffline: Boolean = false,
 ) {
     val remainingDistanceMeters: Double
         get() = activeRoute?.let { (it.totalDistanceMeters - demoProgressMeters).coerceAtLeast(0.0) } ?: 0.0
@@ -75,6 +96,8 @@ class NavigationController(
     private val routingEngine: IRoutingEngine,
     private val styleProvider: IMapStyleProvider,
     private val sessionRepository: ISessionRepository,
+    private val poiRepository: IPoiRepository,
+    private val offlinePackManager: IOfflinePackManager,
     private val simulator: SimulatedPositioningEngine = SimulatedPositioningEngine(),
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
 ) {
@@ -90,10 +113,13 @@ class NavigationController(
     val uiState: StateFlow<NavigationUiState> = _uiState.asStateFlow()
 
     private var lastPersistedProgressMeters: Double = 0.0
+    private var searchJob: Job? = null
 
     init {
         observeSimulator()
+        observeOfflinePacks()
         hydrateSession()
+        runPoiSearch(query = "", category = null)
     }
 
     private fun observeSimulator() {
@@ -125,6 +151,20 @@ class NavigationController(
         }
     }
 
+    private fun observeOfflinePacks() {
+        scope.launch {
+            offlinePackManager.packs.collect { packs ->
+                val origin = _uiState.value.origin
+                _uiState.update { state ->
+                    state.copy(
+                        offlinePacks = packs,
+                        isOriginCoveredOffline = offlinePackManager.isPointCoveredOffline(origin),
+                    )
+                }
+            }
+        }
+    }
+
     private fun hydrateSession() {
         scope.launch {
             val saved = runCatching { sessionRepository.load() }.getOrNull() ?: return@launch
@@ -137,6 +177,7 @@ class NavigationController(
                 state.copy(
                     origin = saved.origin,
                     destination = saved.destination,
+                    intermediateWaypoints = saved.intermediateWaypoints,
                     activeRoute = route,
                     vehiclePosition = sampled?.location ?: saved.origin,
                     vehicleBearingDegrees = sampled?.bearingDegrees ?: 0.0,
@@ -149,6 +190,7 @@ class NavigationController(
                     mapTilerApiKey = apiKey,
                     activeStyle = chain.first(),
                     styleFallbackIndex = 0,
+                    isOriginCoveredOffline = offlinePackManager.isPointCoveredOffline(saved.origin),
                     restoredFromCrash = route != null,
                     statusBanner = if (route != null) "Restored saved route" else null,
                 )
@@ -171,47 +213,230 @@ class NavigationController(
             it.copy(
                 origin = location,
                 vehiclePosition = location,
+                isOriginCoveredOffline = offlinePackManager.isPointCoveredOffline(location),
             )
         }
     }
 
-    fun onMapTapped(destination: GeoPoint) {
+    fun onMapTapped(point: GeoPoint) {
+        _uiState.update { it.copy(pendingMapTap = point) }
+    }
+
+    fun dismissMapTapMenu() {
+        _uiState.update { it.copy(pendingMapTap = null) }
+    }
+
+    fun routeToPendingTap() {
+        val point = _uiState.value.pendingMapTap ?: return
+        _uiState.update { it.copy(pendingMapTap = null) }
+        calculateRouteTo(
+            destination = point,
+            intermediateWaypoints = emptyList(),
+            label = null,
+        )
+    }
+
+    fun setPendingTapAsStart() {
+        val point = _uiState.value.pendingMapTap ?: return
+        simulator.stop()
+        _uiState.update { state ->
+            state.copy(
+                origin = point,
+                vehiclePosition = point,
+                pendingMapTap = null,
+                isOriginCoveredOffline = offlinePackManager.isPointCoveredOffline(point),
+                statusBanner = "Start set — tap destination on map",
+            )
+        }
+        val existingDest = _uiState.value.destination
+        if (existingDest != null) {
+            calculateRouteTo(
+                destination = existingDest,
+                intermediateWaypoints = _uiState.value.intermediateWaypoints,
+                label = _uiState.value.destinationLabel,
+            )
+        } else {
+            persistCurrentState()
+        }
+    }
+
+    /**
+     * Inserts tapped point C as an intermediate stop before final destination B (A -> C -> B).
+     */
+    fun addPendingTapAsWaypoint() {
+        val state = _uiState.value
+        val tapped = state.pendingMapTap ?: return
+        val dest = state.destination ?: return routeToPendingTap()
+        val updatedStops = state.intermediateWaypoints + tapped
+        _uiState.update { it.copy(pendingMapTap = null) }
+        calculateRouteTo(
+            destination = dest,
+            intermediateWaypoints = updatedStops,
+            label = state.destinationLabel,
+        )
+    }
+
+    /**
+     * Moves current destination B into intermediate stops and makes tapped point C the new final destination (A -> B -> C).
+     */
+    fun extendRouteToPendingTap() {
+        val state = _uiState.value
+        val tapped = state.pendingMapTap ?: return
+        val prevDest = state.destination ?: return routeToPendingTap()
+        val updatedStops = state.intermediateWaypoints + prevDest
+        _uiState.update { it.copy(pendingMapTap = null) }
+        calculateRouteTo(
+            destination = tapped,
+            intermediateWaypoints = updatedStops,
+            label = null,
+        )
+    }
+
+    fun onPoiSelected(poi: Poi) {
+        scope.launch {
+            val profile = _uiState.value.vehicleProfile
+            val accessPoint = runCatching { poiRepository.resolveAccessPoint(poi, profile) }.getOrNull()
+            val arrival = accessPoint?.location ?: poi.centroid
+            val apNote = accessPoint?.label?.let { " ($it)" }.orEmpty()
+            calculateRouteTo(
+                destination = arrival,
+                intermediateWaypoints = emptyList(),
+                label = "${poi.name}$apNote",
+            )
+        }
+    }
+
+    private fun calculateRouteTo(
+        destination: GeoPoint,
+        intermediateWaypoints: List<GeoPoint>,
+        label: String?,
+    ) {
         scope.launch {
             val state = _uiState.value
             val start = state.origin
             simulator.stop()
+            _uiState.update { it.copy(isRouting = true, statusBanner = "Calculating paved route...") }
+
+            val allWaypoints = buildList {
+                add(Waypoint(start, "Origin"))
+                intermediateWaypoints.forEachIndexed { idx, pt ->
+                    add(Waypoint(pt, "Stop ${idx + 1}"))
+                }
+                add(Waypoint(destination, label ?: "Destination"))
+            }
 
             val result = runCatching {
                 routingEngine.calculateRoutes(
                     RouteRequest(
                         vehicleProfile = state.vehicleProfile,
-                        waypoints = listOf(
-                            Waypoint(start, "Origin"),
-                            Waypoint(destination, "Destination"),
-                        ),
+                        waypoints = allWaypoints,
                     ),
                 )
-            }.getOrNull() ?: return@launch
+            }.getOrNull()
+
+            if (result == null) {
+                _uiState.update {
+                    it.copy(isRouting = false, statusBanner = "Route calculation failed")
+                }
+                return@launch
+            }
 
             val route = result.primary
             simulator.setSpeedMultiplier(state.demoSpeedMultiplier)
             simulator.loadRoute(route, 0.0)
             lastPersistedProgressMeters = 0.0
 
+            val fallbackNotice = if (route.id.startsWith("stub")) {
+                "Offline fallback route (no routing server)"
+            } else {
+                label?.let { "Route to $it" }
+            }
+
             _uiState.update {
                 it.copy(
                     destination = destination,
+                    destinationLabel = label,
+                    intermediateWaypoints = intermediateWaypoints,
                     activeRoute = route,
+                    alternativeRoutes = result.alternatives,
+                    isRouting = false,
                     vehiclePosition = start,
                     demoProgressMeters = 0.0,
                     isDemoDriving = false,
                     currentSpeedKmh = 0,
                     currentSpeedLimitKmh = route.steps.firstOrNull()?.speedLimitKmh,
-                    statusBanner = null,
+                    statusBanner = fallbackNotice,
                     activePanel = NavPanel.ROUTE,
                 )
             }
             persistCurrentState()
+        }
+    }
+
+    fun selectAlternativeRoute(route: Route) {
+        val state = _uiState.value
+        val currentPrimary = state.activeRoute ?: return
+        val newAlternatives = (state.alternativeRoutes.filter { it.id != route.id } + currentPrimary)
+            .take(RouteRequest.MAX_ALTERNATIVES)
+        simulator.stop()
+        simulator.loadRoute(route, 0.0)
+        lastPersistedProgressMeters = 0.0
+        _uiState.update {
+            it.copy(
+                activeRoute = route,
+                alternativeRoutes = newAlternatives,
+                demoProgressMeters = 0.0,
+                isDemoDriving = false,
+                currentSpeedKmh = 0,
+                currentSpeedLimitKmh = route.steps.firstOrNull()?.speedLimitKmh,
+            )
+        }
+        persistCurrentState()
+    }
+
+    fun onSearchQueryChanged(query: String) {
+        _uiState.update { it.copy(searchQuery = query) }
+        runPoiSearch(query = query, category = _uiState.value.selectedPoiCategory, debounceMs = 300L)
+    }
+
+    fun onSearchCategorySelected(category: PoiCategory?) {
+        val next = if (_uiState.value.selectedPoiCategory == category) null else category
+        _uiState.update { it.copy(selectedPoiCategory = next) }
+        runPoiSearch(query = _uiState.value.searchQuery, category = next, debounceMs = 0L)
+    }
+
+    private fun runPoiSearch(query: String, category: PoiCategory?, debounceMs: Long = 0L) {
+        searchJob?.cancel()
+        searchJob = scope.launch {
+            if (debounceMs > 0L) delay(debounceMs)
+            _uiState.update { it.copy(isSearching = true) }
+            val center = _uiState.value.vehiclePosition
+            val bounds = BoundingBox(
+                southWest = GeoPoint(
+                    (center.latitude - 0.6).coerceIn(-89.0, 89.0),
+                    (center.longitude - 0.8).coerceIn(-179.0, 179.0),
+                ),
+                northEast = GeoPoint(
+                    (center.latitude + 0.6).coerceIn(-89.0, 89.0),
+                    (center.longitude + 0.8).coerceIn(-179.0, 179.0),
+                ),
+            )
+            val categories = category?.let { setOf(it) } ?: emptySet()
+            val hits = runCatching { poiRepository.search(query, bounds, categories) }
+                .getOrElse { emptyList() }
+            _uiState.update { it.copy(searchResults = hits, isSearching = false) }
+        }
+    }
+
+    fun downloadRegionPack(packId: String) {
+        scope.launch {
+            offlinePackManager.downloadPack(packId)
+        }
+    }
+
+    fun deleteRegionPack(packId: String) {
+        scope.launch {
+            offlinePackManager.deletePack(packId)
         }
     }
 
@@ -254,7 +479,11 @@ class NavigationController(
         _uiState.update { state ->
             state.copy(
                 destination = null,
+                destinationLabel = null,
+                intermediateWaypoints = emptyList(),
+                pendingMapTap = null,
                 activeRoute = null,
+                alternativeRoutes = emptyList(),
                 vehiclePosition = state.origin,
                 vehicleBearingDegrees = 0.0,
                 currentSpeedKmh = 0,
@@ -272,7 +501,11 @@ class NavigationController(
         _uiState.update { it.copy(vehicleProfile = profile) }
         val destination = _uiState.value.destination
         if (destination != null) {
-            onMapTapped(destination)
+            calculateRouteTo(
+                destination = destination,
+                intermediateWaypoints = _uiState.value.intermediateWaypoints,
+                label = _uiState.value.destinationLabel,
+            )
         } else {
             persistCurrentState()
         }
@@ -397,6 +630,7 @@ class NavigationController(
         val snapshot = NavigationSessionSnapshot(
             origin = state.origin,
             destination = state.destination,
+            intermediateWaypoints = state.intermediateWaypoints,
             activeRoute = state.activeRoute,
             vehicleProfile = state.vehicleProfile,
             mapTheme = state.mapTheme,

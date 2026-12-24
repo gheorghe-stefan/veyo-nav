@@ -84,6 +84,11 @@ class AtomicFileSessionRepository(
             setProperty("dest.lat", it.latitude.toString())
             setProperty("dest.lon", it.longitude.toString())
         }
+        setProperty("via.count", s.intermediateWaypoints.size.toString())
+        s.intermediateWaypoints.forEachIndexed { i, pt ->
+            setProperty("via.$i.lat", pt.latitude.toString())
+            setProperty("via.$i.lon", pt.longitude.toString())
+        }
         setProperty("vehicle.type", s.vehicleProfile.type.name)
         setProperty("vehicle.height", s.vehicleProfile.heightMeters.toString())
         setProperty("vehicle.width", s.vehicleProfile.widthMeters.toString())
@@ -180,9 +185,18 @@ class AtomicFileSessionRepository(
             null
         }
 
+        val viaCount = p.getProperty("via.count", "0").toInt()
+        val intermediateWaypoints = (0 until viaCount).map { i ->
+            GeoPoint(
+                latitude = p.getProperty("via.$i.lat").toDouble(),
+                longitude = p.getProperty("via.$i.lon").toDouble(),
+            )
+        }
+
         return NavigationSessionSnapshot(
             origin = origin,
             destination = destination,
+            intermediateWaypoints = intermediateWaypoints,
             activeRoute = route,
             vehicleProfile = vehicle,
             mapTheme = MapThemeMode.valueOf(p.getProperty("map.theme", MapThemeMode.AUTO.name)),

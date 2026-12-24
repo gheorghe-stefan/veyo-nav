@@ -35,4 +35,14 @@ data class BoundingBox(
             "southWest.latitude (${southWest.latitude}) must be <= northEast.latitude (${northEast.latitude})"
         }
     }
+
+    fun contains(point: GeoPoint): Boolean {
+        val latMatch = point.latitude in southWest.latitude..northEast.latitude
+        val lonMatch = if (southWest.longitude <= northEast.longitude) {
+            point.longitude in southWest.longitude..northEast.longitude
+        } else {
+            point.longitude >= southWest.longitude || point.longitude <= northEast.longitude
+        }
+        return latMatch && lonMatch
+    }
 }

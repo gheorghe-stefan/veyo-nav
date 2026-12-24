@@ -18,14 +18,12 @@ import kotlin.math.roundToLong
 class StubRoutingEngine : IRoutingEngine {
 
     override suspend fun calculateRoutes(request: RouteRequest): RouteResult {
-        val origin = request.waypoints.first().location
-        val destination = request.waypoints.last().location
+        val points = request.waypoints.map { it.location }
         val highwaySpeed = if (request.vehicleProfile.type == VehicleType.CAMPER) 100 else 120
 
-        val primary = buildSyntheticRoute(
+        val primary = buildMultiLegRoute(
             id = "stub-primary",
-            origin = origin,
-            destination = destination,
+            waypoints = points,
             curveOffsetFactor = 0.06,
             highwaySpeedKmh = highwaySpeed,
             summary = "Paved route (${request.vehicleProfile.type.name.lowercase()})",
@@ -33,10 +31,9 @@ class StubRoutingEngine : IRoutingEngine {
 
         val alternatives = (1..request.maxAlternatives).map { index ->
             val sign = if (index % 2 == 1) -1.0 else 1.0
-            buildSyntheticRoute(
+            buildMultiLegRoute(
                 id = "stub-alt-$index",
-                origin = origin,
-                destination = destination,
+                waypoints = points,
                 curveOffsetFactor = sign * (0.12 + index * 0.04),
                 highwaySpeedKmh = (highwaySpeed - 10).coerceAtLeast(80),
                 summary = "Alternative $index",
@@ -46,17 +43,68 @@ class StubRoutingEngine : IRoutingEngine {
         return RouteResult(primary = primary, alternatives = alternatives)
     }
 
-    private fun buildSyntheticRoute(
+    private fun buildMultiLegRoute(
         id: String,
-        origin: GeoPoint,
-        destination: GeoPoint,
+        waypoints: List<GeoPoint>,
         curveOffsetFactor: Double,
         highwaySpeedKmh: Int,
         summary: String,
     ): Route {
+        val fullGeometry = mutableListOf<GeoPoint>()
+        val fullSteps = mutableListOf<RouteStep>()
+        var cumulativeDistance = 0.0
+        var totalDuration = 0L
+
+        for (legIndex in 0 until waypoints.lastIndex) {
+            val leg = buildSyntheticLeg(
+                origin = waypoints[legIndex],
+                destination = waypoints[legIndex + 1],
+                curveOffsetFactor = curveOffsetFactor,
+                highwaySpeedKmh = highwaySpeedKmh,
+                legNumber = legIndex + 1,
+                totalLegs = waypoints.lastIndex,
+                startDistanceOffset = cumulativeDistance,
+            )
+            if (fullGeometry.isNotEmpty() && leg.geometry.isNotEmpty() && fullGeometry.last() == leg.geometry.first()) {
+                fullGeometry.addAll(leg.geometry.drop(1))
+            } else {
+                fullGeometry.addAll(leg.geometry)
+            }
+            fullSteps.addAll(leg.steps)
+            cumulativeDistance += leg.totalDistanceMeters
+            totalDuration += leg.estimatedDurationSeconds
+        }
+
+        fullSteps += RouteStep(
+            distanceFromStartMeters = cumulativeDistance,
+            lengthMeters = 0.0,
+            maneuver = ManeuverType.ARRIVE,
+            roadName = null,
+            instructionHint = "Arrive at destination",
+            speedLimitKmh = 30,
+        )
+
+        return Route(
+            id = id,
+            geometry = fullGeometry,
+            totalDistanceMeters = cumulativeDistance,
+            estimatedDurationSeconds = totalDuration.coerceAtLeast(1L),
+            steps = fullSteps,
+            summary = summary,
+        )
+    }
+
+    private fun buildSyntheticLeg(
+        origin: GeoPoint,
+        destination: GeoPoint,
+        curveOffsetFactor: Double,
+        highwaySpeedKmh: Int,
+        legNumber: Int,
+        totalLegs: Int,
+        startDistanceOffset: Double,
+    ): Route {
         val dLat = destination.latitude - origin.latitude
         val dLon = destination.longitude - origin.longitude
-        // Perpendicular offset for a gentle road-like curve
         val perpLat = -dLon * curveOffsetFactor
         val perpLon = dLat * curveOffsetFactor
 
@@ -78,48 +126,45 @@ class StubRoutingEngine : IRoutingEngine {
         val s2 = RouteGeometry.distanceMeters(p1, p2)
         val s3 = RouteGeometry.distanceMeters(p2, p3)
         val s4 = RouteGeometry.distanceMeters(p3, destination)
-        val totalDistance = s1 + s2 + s3 + s4
+        val legDistance = s1 + s2 + s3 + s4
+        val legTag = if (totalLegs > 1) " (Leg $legNumber)" else ""
 
         val steps = listOf(
             RouteStep(
-                distanceFromStartMeters = 0.0,
+                distanceFromStartMeters = startDistanceOffset,
                 lengthMeters = s1,
-                maneuver = ManeuverType.DEPART,
+                maneuver = if (legNumber == 1) ManeuverType.DEPART else ManeuverType.STRAIGHT,
                 roadName = "Local Access Road",
-                instructionHint = "Head onto Local Access Road",
+                instructionHint = "Head onto Local Access Road$legTag",
                 speedLimitKmh = 50,
             ),
             RouteStep(
-                distanceFromStartMeters = s1,
+                distanceFromStartMeters = startDistanceOffset + s1,
                 lengthMeters = s2,
                 maneuver = ManeuverType.SLIGHT_RIGHT,
                 roadName = "Regional Connector",
-                instructionHint = "Keep right onto Regional Connector",
+                instructionHint = "Keep right onto Regional Connector$legTag",
                 speedLimitKmh = 80,
             ),
             RouteStep(
-                distanceFromStartMeters = s1 + s2,
+                distanceFromStartMeters = startDistanceOffset + s1 + s2,
                 lengthMeters = s3,
                 maneuver = ManeuverType.MERGE,
                 roadName = "European Motorway",
-                instructionHint = "Merge onto European Motorway",
+                instructionHint = "Merge onto European Motorway$legTag",
                 speedLimitKmh = highwaySpeedKmh,
             ),
             RouteStep(
-                distanceFromStartMeters = s1 + s2 + s3,
+                distanceFromStartMeters = startDistanceOffset + s1 + s2 + s3,
                 lengthMeters = s4,
                 maneuver = ManeuverType.RIGHT,
-                roadName = "Destination Approach",
-                instructionHint = "Exit right toward destination",
+                roadName = "Approach Road",
+                instructionHint = if (legNumber < totalLegs) {
+                    "Continue to stop $legNumber"
+                } else {
+                    "Exit right toward destination"
+                },
                 speedLimitKmh = 50,
-            ),
-            RouteStep(
-                distanceFromStartMeters = totalDistance,
-                lengthMeters = 0.0,
-                maneuver = ManeuverType.ARRIVE,
-                roadName = null,
-                instructionHint = "Arrive at destination",
-                speedLimitKmh = 30,
             ),
         )
 
@@ -131,12 +176,11 @@ class StubRoutingEngine : IRoutingEngine {
             ).roundToLong().coerceAtLeast(1L)
 
         return Route(
-            id = id,
+            id = "leg-$legNumber",
             geometry = geometry,
-            totalDistanceMeters = totalDistance,
+            totalDistanceMeters = legDistance,
             estimatedDurationSeconds = durationSeconds,
             steps = steps,
-            summary = summary,
         )
     }
 }

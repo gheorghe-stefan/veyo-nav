@@ -8,6 +8,7 @@ package com.veyo.nav.domain.model
 data class NavigationSessionSnapshot(
     val origin: GeoPoint,
     val destination: GeoPoint? = null,
+    val intermediateWaypoints: List<GeoPoint> = emptyList(),
     val activeRoute: Route? = null,
     val vehicleProfile: VehicleProfile = VehicleProfile.defaultCar(),
     val mapTheme: MapThemeMode = MapThemeMode.AUTO,
