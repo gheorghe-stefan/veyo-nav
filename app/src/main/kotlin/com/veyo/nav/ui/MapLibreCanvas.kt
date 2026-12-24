@@ -51,6 +51,8 @@ import org.maplibre.geojson.Point
 private const val DEM_SOURCE_ID = "veyo-dem-source"
 private const val HILLSHADE_LAYER_ID = "veyo-hillshade-layer"
 private const val BUILDINGS_3D_LAYER_ID = "veyo-buildings-3d-layer"
+private const val ALT_ROUTE_SOURCE_ID = "veyo-alt-route-source"
+private const val ALT_ROUTE_LINE_LAYER_ID = "veyo-alt-route-line-layer"
 private const val ROUTE_SOURCE_ID = "veyo-route-source"
 private const val ROUTE_CASING_LAYER_ID = "veyo-route-casing-layer"
 private const val ROUTE_LINE_LAYER_ID = "veyo-route-line-layer"
@@ -82,12 +84,15 @@ fun MapLibreCanvas(
     intermediateWaypoints: List<GeoPoint>,
     pendingMapTap: GeoPoint?,
     activeRoute: Route?,
+    alternativeRoutes: List<Route>,
     vehiclePosition: GeoPoint,
     vehicleBearingDegrees: Double,
     positionSource: PositionSource,
     isDemoDriving: Boolean,
     isCameraFollowing: Boolean,
     cameraCenterRequestId: Long,
+    cameraFocusPoint: GeoPoint? = null,
+    cameraFocusRequestId: Long = 0L,
     onMapClick: (GeoPoint) -> Unit,
     onUserPannedMap: () -> Unit,
     onStyleLoadFailed: () -> Unit,
@@ -148,6 +153,7 @@ fun MapLibreCanvas(
                 intermediateWaypoints = intermediateWaypoints,
                 pendingMapTap = pendingMapTap,
                 activeRoute = activeRoute,
+                alternativeRoutes = alternativeRoutes,
                 vehiclePosition = vehiclePosition,
                 positionSource = positionSource,
             )
@@ -167,6 +173,7 @@ fun MapLibreCanvas(
         intermediateWaypoints,
         pendingMapTap,
         activeRoute,
+        alternativeRoutes,
         vehiclePosition,
         positionSource,
     ) {
@@ -180,6 +187,7 @@ fun MapLibreCanvas(
             intermediateWaypoints = intermediateWaypoints,
             pendingMapTap = pendingMapTap,
             activeRoute = activeRoute,
+            alternativeRoutes = alternativeRoutes,
             vehiclePosition = vehiclePosition,
             positionSource = positionSource,
         )
@@ -239,6 +247,24 @@ fun MapLibreCanvas(
                 )
             }
         }
+    }
+
+    // Focus camera on a tapped TomTom Route Bar event (2D overhead view)
+    LaunchedEffect(mapLibreMap, cameraFocusRequestId) {
+        if (cameraFocusRequestId == 0L || cameraFocusPoint == null) return@LaunchedEffect
+        val map = mapLibreMap ?: return@LaunchedEffect
+        map.animateCamera(
+            CameraUpdateFactory.newCameraPosition(
+                CameraPosition.Builder()
+                    .target(LatLng(cameraFocusPoint.latitude, cameraFocusPoint.longitude))
+                    .tilt(0.0)
+                    .bearing(0.0)
+                    .zoom(14.5)
+                    .padding(0.0, 0.0, naviRightPaddingPx, 0.0)
+                    .build(),
+            ),
+            450,
+        )
     }
 
     // Explicit Re-center / Center button press
@@ -393,6 +419,21 @@ private fun ensureTerrainAnd3dLayers(
 }
 
 private fun ensureOverlayLayers(style: Style) {
+    if (style.getSource(ALT_ROUTE_SOURCE_ID) == null) {
+        style.addSource(GeoJsonSource(ALT_ROUTE_SOURCE_ID))
+    }
+    if (style.getLayer(ALT_ROUTE_LINE_LAYER_ID) == null) {
+        style.addLayer(
+            LineLayer(ALT_ROUTE_LINE_LAYER_ID, ALT_ROUTE_SOURCE_ID).withProperties(
+                PropertyFactory.lineColor(Color.parseColor("#64748B")),
+                PropertyFactory.lineOpacity(0.75f),
+                PropertyFactory.lineWidth(5f),
+                PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
+                PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
+            ),
+        )
+    }
+
     if (style.getSource(ROUTE_SOURCE_ID) == null) {
         style.addSource(GeoJsonSource(ROUTE_SOURCE_ID))
     }
@@ -500,9 +541,19 @@ private fun updateOverlays(
     intermediateWaypoints: List<GeoPoint>,
     pendingMapTap: GeoPoint?,
     activeRoute: Route?,
+    alternativeRoutes: List<Route>,
     vehiclePosition: GeoPoint,
     positionSource: PositionSource,
 ) {
+    val altSource = style.getSourceAs<GeoJsonSource>(ALT_ROUTE_SOURCE_ID)
+    val altFeatures = alternativeRoutes
+        .filter { it.geometry.size >= 2 }
+        .map { alt ->
+            val pts = alt.geometry.map { Point.fromLngLat(it.longitude, it.latitude) }
+            Feature.fromGeometry(LineString.fromLngLats(pts))
+        }
+    altSource?.setGeoJson(FeatureCollection.fromFeatures(altFeatures))
+
     val routeSource = style.getSourceAs<GeoJsonSource>(ROUTE_SOURCE_ID)
     if (activeRoute != null && activeRoute.geometry.size >= 2) {
         val pts = activeRoute.geometry.map { Point.fromLngLat(it.longitude, it.latitude) }

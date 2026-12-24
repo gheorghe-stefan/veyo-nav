@@ -147,4 +147,70 @@ class CorridorTimelineBuilderTest {
             )
         }
     }
+
+    @Test
+    fun `adaptive window tightens horizon when dense and expands when sparse`() {
+        val denseItems = (1..8).map { i ->
+            CorridorTimelineItem("ev-$i", CorridorItemType.FUEL, i * 2_000.0, "Station $i")
+        }
+
+        val denseWindow = builder.buildAdaptiveWindow(
+            currentRouteDistanceMeters = 0.0,
+            scrollOffsetMeters = 0.0,
+            totalRouteLengthMeters = 150_000.0,
+            items = denseItems,
+            maxVisibleItems = 5,
+            minHorizonMeters = 5_000.0,
+            maxHorizonMeters = 150_000.0,
+        )
+        assertEquals(5, denseWindow.items.size)
+        assertEquals("ev-5", denseWindow.items.last().id)
+        // Tightened around 5th event at 10km (~11.8km), NOT 150km
+        assertTrue(denseWindow.horizonMeters in 10_000.0..15_000.0)
+
+        val sparseItems = listOf(
+            CorridorTimelineItem("b-1", CorridorItemType.BORDER, 30_000.0, "Border"),
+            CorridorTimelineItem("t-1", CorridorItemType.TUNNEL, 110_000.0, "Tunnel"),
+        )
+        val sparseWindow = builder.buildAdaptiveWindow(
+            currentRouteDistanceMeters = 0.0,
+            scrollOffsetMeters = 0.0,
+            totalRouteLengthMeters = 150_000.0,
+            items = sparseItems,
+            maxVisibleItems = 5,
+            minHorizonMeters = 5_000.0,
+            maxHorizonMeters = 150_000.0,
+        )
+        assertEquals(2, sparseWindow.items.size)
+        assertEquals(150_000.0, sparseWindow.horizonMeters, 1e-6)
+    }
+
+    @Test
+    fun `adaptive window scrolls forward only and never scrolls backward behind vehicle`() {
+        val items = listOf(
+            CorridorTimelineItem("e1", CorridorItemType.FUEL, 5_000.0, "Early"),
+            CorridorTimelineItem("e2", CorridorItemType.TOLL, 25_000.0, "Mid"),
+            CorridorTimelineItem("e3", CorridorItemType.TUNNEL, 60_000.0, "Late"),
+        )
+
+        // Attempt to scroll backward (-10 km) -> clamped to current distance (10 km)
+        val clampedBack = builder.buildAdaptiveWindow(
+            currentRouteDistanceMeters = 10_000.0,
+            scrollOffsetMeters = -10_000.0,
+            totalRouteLengthMeters = 100_000.0,
+            items = items,
+        )
+        assertEquals(10_000.0, clampedBack.windowStartMeters, 1e-6)
+        assertEquals(listOf("e2", "e3"), clampedBack.items.map { it.id })
+
+        // Scroll forward by 20 km (to 30 km) -> reveals only e3 ahead
+        val scrolledForward = builder.buildAdaptiveWindow(
+            currentRouteDistanceMeters = 10_000.0,
+            scrollOffsetMeters = 20_000.0,
+            totalRouteLengthMeters = 100_000.0,
+            items = items,
+        )
+        assertEquals(30_000.0, scrolledForward.windowStartMeters, 1e-6)
+        assertEquals(listOf("e3"), scrolledForward.items.map { it.id })
+    }
 }

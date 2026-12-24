@@ -2,11 +2,14 @@ package com.veyo.nav.ui
 
 import android.content.res.Configuration
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -17,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -37,23 +41,30 @@ import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DirectionsCar
+import androidx.compose.material.icons.filled.EuroSymbol
 import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.LocalGasStation
+import androidx.compose.material.icons.filled.LocalParking
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.OfflinePin
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.RemoveRoad
 import androidx.compose.material.icons.filled.RoundaboutRight
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Straight
+import androidx.compose.material.icons.filled.Subway
 import androidx.compose.material.icons.filled.Traffic
 import androidx.compose.material.icons.filled.TurnLeft
 import androidx.compose.material.icons.filled.TurnRight
 import androidx.compose.material.icons.filled.TurnSlightLeft
 import androidx.compose.material.icons.filled.TurnSlightRight
 import androidx.compose.material.icons.filled.UTurnLeft
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -75,12 +86,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.veyo.nav.domain.model.AccessPointResolver
+import com.veyo.nav.domain.model.CorridorItemType
+import com.veyo.nav.domain.model.CorridorTimelineItem
+import com.veyo.nav.domain.model.FerryPreference
 import com.veyo.nav.domain.model.ManeuverType
 import com.veyo.nav.domain.model.MapProviderId
 import com.veyo.nav.domain.model.MapThemeMode
@@ -88,6 +106,7 @@ import com.veyo.nav.domain.model.PackDownloadState
 import com.veyo.nav.domain.model.PoiCategory
 import com.veyo.nav.domain.model.PositionSource
 import com.veyo.nav.domain.model.RouteGeometry
+import com.veyo.nav.domain.model.TollHandling
 import com.veyo.nav.domain.model.TurnInstruction
 import com.veyo.nav.domain.model.VehicleProfile
 import com.veyo.nav.domain.model.VehicleType
@@ -117,12 +136,15 @@ fun VeyoNavigationScreen(
             intermediateWaypoints = state.intermediateWaypoints,
             pendingMapTap = state.pendingMapTap,
             activeRoute = state.activeRoute,
+            alternativeRoutes = state.alternativeRoutes,
             vehiclePosition = state.vehiclePosition,
             vehicleBearingDegrees = state.vehicleBearingDegrees,
             positionSource = state.positionSource,
             isDemoDriving = state.isDemoDriving,
             isCameraFollowing = state.isCameraFollowing,
             cameraCenterRequestId = state.cameraCenterRequestId,
+            cameraFocusPoint = state.cameraFocusPoint,
+            cameraFocusRequestId = state.cameraFocusRequestId,
             onMapClick = controller::onMapTapped,
             onUserPannedMap = controller::onUserPannedMap,
             onStyleLoadFailed = controller::onStyleLoadFailed,
@@ -145,6 +167,41 @@ fun VeyoNavigationScreen(
                 nativeCoreStatus = nativeCoreStatus,
                 freeStorageGb = freeStorageGb,
             )
+        }
+
+        // Blocking spinner overlay while route is being computed
+        if (state.isRouting) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.32f))
+                    .clickable(enabled = true, onClick = {}),
+                contentAlignment = Alignment.Center,
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+                    contentColor = MaterialTheme.colorScheme.onSurface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
+                    shadowElevation = 10.dp,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(22.dp),
+                            strokeWidth = 2.5.dp,
+                        )
+                        Text(
+                            text = "Calculating route...",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -200,6 +257,23 @@ private fun PortraitHudOverlay(
             }
         }
 
+        // TomTom-style Proportional Right Route Bar (adaptive horizon + forward-only scroll)
+        if (state.activeRoute != null && state.activePanel == NavPanel.NONE) {
+            CorridorRailOverlay(
+                items = state.visibleCorridorItems,
+                windowStartMeters = state.corridorWindowStartMeters,
+                scrollOffsetMeters = state.corridorScrollOffsetMeters,
+                adaptiveHorizonMeters = state.corridorAdaptiveHorizonMeters,
+                selectedItemId = state.selectedCorridorItem?.id,
+                onItemClick = controller::focusOnCorridorItem,
+                onScrollDeltaMeters = controller::scrollCorridorBy,
+                onResetScroll = controller::resetCorridorScroll,
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 8.dp, top = 160.dp, bottom = 156.dp),
+            )
+        }
+
         // Bottom Stack: Re-center Pill + Map Tap Menu / Active Panel + Demo Drive Bar + Minimal 5-Icon Bar
         Column(
             modifier = Modifier
@@ -216,8 +290,16 @@ private fun PortraitHudOverlay(
                 )
             }
 
+            val selectedCorridor = state.selectedCorridorItem
             val tapped = state.pendingMapTap
-            if (tapped != null) {
+            if (selectedCorridor != null) {
+                CorridorEventDetailCard(
+                    item = selectedCorridor,
+                    distanceAheadMeters = (selectedCorridor.routeDistanceMeters - state.demoProgressMeters).coerceAtLeast(0.0),
+                    onAddStop = controller::addSelectedCorridorItemAsStop,
+                    onDismiss = controller::dismissSelectedCorridorItem,
+                )
+            } else if (tapped != null) {
                 MapTapActionMenu(
                     hasActiveRoute = state.activeRoute != null,
                     tappedPoint = tapped,
@@ -314,6 +396,23 @@ private fun LandscapeHudOverlay(
             )
         }
 
+        // Landscape TomTom-style Right Route Bar docked left of the right HUD column
+        if (state.activeRoute != null) {
+            CorridorRailOverlay(
+                items = state.visibleCorridorItems,
+                windowStartMeters = state.corridorWindowStartMeters,
+                scrollOffsetMeters = state.corridorScrollOffsetMeters,
+                adaptiveHorizonMeters = state.corridorAdaptiveHorizonMeters,
+                selectedItemId = state.selectedCorridorItem?.id,
+                onItemClick = controller::focusOnCorridorItem,
+                onScrollDeltaMeters = controller::scrollCorridorBy,
+                onResetScroll = controller::resetCorridorScroll,
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 284.dp, top = 12.dp, bottom = 12.dp),
+            )
+        }
+
         // Right-side HUD dock: Quick controls + Panel / Map Tap Menu + Demo Drive + 5-Icon bar
         Column(
             modifier = Modifier
@@ -334,8 +433,16 @@ private fun LandscapeHudOverlay(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
+                val selectedCorridor = state.selectedCorridorItem
                 val tapped = state.pendingMapTap
-                if (tapped != null) {
+                if (selectedCorridor != null) {
+                    CorridorEventDetailCard(
+                        item = selectedCorridor,
+                        distanceAheadMeters = (selectedCorridor.routeDistanceMeters - state.demoProgressMeters).coerceAtLeast(0.0),
+                        onAddStop = controller::addSelectedCorridorItemAsStop,
+                        onDismiss = controller::dismissSelectedCorridorItem,
+                    )
+                } else if (tapped != null) {
                     MapTapActionMenu(
                         hasActiveRoute = state.activeRoute != null,
                         tappedPoint = tapped,
@@ -1121,6 +1228,20 @@ private fun RoutePanel(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        val summary = state.routeJurisdictionSummary
+        if (summary != null && (summary.borderCount > 0 || summary.tollOrVignetteCount > 0 || summary.tunnelCount > 0)) {
+            Spacer(Modifier.height(4.dp))
+            val parts = buildList {
+                if (summary.borderCount > 0) add("Borders: ${summary.borderCount}")
+                if (summary.tollOrVignetteCount > 0) add("Tolls/Vignettes: ${summary.tollOrVignetteCount}")
+                if (summary.tunnelCount > 0) add("Tunnels: ${summary.tunnelCount}")
+            }.joinToString(" • ")
+            Text(
+                text = "$parts (${state.tollHandling.name.lowercase()})",
+                style = MaterialTheme.typography.labelSmall,
+                color = Color(0xFFF59E0B),
+            )
+        }
         if (state.alternativeRoutes.isNotEmpty()) {
             Spacer(Modifier.height(6.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1186,27 +1307,496 @@ private fun VehiclePanel(
     state: NavigationUiState,
     controller: NavigationController,
 ) {
-    Text("Vehicle Profile", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-    Spacer(Modifier.height(8.dp))
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        FilterChip(
-            selected = state.vehicleProfile.type == VehicleType.CAR,
-            onClick = { controller.selectVehicleProfile(VehicleProfile.defaultCar()) },
-            label = { Text("Car (Auto)") },
-        )
-        FilterChip(
-            selected = state.vehicleProfile.type == VehicleType.CAMPER,
-            onClick = { controller.selectVehicleProfile(VehicleProfile.defaultCamper()) },
-            label = { Text("Camper (6.2m / 2.5m / 3.5t)") },
-        )
+    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Vehicle & Toll Policy", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Button(
+                    onClick = controller::applyRouteSettings,
+                    enabled = !state.isRouting,
+                ) {
+                    Text(if (state.hasPendingRouteSettings) "OK • Recalculate" else "OK")
+                }
+            }
+        }
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = state.vehicleProfile.type == VehicleType.CAR,
+                    onClick = { controller.selectVehicleProfile(VehicleProfile.defaultCar()) },
+                    label = { Text("Car (Auto)") },
+                )
+                FilterChip(
+                    selected = state.vehicleProfile.type == VehicleType.CAMPER,
+                    onClick = { controller.selectVehicleProfile(VehicleProfile.defaultCamper()) },
+                    label = { Text("Camper") },
+                )
+            }
+        }
+        if (state.vehicleProfile.type == VehicleType.CAMPER) {
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    DimensionStepper(
+                        label = "H ${state.vehicleProfile.heightMeters}m",
+                        onMinus = { controller.adjustVehicleDimensions(heightDeltaMeters = -0.1) },
+                        onPlus = { controller.adjustVehicleDimensions(heightDeltaMeters = 0.1) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    DimensionStepper(
+                        label = "L ${state.vehicleProfile.lengthMeters}m",
+                        onMinus = { controller.adjustVehicleDimensions(lengthDeltaMeters = -0.2) },
+                        onPlus = { controller.adjustVehicleDimensions(lengthDeltaMeters = 0.2) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    DimensionStepper(
+                        label = "${String.format(Locale.US, "%.1ft", state.vehicleProfile.weightKg / 1000.0)}",
+                        onMinus = { controller.adjustVehicleDimensions(weightDeltaKg = -250.0) },
+                        onPlus = { controller.adjustVehicleDimensions(weightDeltaKg = 250.0) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+        item {
+            Text(
+                text = "Default Tolls & Vignettes",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf(TollHandling.WARN, TollHandling.PENALIZE, TollHandling.AVOID).forEach { mode ->
+                    FilterChip(
+                        selected = state.tollHandling == mode,
+                        onClick = { controller.setTollHandling(mode) },
+                        label = { Text(mode.name.lowercase().replaceFirstChar { it.uppercase() }) },
+                    )
+                }
+            }
+        }
+        item {
+            Text(
+                text = "Per-Country Vignettes & Tolls (tap: Pass ✓ → Avoid ✕ → Default)",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            val countries = listOf("CH", "AT", "IT", "FR", "SI", "HU", "RO", "NO", "SE", "DE")
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(countries) { code ->
+                    val override = state.countryTollOverrides[code]
+                    val badge = when (override) {
+                        TollHandling.ALLOW -> "$code ✓"
+                        TollHandling.AVOID -> "$code ✕"
+                        else -> code
+                    }
+                    FilterChip(
+                        selected = override != null,
+                        onClick = { controller.cycleCountryTollHandling(code) },
+                        label = {
+                            Text(
+                                text = badge,
+                                color = when (override) {
+                                    TollHandling.ALLOW -> Color(0xFF10B981)
+                                    TollHandling.AVOID -> Color(0xFFF43F5E)
+                                    else -> MaterialTheme.colorScheme.onSurface
+                                },
+                                fontWeight = if (override != null) FontWeight.Bold else FontWeight.Normal,
+                            )
+                        },
+                    )
+                }
+            }
+        }
+        item {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Ferries:",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                FilterChip(
+                    selected = state.vehicleProfile.ferryPreference != FerryPreference.AVOID,
+                    onClick = { controller.setFerryPreference(FerryPreference.ALLOW) },
+                    label = { Text("Allow") },
+                )
+                FilterChip(
+                    selected = state.vehicleProfile.ferryPreference == FerryPreference.AVOID,
+                    onClick = { controller.setFerryPreference(FerryPreference.AVOID) },
+                    label = { Text("Avoid") },
+                )
+            }
+        }
     }
-    Spacer(Modifier.height(6.dp))
-    Text(
-        text = "Dimensions: L ${state.vehicleProfile.lengthMeters}m • H ${state.vehicleProfile.heightMeters}m • W ${state.vehicleProfile.widthMeters}m • ${state.vehicleProfile.weightKg.toInt()} kg",
-        style = MaterialTheme.typography.labelSmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
 }
+
+@Composable
+private fun DimensionStepper(
+    label: String,
+    onMinus: () -> Unit,
+    onPlus: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+        modifier = modifier,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "−",
+                style = MaterialTheme.typography.titleSmall,
+                modifier = Modifier
+                    .clickable(onClick = onMinus)
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+            )
+            Text(text = label, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+            Text(
+                text = "+",
+                style = MaterialTheme.typography.titleSmall,
+                modifier = Modifier
+                    .clickable(onClick = onPlus)
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+            )
+        }
+    }
+}
+
+/**
+ * Authentic TomTom-style proportional vertical Route Bar:
+ * - Sleek dark translucent vertical track with central route spine
+ * - Proportional stretch bars on the spine for tunnels, toll stretches, traffic jams, and closed lanes (hatched!)
+ * - Crisp circular icon badges (blue petrol pump, emerald parking, paired country flags in driving order, etc.)
+ * - Bottom white navigation arrow (YOU) + distance to the closest upcoming event
+ * - Tapping any event centers the map directly on it!
+ */
+@Composable
+private fun CorridorRailOverlay(
+    items: List<CorridorTimelineItem>,
+    windowStartMeters: Double,
+    scrollOffsetMeters: Double,
+    adaptiveHorizonMeters: Double,
+    selectedItemId: String?,
+    onItemClick: (CorridorTimelineItem) -> Unit,
+    onScrollDeltaMeters: (Double) -> Unit,
+    onResetScroll: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val safeHorizon = adaptiveHorizonMeters.coerceAtLeast(1_000.0)
+    val visible = items.take(5)
+    val nearestMeters = visible.firstOrNull()?.let {
+        (it.routeDistanceMeters - windowStartMeters).coerceAtLeast(0.0)
+    }
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = Color(0xFF1F242D).copy(alpha = 0.88f),
+        contentColor = Color.White,
+        border = BorderStroke(1.dp, Color(0xFF475569).copy(alpha = 0.6f)),
+        shadowElevation = 6.dp,
+        modifier = modifier
+            .width(56.dp)
+            .fillMaxHeight()
+            .pointerInput(safeHorizon) {
+                detectVerticalDragGestures { _, dragAmount ->
+                    // Dragging down pulls later future route events into view; dragging up returns toward live (never < 0)
+                    val metersPerPx = (safeHorizon / size.height.coerceAtLeast(1)).coerceAtLeast(15.0)
+                    onScrollDeltaMeters(dragAmount * metersPerPx)
+                }
+            },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            // Top adaptive horizon readout (tightens when dense, expands when sparse)
+            Text(
+                text = formatShortKm(safeHorizon),
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color(0xFF94A3B8),
+            )
+
+            // Proportional vertical route track
+            BoxWithConstraints(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(vertical = 6.dp),
+            ) {
+                val trackHeight = maxHeight
+                val topPad = 16.dp
+                val bottomPad = 16.dp
+                val usableHeight = (trackHeight - topPad - bottomPad).coerceAtLeast(40.dp)
+
+                // Draw vertical spine + proportional stretch bars (tunnels, tolls, traffic, hatched closed lanes)
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val cx = size.width / 2f
+                    val topY = topPad.toPx()
+                    val bottomY = size.height - bottomPad.toPx()
+                    val spanPx = (bottomY - topY).coerceAtLeast(1f)
+
+                    drawLine(
+                        color = Color(0xFF64748B).copy(alpha = 0.65f),
+                        start = Offset(cx, topY),
+                        end = Offset(cx, bottomY),
+                        strokeWidth = 6.dp.toPx(),
+                        cap = StrokeCap.Round,
+                    )
+
+                    visible.filter { it.lengthMeters > 0.0 }.forEach { item ->
+                        val startFrac = ((item.routeDistanceMeters - windowStartMeters) / safeHorizon)
+                            .coerceIn(0.0, 1.0)
+                        val endFrac = ((item.routeDistanceMeters + item.lengthMeters - windowStartMeters) / safeHorizon)
+                            .coerceIn(0.0, 1.0)
+                        val yStart = bottomY - (startFrac * spanPx).toFloat()
+                        val yEnd = (bottomY - (endFrac * spanPx).toFloat()).coerceAtMost(yStart - 10.dp.toPx())
+                        val barColor = when (item.type) {
+                            CorridorItemType.TRAFFIC -> Color(0xFFEF4444)
+                            CorridorItemType.CLOSED_LANE -> Color.White
+                            CorridorItemType.TOLL -> Color(0xFFF59E0B)
+                            CorridorItemType.TUNNEL -> Color(0xFF8B5CF6)
+                            else -> Color(0xFF38BDF8)
+                        }
+                        drawLine(
+                            color = barColor,
+                            start = Offset(cx, yStart),
+                            end = Offset(cx, yEnd),
+                            strokeWidth = 8.dp.toPx(),
+                            cap = StrokeCap.Round,
+                        )
+                        if (item.type == CorridorItemType.CLOSED_LANE) {
+                            var y = yEnd + 4.dp.toPx()
+                            while (y < yStart - 4.dp.toPx()) {
+                                drawLine(
+                                    color = Color.Black,
+                                    start = Offset(cx - 3.dp.toPx(), y),
+                                    end = Offset(cx + 3.dp.toPx(), y + 4.dp.toPx()),
+                                    strokeWidth = 2.dp.toPx(),
+                                )
+                                y += 7.dp.toPx()
+                            }
+                        }
+                    }
+                }
+
+                // Place clickable TomTom circular event badges proportionally (avoiding badge overlaps)
+                var lastPlacedY = Float.POSITIVE_INFINITY
+                val minGapDp = 34f
+                visible.forEach { item ->
+                    val frac = ((item.routeDistanceMeters - windowStartMeters) / safeHorizon)
+                        .coerceIn(0.0, 1.0)
+                    val idealY = topPad.value + usableHeight.value * (1f - frac.toFloat())
+                    val placedY = if (lastPlacedY - idealY < minGapDp) {
+                        (lastPlacedY - minGapDp).coerceAtLeast(2f)
+                    } else {
+                        idealY
+                    }
+                    lastPlacedY = placedY
+
+                    val isSelected = item.id == selectedItemId
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .offset(y = (placedY - 14f).dp.coerceAtLeast(0.dp))
+                            .clickable { onItemClick(item) },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        TomTomCorridorBadge(item = item, isSelected = isSelected)
+                    }
+                }
+            }
+
+            // Bottom TomTom arrow (or scrolled offset pill; tap to snap back to live vehicle position)
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.clickable(enabled = scrollOffsetMeters > 0.0, onClick = onResetScroll),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Navigation,
+                    contentDescription = "Vehicle position",
+                    tint = if (scrollOffsetMeters > 0.0) Color(0xFF38BDF8) else Color.White,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = if (scrollOffsetMeters > 0.0) {
+                        "+${formatShortKm(scrollOffsetMeters)}"
+                    } else {
+                        nearestMeters?.let { formatShortKm(it) } ?: "—"
+                    },
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (scrollOffsetMeters > 0.0) Color(0xFF38BDF8) else Color.White,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TomTomCorridorBadge(
+    item: CorridorTimelineItem,
+    isSelected: Boolean,
+) {
+    val ringBorder = if (isSelected) {
+        BorderStroke(2.5.dp, Color(0xFF38BDF8))
+    } else {
+        BorderStroke(1.5.dp, Color.White)
+    }
+
+    val fromCode = item.fromCountryCode
+    val toCode = item.toCountryCode
+    if (item.type == CorridorItemType.BORDER && fromCode != null && toCode != null) {
+        // Vertical driving order along the upward spine: entering flag on TOP, leaving flag on BOTTOM
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = Color(0xFF0F172A),
+            border = ringBorder,
+            shadowElevation = 4.dp,
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+            ) {
+                Text(
+                    text = countryFlagEmoji(toCode),
+                    fontSize = 11.sp,
+                    lineHeight = 12.sp,
+                )
+                HorizontalDivider(
+                    color = Color.White.copy(alpha = 0.35f),
+                    modifier = Modifier.width(14.dp),
+                )
+                Text(
+                    text = countryFlagEmoji(fromCode),
+                    fontSize = 11.sp,
+                    lineHeight = 12.sp,
+                )
+            }
+        }
+        return
+    }
+
+    val (icon, bgColor, iconTint) = when (item.type) {
+        CorridorItemType.FUEL -> Triple(Icons.Default.LocalGasStation, Color(0xFF1D4ED8), Color.White)
+        CorridorItemType.PARKING -> Triple(Icons.Default.LocalParking, Color(0xFF059669), Color.White)
+        CorridorItemType.TOLL -> Triple(Icons.Default.EuroSymbol, Color(0xFFD97706), Color.White)
+        CorridorItemType.TUNNEL -> Triple(Icons.Default.Subway, Color(0xFF7C3AED), Color.White)
+        CorridorItemType.TRAFFIC -> Triple(Icons.Default.Warning, Color(0xFFDC2626), Color.White)
+        CorridorItemType.CLOSED_LANE -> Triple(Icons.Default.RemoveRoad, Color.White, Color(0xFF0F172A))
+        CorridorItemType.DIVERSION -> Triple(Icons.AutoMirrored.Filled.AltRoute, Color(0xFF10B981), Color.White)
+        CorridorItemType.BORDER -> Triple(Icons.Default.Public, Color(0xFF0284C7), Color.White)
+    }
+
+    Surface(
+        shape = CircleShape,
+        color = bgColor,
+        border = ringBorder,
+        shadowElevation = 4.dp,
+        modifier = Modifier.size(30.dp),
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = icon,
+                contentDescription = item.label,
+                tint = iconTint,
+                modifier = Modifier.size(17.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun CorridorEventDetailCard(
+    item: CorridorTimelineItem,
+    distanceAheadMeters: Double,
+    onAddStop: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val canAddAsStop = item.type == CorridorItemType.FUEL || item.type == CorridorItemType.PARKING
+    val fromCode = item.fromCountryCode
+    val toCode = item.toCountryCode
+    val titlePrefix = if (item.type == CorridorItemType.BORDER && fromCode != null && toCode != null) {
+        "${countryFlagEmoji(fromCode)} → ${countryFlagEmoji(toCode)} "
+    } else {
+        ""
+    }
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.97f),
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
+        shadowElevation = 8.dp,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "$titlePrefix${item.label}",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                val extra = buildList {
+                    add("${formatDistance(distanceAheadMeters)} ahead")
+                    if (item.lengthMeters > 0.0) add("Length ${formatDistance(item.lengthMeters)}")
+                    item.details?.let { add(it) }
+                }.joinToString(" • ")
+                Text(
+                    text = extra,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (canAddAsStop) {
+                OutlinedButton(onClick = onAddStop) {
+                    Text("Add stop")
+                }
+            }
+            IconButton(onClick = onDismiss) {
+                Icon(Icons.Default.Close, contentDescription = "Close event")
+            }
+        }
+    }
+}
+
+private fun countryFlagEmoji(iso2: String): String {
+    val upper = iso2.uppercase()
+    if (upper.length != 2) return upper
+    val first = Character.toChars(0x1F1E6 + (upper[0] - 'A'))
+    val second = Character.toChars(0x1F1E6 + (upper[1] - 'A'))
+    return String(first) + String(second)
+}
+
+private fun formatShortKm(meters: Double): String =
+    if (meters >= 10_000.0) {
+        String.format(Locale.US, "%.0fkm", meters / 1_000.0)
+    } else if (meters >= 1_000.0) {
+        String.format(Locale.US, "%.1fkm", meters / 1_000.0)
+    } else {
+        "${meters.toInt()}m"
+    }
 
 @Composable
 private fun SettingsPanel(
@@ -1254,6 +1844,33 @@ private fun SettingsPanel(
                     onClick = controller::toggleTerrainHillshade,
                     label = { Text("Relief") },
                 )
+            }
+        }
+        item {
+            Text(
+                text = "Corridor Rail Lookahead",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf(50_000.0 to "50 km", 100_000.0 to "100 km", 200_000.0 to "200 km").forEach { (meters, label) ->
+                    FilterChip(
+                        selected = state.corridorLookaheadMeters == meters,
+                        onClick = { controller.setCorridorLookaheadMeters(meters) },
+                        label = { Text(label) },
+                    )
+                }
+            }
+        }
+        item {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(CorridorItemType.entries) { type ->
+                    FilterChip(
+                        selected = type in state.enabledCorridorTypes,
+                        onClick = { controller.toggleCorridorItemType(type) },
+                        label = { Text(type.name.lowercase().replaceFirstChar { it.uppercase() }) },
+                    )
+                }
             }
         }
         item {

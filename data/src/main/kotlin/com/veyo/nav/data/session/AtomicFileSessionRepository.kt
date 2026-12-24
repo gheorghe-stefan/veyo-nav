@@ -8,6 +8,7 @@ import com.veyo.nav.domain.model.MapThemeMode
 import com.veyo.nav.domain.model.NavigationSessionSnapshot
 import com.veyo.nav.domain.model.Route
 import com.veyo.nav.domain.model.RouteStep
+import com.veyo.nav.domain.model.TollHandling
 import com.veyo.nav.domain.model.VehicleProfile
 import com.veyo.nav.domain.model.VehicleType
 import com.veyo.nav.domain.port.ISessionRepository
@@ -100,6 +101,13 @@ class AtomicFileSessionRepository(
         setProperty("map.theme", s.mapTheme.name)
         setProperty("map.provider", s.preferredProvider.name)
         s.mapTilerApiKey?.let { setProperty("map.maptilerKey", it) }
+        setProperty("policy.tollHandling", s.tollHandling.name)
+        setProperty("policy.countryCount", s.countryTollOverrides.size.toString())
+        s.countryTollOverrides.entries.forEachIndexed { idx, (code, handling) ->
+            setProperty("policy.country.$idx.code", code)
+            setProperty("policy.country.$idx.handling", handling.name)
+        }
+        setProperty("corridor.lookaheadMeters", s.corridorLookaheadMeters.toString())
 
         setProperty("demo.driving", s.isDemoDriving.toString())
         setProperty("demo.progress", s.demoProgressMeters.toString())
@@ -193,6 +201,17 @@ class AtomicFileSessionRepository(
             )
         }
 
+        val countryCount = p.getProperty("policy.countryCount", "0").toInt()
+        val countryOverrides = buildMap {
+            for (i in 0 until countryCount) {
+                val code = p.getProperty("policy.country.$i.code") ?: continue
+                val handlingStr = p.getProperty("policy.country.$i.handling") ?: continue
+                runCatching { TollHandling.valueOf(handlingStr) }.getOrNull()?.let {
+                    put(code.uppercase(), it)
+                }
+            }
+        }
+
         return NavigationSessionSnapshot(
             origin = origin,
             destination = destination,
@@ -204,6 +223,11 @@ class AtomicFileSessionRepository(
                 p.getProperty("map.provider", MapProviderId.MAPTILER.name),
             ),
             mapTilerApiKey = p.getProperty("map.maptilerKey"),
+            tollHandling = TollHandling.valueOf(
+                p.getProperty("policy.tollHandling", TollHandling.WARN.name),
+            ),
+            countryTollOverrides = countryOverrides,
+            corridorLookaheadMeters = p.getProperty("corridor.lookaheadMeters", "100000.0").toDouble(),
             isDemoDriving = p.getProperty("demo.driving", "false").toBoolean(),
             demoProgressMeters = p.getProperty("demo.progress", "0.0").toDouble(),
             demoSpeedMultiplier = p.getProperty("demo.multiplier", "1.0").toDouble(),

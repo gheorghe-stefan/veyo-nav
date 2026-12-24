@@ -14,12 +14,18 @@ data class NavigationSessionSnapshot(
     val mapTheme: MapThemeMode = MapThemeMode.AUTO,
     val preferredProvider: MapProviderId = MapProviderId.MAPTILER,
     val mapTilerApiKey: String? = null,
+    val tollHandling: TollHandling = TollHandling.WARN,
+    val countryTollOverrides: Map<String, TollHandling> = emptyMap(),
+    val corridorLookaheadMeters: Double = 100_000.0,
     val isDemoDriving: Boolean = false,
     val demoProgressMeters: Double = 0.0,
     val demoSpeedMultiplier: Double = 1.0,
     val savedAtEpochMs: Long = 0L,
 ) {
     init {
+        require(corridorLookaheadMeters.isFinite() && corridorLookaheadMeters >= 1_000.0) {
+            "corridorLookaheadMeters must be >= 1000, was $corridorLookaheadMeters"
+        }
         require(demoProgressMeters.isFinite() && demoProgressMeters >= 0.0) {
             "demoProgressMeters must be >= 0, was $demoProgressMeters"
         }

@@ -5,11 +5,15 @@ enum class CorridorItemType {
     TOLL,
     TUNNEL,
     PARKING,
+    FUEL,
     TRAFFIC,
+    CLOSED_LANE,
+    DIVERSION,
 }
 
 /**
- * A single upcoming event projected onto the active route at distance [routeDistanceMeters] (`s`).
+ * A single upcoming event (point or stretch) projected onto the active route at distance
+ * [routeDistanceMeters] (`s`).
  */
 data class CorridorTimelineItem(
     val id: String,
@@ -17,6 +21,10 @@ data class CorridorTimelineItem(
     val routeDistanceMeters: Double,
     val label: String,
     val details: String? = null,
+    val location: GeoPoint? = null,
+    val lengthMeters: Double = 0.0,
+    val fromCountryCode: String? = null,
+    val toCountryCode: String? = null,
 ) {
     init {
         require(id.isNotBlank()) { "CorridorTimelineItem id must not be blank" }
@@ -24,6 +32,9 @@ data class CorridorTimelineItem(
             "routeDistanceMeters must be >= 0, was $routeDistanceMeters"
         }
         require(label.isNotBlank()) { "CorridorTimelineItem label must not be blank" }
+        require(lengthMeters.isFinite() && lengthMeters >= 0.0) {
+            "lengthMeters must be >= 0, was $lengthMeters"
+        }
     }
 }
 
@@ -40,6 +51,15 @@ data class CorridorTimelineConfig(
         }
     }
 }
+
+/**
+ * Output of adaptive TomTom-style Route Bar horizon sizing and forward-only scrolling.
+ */
+data class AdaptiveCorridorWindow(
+    val windowStartMeters: Double,
+    val horizonMeters: Double,
+    val items: List<CorridorTimelineItem>,
+)
 
 /**
  * Projects upcoming borders, tolls, tunnels, parkings, and traffic onto the active route distance
@@ -69,5 +89,59 @@ class CorridorTimelineBuilder {
                     .thenBy { it.id },
             )
             .toList()
+    }
+
+    /**
+     * Computes a TomTom-style adaptive Route Bar window:
+     * - Forward-only scrolling: [scrollOffsetMeters] is strictly clamped to `>= 0.0` (never behind vehicle).
+     * - Dense road (more than [maxVisibleItems] upcoming events): takes the first [maxVisibleItems]
+     *   events and tightens [AdaptiveCorridorWindow.horizonMeters] proportionally around them.
+     * - Sparse road (few events): expands horizon across the remaining route (up to [maxHorizonMeters]).
+     */
+    fun buildAdaptiveWindow(
+        currentRouteDistanceMeters: Double,
+        scrollOffsetMeters: Double,
+        totalRouteLengthMeters: Double,
+        items: Iterable<CorridorTimelineItem>,
+        enabledTypes: Set<CorridorItemType> = CorridorItemType.entries.toSet(),
+        maxVisibleItems: Int = 5,
+        minHorizonMeters: Double = 5_000.0,
+        maxHorizonMeters: Double = 200_000.0,
+    ): AdaptiveCorridorWindow {
+        require(currentRouteDistanceMeters.isFinite() && currentRouteDistanceMeters >= 0.0) {
+            "currentRouteDistanceMeters must be >= 0, was $currentRouteDistanceMeters"
+        }
+        require(maxVisibleItems > 0) { "maxVisibleItems must be > 0" }
+
+        val remainingTotal = (totalRouteLengthMeters - currentRouteDistanceMeters).coerceAtLeast(0.0)
+        val clampedScroll = scrollOffsetMeters.coerceIn(0.0, (remainingTotal - minHorizonMeters).coerceAtLeast(0.0))
+        val windowStart = currentRouteDistanceMeters + clampedScroll
+        val remainingFromWindow = (totalRouteLengthMeters - windowStart).coerceAtLeast(minHorizonMeters)
+        val effectiveMaxHorizon = maxHorizonMeters.coerceAtLeast(minHorizonMeters)
+
+        val upcoming = items
+            .asSequence()
+            .filter { it.type in enabledTypes }
+            .filter { it.routeDistanceMeters >= windowStart && it.routeDistanceMeters <= windowStart + effectiveMaxHorizon }
+            .sortedWith(compareBy<CorridorTimelineItem> { it.routeDistanceMeters }.thenBy { it.id })
+            .toList()
+
+        if (upcoming.size > maxVisibleItems) {
+            val capped = upcoming.take(maxVisibleItems)
+            val farthestDelta = (capped.last().routeDistanceMeters - windowStart).coerceAtLeast(0.0)
+            val adaptiveHorizon = (farthestDelta * 1.18).coerceIn(minHorizonMeters, effectiveMaxHorizon)
+            return AdaptiveCorridorWindow(
+                windowStartMeters = windowStart,
+                horizonMeters = adaptiveHorizon,
+                items = capped,
+            )
+        }
+
+        val expandedHorizon = remainingFromWindow.coerceIn(minHorizonMeters, effectiveMaxHorizon)
+        return AdaptiveCorridorWindow(
+            windowStartMeters = windowStart,
+            horizonMeters = expandedHorizon,
+            items = upcoming,
+        )
     }
 }
