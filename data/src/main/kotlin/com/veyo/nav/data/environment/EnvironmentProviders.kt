@@ -85,7 +85,7 @@ class ValhallaElevationProvider(
                     readTimeout = 6_000
                     doOutput = true
                     setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                    setRequestProperty("User-Agent", "VeyoNav/0.0.6")
+                    setRequestProperty("User-Agent", "VeyoNav/0.9.5")
                 }
                 try {
                     val reqBytes = payload.toByteArray(Charsets.UTF_8).size.toLong()
@@ -135,7 +135,7 @@ class OpenMeteoWeatherProvider : IWeatherProvider {
                     requestMethod = "GET"
                     connectTimeout = 3_500
                     readTimeout = 4_500
-                    setRequestProperty("User-Agent", "VeyoNav/0.0.6")
+                    setRequestProperty("User-Agent", "VeyoNav/0.9.5")
                 }
                 try {
                     if (conn.responseCode !in 200..299) {
@@ -215,7 +215,7 @@ class SwissOpenDataCrossingScheduleProvider : ICrossingScheduleProvider {
                 requestMethod = "GET"
                 connectTimeout = 3_500
                 readTimeout = 4_500
-                setRequestProperty("User-Agent", "VeyoNav/0.0.6")
+                setRequestProperty("User-Agent", "VeyoNav/0.9.5")
             }
             try {
                 if (conn.responseCode !in 200..299) {

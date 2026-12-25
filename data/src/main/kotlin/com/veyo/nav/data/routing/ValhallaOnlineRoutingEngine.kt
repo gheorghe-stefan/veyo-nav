@@ -610,7 +610,7 @@ class ValhallaOnlineRoutingEngine(
             doOutput = true
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
             setRequestProperty("Accept", "application/json")
-            setRequestProperty("User-Agent", "VeyoNav/0.0.5")
+            setRequestProperty("User-Agent", "VeyoNav/0.9.5")
         }
 
         return try {

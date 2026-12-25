@@ -308,7 +308,7 @@ class HybridPoiRepository(
             requestMethod = "GET"
             connectTimeout = connectTimeoutMs
             readTimeout = readTimeoutMs
-            setRequestProperty("User-Agent", "VeyoNav/0.0.3 (Android)")
+            setRequestProperty("User-Agent", "VeyoNav/0.9.5 (Android)")
             setRequestProperty("Accept", "application/json")
         }
 
@@ -370,7 +370,7 @@ class HybridPoiRepository(
             requestMethod = "GET"
             connectTimeout = connectTimeoutMs
             readTimeout = readTimeoutMs
-            setRequestProperty("User-Agent", "VeyoNav/0.0.6 (Android)")
+            setRequestProperty("User-Agent", "VeyoNav/0.9.5 (Android)")
             setRequestProperty("Accept", "application/json")
         }
         try {

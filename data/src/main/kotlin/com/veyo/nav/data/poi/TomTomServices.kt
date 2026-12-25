@@ -41,7 +41,7 @@ class TomTomReverseGeocoder(
                 connectTimeout = 3_500
                 readTimeout = 4_500
                 setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "VeyoNav/0.0.6")
+                setRequestProperty("User-Agent", "VeyoNav/0.9.5")
             }
             try {
                 if (conn.responseCode !in 200..299) {
@@ -205,7 +205,7 @@ class TomTomSearchPoiRepository(
                 connectTimeout = 4_000
                 readTimeout = 5_000
                 setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "VeyoNav/0.0.6")
+                setRequestProperty("User-Agent", "VeyoNav/0.9.5")
             }
             try {
                 if (conn.responseCode !in 200..299) {
@@ -252,7 +252,7 @@ class TomTomSearchPoiRepository(
                 connectTimeout = 4_000
                 readTimeout = 5_000
                 setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "VeyoNav/0.0.6")
+                setRequestProperty("User-Agent", "VeyoNav/0.9.5")
             }
             try {
                 if (conn.responseCode !in 200..299) {

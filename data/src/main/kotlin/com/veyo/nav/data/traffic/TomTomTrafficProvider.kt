@@ -112,7 +112,7 @@ class TomTomTrafficProvider(
                 connectTimeout = 5_000
                 readTimeout = 7_000
                 setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "VeyoNav/0.0.6")
+                setRequestProperty("User-Agent", "VeyoNav/0.9.5")
             }
             try {
                 if (conn.responseCode !in 200..299) {
