@@ -62,7 +62,14 @@ jobs:
           for url in "${URLS[@]}"; do
             fname=$(basename "$url")
             echo "Downloading $fname..."
-            curl -fSL --retry 3 -o "/tmp/osm/$fname" "$url"
+            curl -fSL \
+              --retry 5 \
+              --retry-all-errors \
+              --retry-delay 10 \
+              --connect-timeout 30 \
+              -A "VeyoNav-TileBuilder/1.0" \
+              -o "/tmp/osm/$fname" "$url"
+            sleep 2
             INPUTS+=("/tmp/osm/$fname")
           done
 
