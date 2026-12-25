@@ -53,6 +53,7 @@ import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DirectionsBoat
 import androidx.compose.material.icons.filled.DirectionsCar
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.EuroSymbol
 import androidx.compose.material.icons.filled.EvStation
 import androidx.compose.material.icons.filled.Flag
@@ -74,6 +75,8 @@ import androidx.compose.material.icons.filled.Restaurant
 import androidx.compose.material.icons.filled.RoundaboutRight
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Straight
 import androidx.compose.material.icons.filled.Subway
@@ -113,6 +116,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -124,7 +129,9 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.veyo.nav.diagnostics.PowerDiagnosticsSnapshot
@@ -147,6 +154,7 @@ import com.veyo.nav.domain.model.Route
 import com.veyo.nav.domain.model.RouteElevationProfile
 import com.veyo.nav.domain.model.RouteGeometry
 import com.veyo.nav.domain.model.RouteOptimization
+import com.veyo.nav.domain.model.SavedPlace
 import com.veyo.nav.domain.model.TollHandling
 import com.veyo.nav.domain.model.TrafficIncident
 import com.veyo.nav.domain.model.TrafficSeverity
@@ -175,6 +183,11 @@ fun VeyoNavigationScreen(
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     var showClearRouteConfirm by remember(state.activeRoute != null) { mutableStateOf(false) }
     var showReplaceRouteConfirm by remember(state.pendingMapTap) { mutableStateOf(false) }
+    var showSavePlaceDialog by remember(state.pendingMapTap) { mutableStateOf(false) }
+    var savePlaceDraftName by remember { mutableStateOf(TextFieldValue("")) }
+    var placeToRename by remember { mutableStateOf<SavedPlace?>(null) }
+    var renameDraftName by remember { mutableStateOf(TextFieldValue("")) }
+    var placeToDelete by remember { mutableStateOf<SavedPlace?>(null) }
     var isBottomBarMinimized by remember { mutableStateOf(false) }
     val hasModalPanel = !isInPipMode && state.activePanel != NavPanel.NONE
 
@@ -210,6 +223,7 @@ fun VeyoNavigationScreen(
                 alternativeRoutes = state.alternativeRoutes,
                 trafficIncidents = state.allDisplayTrafficIncidents,
                 panPois = state.mapPanPois,
+                savedPlaces = state.savedPlaces,
                 selectedCorridorItem = state.selectedCorridorItem,
                 selectedMapIncident = state.selectedMapIncident,
                 previewedSearchPoi = state.previewedSearchPoi,
@@ -232,6 +246,7 @@ fun VeyoNavigationScreen(
                 cameraFocusRequestId = state.cameraFocusRequestId,
                 onMapClick = controller::onMapTapped,
                 onMapPoiClick = controller::onMapPoiClicked,
+                onSavedPlaceClick = { controller.onSavedPlaceClicked(it, centerCamera = false) },
                 onSearchPoiPinClick = controller::onPreviewedSearchPoiTapped,
                 onTrafficIncidentClick = controller::onTrafficIncidentSelected,
                 onViewportIdle = controller::onMapViewportIdle,
@@ -261,6 +276,18 @@ fun VeyoNavigationScreen(
                             controller.routeToPendingTap()
                         }
                     },
+                    onRequestSavePosition = {
+                        val initial = state.pendingMapTapPoi?.name ?: state.pendingMapTapLabel.orEmpty()
+                        savePlaceDraftName = TextFieldValue(initial, TextRange(0, initial.length))
+                        showSavePlaceDialog = true
+                    },
+                    onRequestRenameSavedPlace = { place ->
+                        renameDraftName = TextFieldValue(place.name, TextRange(0, place.name.length))
+                        placeToRename = place
+                    },
+                    onRequestDeleteSavedPlace = { place ->
+                        placeToDelete = place
+                    },
                 )
             } else {
                 PortraitHudOverlay(
@@ -280,6 +307,18 @@ fun VeyoNavigationScreen(
                         } else {
                             controller.routeToPendingTap()
                         }
+                    },
+                    onRequestSavePosition = {
+                        val initial = state.pendingMapTapPoi?.name ?: state.pendingMapTapLabel.orEmpty()
+                        savePlaceDraftName = TextFieldValue(initial, TextRange(0, initial.length))
+                        showSavePlaceDialog = true
+                    },
+                    onRequestRenameSavedPlace = { place ->
+                        renameDraftName = TextFieldValue(place.name, TextRange(0, place.name.length))
+                        placeToRename = place
+                    },
+                    onRequestDeleteSavedPlace = { place ->
+                        placeToDelete = place
                     },
                 )
             }
@@ -311,6 +350,150 @@ fun VeyoNavigationScreen(
                     onClose = controller::closeActivePanel,
                 )
             }
+        }
+
+        if (showSavePlaceDialog && state.pendingMapTap != null) {
+            val tapPoint = state.pendingMapTap!!
+            val tapAddress = state.pendingMapTapPoi?.address
+                ?: state.pendingMapTapLabel?.takeIf { it != savePlaceDraftName.text }
+            val saveFocusRequester = remember { FocusRequester() }
+            LaunchedEffect(Unit) {
+                runCatching { saveFocusRequester.requestFocus() }
+            }
+            AlertDialog(
+                onDismissRequest = { showSavePlaceDialog = false },
+                title = { Text("Save Place", fontWeight = FontWeight.SemiBold) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Give this position a memorable name. Saved places stay visible on the map at every zoom level.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        OutlinedTextField(
+                            value = savePlaceDraftName,
+                            onValueChange = { savePlaceDraftName = it },
+                            label = { Text("Place name") },
+                            placeholder = { Text("e.g. Home, Andrei's House") },
+                            singleLine = true,
+                            trailingIcon = {
+                                if (savePlaceDraftName.text.isNotEmpty()) {
+                                    IconButton(
+                                        onClick = {
+                                            savePlaceDraftName = TextFieldValue("")
+                                            runCatching { saveFocusRequester.requestFocus() }
+                                        },
+                                    ) {
+                                        Icon(Icons.Default.Close, contentDescription = "Clear")
+                                    }
+                                }
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(saveFocusRequester),
+                        )
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        enabled = savePlaceDraftName.text.isNotBlank(),
+                        onClick = {
+                            controller.savePlace(
+                                name = savePlaceDraftName.text,
+                                location = tapPoint,
+                                address = tapAddress,
+                            )
+                            showSavePlaceDialog = false
+                        },
+                    ) {
+                        Text("Save")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showSavePlaceDialog = false }) {
+                        Text("Cancel")
+                    }
+                },
+            )
+        }
+
+        if (placeToRename != null) {
+            val target = placeToRename!!
+            val renameFocusRequester = remember(target.id) { FocusRequester() }
+            LaunchedEffect(target.id) {
+                runCatching { renameFocusRequester.requestFocus() }
+            }
+            AlertDialog(
+                onDismissRequest = { placeToRename = null },
+                title = { Text("Rename Saved Place", fontWeight = FontWeight.SemiBold) },
+                text = {
+                    OutlinedTextField(
+                        value = renameDraftName,
+                        onValueChange = { renameDraftName = it },
+                        label = { Text("New name") },
+                        singleLine = true,
+                        trailingIcon = {
+                            if (renameDraftName.text.isNotEmpty()) {
+                                IconButton(
+                                    onClick = {
+                                        renameDraftName = TextFieldValue("")
+                                        runCatching { renameFocusRequester.requestFocus() }
+                                    },
+                                ) {
+                                    Icon(Icons.Default.Close, contentDescription = "Clear")
+                                }
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .focusRequester(renameFocusRequester),
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        enabled = renameDraftName.text.isNotBlank(),
+                        onClick = {
+                            controller.renameSavedPlace(target.id, renameDraftName.text)
+                            placeToRename = null
+                        },
+                    ) {
+                        Text("Save")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { placeToRename = null }) {
+                        Text("Cancel")
+                    }
+                },
+            )
+        }
+
+        if (placeToDelete != null) {
+            val target = placeToDelete!!
+            AlertDialog(
+                onDismissRequest = { placeToDelete = null },
+                title = { Text("Remove \"${target.name}\"?", fontWeight = FontWeight.SemiBold) },
+                text = { Text("This will remove the saved place from your map and Saved Places list.") },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            controller.deleteSavedPlace(target.id)
+                            placeToDelete = null
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color(0xFFDC2626),
+                            contentColor = Color.White,
+                        ),
+                    ) {
+                        Text("Delete")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { placeToDelete = null }) {
+                        Text("Cancel")
+                    }
+                },
+            )
         }
 
         if (showClearRouteConfirm && state.activeRoute != null) {
@@ -544,6 +727,9 @@ private fun PortraitHudOverlay(
     onToggleMinimizeBottomBar: () -> Unit,
     onRequestClearRoute: () -> Unit,
     onRequestRouteToPendingTap: () -> Unit,
+    onRequestSavePosition: () -> Unit,
+    onRequestRenameSavedPlace: (SavedPlace) -> Unit,
+    onRequestDeleteSavedPlace: (SavedPlace) -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -673,11 +859,15 @@ private fun PortraitHudOverlay(
                     tappedPoint = tapped,
                     tappedLabel = state.pendingMapTapLabel,
                     tappedPoi = state.pendingMapTapPoi,
+                    tappedSavedPlace = state.pendingMapTapSavedPlace,
                     distanceFromVehicleMeters = RouteGeometry.distanceMeters(state.vehiclePosition, tapped),
                     onRouteHere = onRequestRouteToPendingTap,
                     onSetAsStart = controller::setPendingTapAsStart,
                     onAddStop = controller::addPendingTapAsWaypoint,
                     onExtendDestination = controller::extendRouteToPendingTap,
+                    onSavePosition = onRequestSavePosition,
+                    onRenameSavedPlace = onRequestRenameSavedPlace,
+                    onDeleteSavedPlace = onRequestDeleteSavedPlace,
                     onDismiss = controller::dismissMapTapMenu,
                 )
             }
@@ -737,6 +927,9 @@ private fun LandscapeHudOverlay(
     onToggleMinimizeBottomBar: () -> Unit,
     onRequestClearRoute: () -> Unit,
     onRequestRouteToPendingTap: () -> Unit,
+    onRequestSavePosition: () -> Unit,
+    onRequestRenameSavedPlace: (SavedPlace) -> Unit,
+    onRequestDeleteSavedPlace: (SavedPlace) -> Unit,
 ) {
     // Strictly partitioned 3-column Row: Left driving HUD | Right HUD dock | Rightmost full-height Route Bar.
     // Zero overlapping controls are possible across any screen size or panel state.
@@ -823,11 +1016,15 @@ private fun LandscapeHudOverlay(
                         tappedPoint = tapped,
                         tappedLabel = state.pendingMapTapLabel,
                         tappedPoi = state.pendingMapTapPoi,
+                        tappedSavedPlace = state.pendingMapTapSavedPlace,
                         distanceFromVehicleMeters = RouteGeometry.distanceMeters(state.vehiclePosition, tapped),
                         onRouteHere = onRequestRouteToPendingTap,
                         onSetAsStart = controller::setPendingTapAsStart,
                         onAddStop = controller::addPendingTapAsWaypoint,
                         onExtendDestination = controller::extendRouteToPendingTap,
+                        onSavePosition = onRequestSavePosition,
+                        onRenameSavedPlace = onRequestRenameSavedPlace,
+                        onDeleteSavedPlace = onRequestDeleteSavedPlace,
                         onDismiss = controller::dismissMapTapMenu,
                     )
                 }
@@ -991,6 +1188,44 @@ private fun QuickMapActionButtons(
                 modifier = Modifier.size(20.dp),
                 tint = if (state.activePanel == NavPanel.SEARCH) {
                     MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurface
+                },
+            )
+        }
+    }
+    Surface(
+        shape = CircleShape,
+        color = if (state.activePanel == NavPanel.SAVED_PLACES) {
+            Color(0xFFF59E0B).copy(alpha = 0.22f)
+        } else {
+            MaterialTheme.colorScheme.surface.copy(alpha = 0.94f)
+        },
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        border = BorderStroke(
+            1.dp,
+            if (state.activePanel == NavPanel.SAVED_PLACES) {
+                Color(0xFFF59E0B)
+            } else {
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+            },
+        ),
+        shadowElevation = 4.dp,
+    ) {
+        IconButton(
+            onClick = { controller.togglePanel(NavPanel.SAVED_PLACES) },
+            modifier = Modifier.size(38.dp),
+        ) {
+            Icon(
+                imageVector = if (state.savedPlaces.isNotEmpty() || state.activePanel == NavPanel.SAVED_PLACES) {
+                    Icons.Default.Star
+                } else {
+                    Icons.Default.StarBorder
+                },
+                contentDescription = "Saved Places",
+                modifier = Modifier.size(20.dp),
+                tint = if (state.savedPlaces.isNotEmpty() || state.activePanel == NavPanel.SAVED_PLACES) {
+                    Color(0xFFF59E0B)
                 } else {
                     MaterialTheme.colorScheme.onSurface
                 },
@@ -1982,6 +2217,7 @@ private fun FullScreenPanelModal(
         NavPanel.SETTINGS -> "Settings"
         NavPanel.PLANNING_CRITERIA -> "Planning Criteria"
         NavPanel.SEARCH -> "Search Address, POI or Lat/Lon"
+        NavPanel.SAVED_PLACES -> "Saved Places"
         NavPanel.PACKS -> "Offline Map Packs"
         NavPanel.NONE -> ""
     }
@@ -2028,6 +2264,9 @@ private fun FullScreenPanelModal(
                         powerSnapshot = powerSnapshot,
                         onDumpThreads = onDumpThreads,
                         onResetNetworkCounters = onResetNetworkCounters,
+                        onSelectSavedPlace = { controller.onSavedPlaceClicked(it, centerCamera = true) },
+                        onRenameSavedPlace = controller::renameSavedPlace,
+                        onDeleteSavedPlace = controller::deleteSavedPlace,
                         onApplyDraft = controller::applySettingsDraft,
                         onCancelAll = onClose,
                     )
@@ -2158,6 +2397,7 @@ private fun FullScreenPanelModal(
                             NavPanel.GUIDANCE -> GuidancePanel(state)
                             NavPanel.TRAFFIC -> TrafficPanel(state, controller)
                             NavPanel.SEARCH -> SearchPanel(state, controller)
+                            NavPanel.SAVED_PLACES -> SavedPlacesPanel(state, controller)
                             NavPanel.PACKS -> OfflinePacksPanel(state, controller, freeStorageGb)
                             else -> Unit
                         }
@@ -2177,11 +2417,250 @@ private fun FullScreenPanelModal(
 }
 
 @Composable
+private fun SavedPlacesPanel(
+    state: NavigationUiState,
+    controller: NavigationController,
+) {
+    var placeToRename by remember { mutableStateOf<SavedPlace?>(null) }
+    var renameDraft by remember { mutableStateOf(TextFieldValue("")) }
+    var placeToDelete by remember { mutableStateOf<SavedPlace?>(null) }
+
+    val sortedPlaces = remember(state.savedPlaces) {
+        state.savedPlaces.sortedBy { it.name.lowercase(Locale.getDefault()) }
+    }
+
+    if (sortedPlaces.isEmpty()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 24.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(56.dp)
+                    .background(Color(0xFFF59E0B).copy(alpha = 0.16f), CircleShape)
+                    .border(1.5.dp, Color(0xFFF59E0B), CircleShape),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.StarBorder,
+                    contentDescription = null,
+                    tint = Color(0xFFF59E0B),
+                    modifier = Modifier.size(30.dp),
+                )
+            }
+            Spacer(Modifier.height(12.dp))
+            Text(
+                text = "No saved places yet",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "Tap any spot or POI on the map, then press Save to keep it here and always visible on the map.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    } else {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            items(sortedPlaces, key = { it.id }) { place ->
+                val distMeters = RouteGeometry.distanceMeters(state.vehiclePosition, place.location)
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { controller.onSavedPlaceClicked(place, centerCamera = true) },
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(38.dp)
+                                .background(Color(0xFFF59E0B), CircleShape)
+                                .border(2.dp, Color.White, CircleShape),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Star,
+                                contentDescription = "Saved Place",
+                                tint = Color.White,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = place.name,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                            )
+                            val sub = place.address ?: String.format(
+                                Locale.US,
+                                "%.5f, %.5f",
+                                place.location.latitude,
+                                place.location.longitude,
+                            )
+                            Text(
+                                text = "${formatDistance(distMeters)} away • $sub",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                renameDraft = TextFieldValue(place.name, TextRange(0, place.name.length))
+                                placeToRename = place
+                            },
+                            modifier = Modifier.size(34.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Edit,
+                                contentDescription = "Rename",
+                                modifier = Modifier.size(18.dp),
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                        IconButton(
+                            onClick = { placeToDelete = place },
+                            modifier = Modifier.size(34.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Delete,
+                                contentDescription = "Delete",
+                                modifier = Modifier.size(18.dp),
+                                tint = Color(0xFFDC2626),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (placeToRename != null) {
+        val target = placeToRename!!
+        val renameFocusRequester = remember(target.id) { FocusRequester() }
+        LaunchedEffect(target.id) {
+            runCatching { renameFocusRequester.requestFocus() }
+        }
+        AlertDialog(
+            onDismissRequest = { placeToRename = null },
+            title = { Text("Rename Saved Place", fontWeight = FontWeight.SemiBold) },
+            text = {
+                OutlinedTextField(
+                    value = renameDraft,
+                    onValueChange = { renameDraft = it },
+                    label = { Text("New name") },
+                    singleLine = true,
+                    trailingIcon = {
+                        if (renameDraft.text.isNotEmpty()) {
+                            IconButton(
+                                onClick = {
+                                    renameDraft = TextFieldValue("")
+                                    runCatching { renameFocusRequester.requestFocus() }
+                                },
+                            ) {
+                                Icon(Icons.Default.Close, contentDescription = "Clear")
+                            }
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .focusRequester(renameFocusRequester),
+                )
+            },
+            confirmButton = {
+                Button(
+                    enabled = renameDraft.text.isNotBlank(),
+                    onClick = {
+                        controller.renameSavedPlace(target.id, renameDraft.text)
+                        placeToRename = null
+                    },
+                ) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { placeToRename = null }) { Text("Cancel") }
+            },
+        )
+    }
+
+    if (placeToDelete != null) {
+        val target = placeToDelete!!
+        AlertDialog(
+            onDismissRequest = { placeToDelete = null },
+            title = { Text("Remove \"${target.name}\"?", fontWeight = FontWeight.SemiBold) },
+            text = { Text("This will remove the saved place from your map and Saved Places list.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        controller.deleteSavedPlace(target.id)
+                        placeToDelete = null
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFFDC2626),
+                        contentColor = Color.White,
+                    ),
+                ) {
+                    Text("Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { placeToDelete = null }) { Text("Cancel") }
+            },
+        )
+    }
+}
+
+@Composable
 private fun SearchPanel(
     state: NavigationUiState,
     controller: NavigationController,
 ) {
     Column(modifier = Modifier.fillMaxSize()) {
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = Color(0xFFF59E0B).copy(alpha = 0.14f),
+            border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.6f)),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { controller.togglePanel(NavPanel.SAVED_PLACES) },
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Star,
+                    contentDescription = null,
+                    tint = Color(0xFFF59E0B),
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = "Saved Places (${state.savedPlaces.size})",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+        }
+        Spacer(Modifier.height(8.dp))
         Text(
             text = if (state.tomTomApiKey.isNotBlank()) {
                 "TomTom + OpenStreetMap • Tap a result to view on map, then tap pin to route"
@@ -3318,7 +3797,11 @@ private fun CorridorRailOverlay(
             val topPad = if (wideMode) 22f else 18f
             val bottomPad = if (wideMode) 22f else 18f
             val visibleSpanDp = (trackAreaHeightDp - topPad - bottomPad).coerceAtLeast(48f)
-            val maxScrollDp = (track.totalTrackDp.toFloat() - vehicleTrackDp - visibleSpanDp).coerceAtLeast(0f)
+            val rawTotalDp = track.totalTrackDp.toFloat().coerceAtLeast(1f)
+            val stretchScale = if (rawTotalDp < visibleSpanDp) visibleSpanDp / rawTotalDp else 1f
+            val displayTotalTrackDp = rawTotalDp * stretchScale
+            val displayVehicleTrackDp = vehicleTrackDp * stretchScale
+            val maxScrollDp = (displayTotalTrackDp - displayVehicleTrackDp - visibleSpanDp).coerceAtLeast(0f)
 
             LaunchedEffect(maxScrollDp) {
                 scrollOffsetDp.updateBounds(lowerBound = 0f, upperBound = maxScrollDp)
@@ -3328,11 +3811,11 @@ private fun CorridorRailOverlay(
             }
 
             val clampedScrollDp = scrollOffsetDp.value.coerceIn(0f, maxScrollDp)
-            val viewBottomTrackDp = vehicleTrackDp + clampedScrollDp
+            val viewBottomTrackDp = displayVehicleTrackDp + clampedScrollDp
             val viewTopTrackDp = viewBottomTrackDp + visibleSpanDp
-            val topRealMeters = track.trackDpToDistanceMeters(viewTopTrackDp.toDouble())
+            val topRealMeters = track.trackDpToDistanceMeters((viewTopTrackDp / stretchScale).toDouble())
             val aheadAtTopMeters = (topRealMeters - currentRouteDistanceMeters).coerceAtLeast(0.0)
-            val atFinishTop = track.totalTrackDp > 0.0 && viewTopTrackDp >= (track.totalTrackDp.toFloat() - 2f)
+            val atFinishTop = displayTotalTrackDp > 0f && viewTopTrackDp >= (displayTotalTrackDp - 2f)
 
             Column(
                 modifier = Modifier
@@ -3393,11 +3876,11 @@ private fun CorridorRailOverlay(
                         .clipToBounds(),
                 ) {
                     val bottomAnchorY = trackAreaHeightDp - bottomPad
-                    fun screenY(trackDp: Float): Float = bottomAnchorY - (trackDp - viewBottomTrackDp)
+                    fun screenY(displayTrackDp: Float): Float = bottomAnchorY - (displayTrackDp - viewBottomTrackDp)
 
                     Canvas(modifier = Modifier.fillMaxSize()) {
                         val cx = size.width / 2f
-                        val spineTopY = screenY(track.totalTrackDp.toFloat()).coerceIn(0f, size.height / density.density).dp.toPx()
+                        val spineTopY = screenY(displayTotalTrackDp).coerceIn(0f, size.height / density.density).dp.toPx()
                         val spineBottomY = screenY(0f).coerceIn(0f, size.height / density.density).dp.toPx()
 
                         if (spineBottomY > spineTopY) {
@@ -3415,8 +3898,8 @@ private fun CorridorRailOverlay(
                         track.nodes.forEach { node ->
                             val item = node.item
                             if (item.lengthMeters <= 0.0) return@forEach
-                            val nStart = node.startPositionDp.toFloat()
-                            val nEnd = node.endPositionDp.toFloat()
+                            val nStart = node.startPositionDp.toFloat() * stretchScale
+                            val nEnd = node.endPositionDp.toFloat() * stretchScale
                             if (nEnd < cullMin || nStart > cullMax) return@forEach
 
                             val yStart = screenY(nStart).dp.toPx()
@@ -3456,7 +3939,7 @@ private fun CorridorRailOverlay(
                     val gapMin = viewBottomTrackDp - 24f
                     val gapMax = viewTopTrackDp + 24f
                     track.gapHints.forEach { hint ->
-                        val pos = hint.centerPositionDp.toFloat()
+                        val pos = hint.centerPositionDp.toFloat() * stretchScale
                         if (pos < gapMin || pos > gapMax) return@forEach
                         val pillTop = screenY(pos) - 8f
                         Box(
@@ -3484,7 +3967,7 @@ private fun CorridorRailOverlay(
                     val nodeMin = viewBottomTrackDp - 48f
                     val nodeMax = viewTopTrackDp + 48f
                     track.nodes.forEach { node ->
-                        val pos = node.startPositionDp.toFloat()
+                        val pos = node.startPositionDp.toFloat() * stretchScale
                         if (pos < nodeMin || pos > nodeMax) return@forEach
                         val isSelected = node.item.id == selectedItemId
                         val badgeTopDp = screenY(pos) - badgeRadius
@@ -3504,9 +3987,8 @@ private fun CorridorRailOverlay(
                     }
 
                     // Checkered Finish Flag glides naturally into view at the end of the track (no distance text)
-                    val endPos = track.totalTrackDp.toFloat()
-                    if (endPos in nodeMin..nodeMax) {
-                        val flagTopDp = screenY(endPos) - flagHalfH
+                    if (displayTotalTrackDp in nodeMin..nodeMax) {
+                        val flagTopDp = screenY(displayTotalTrackDp) - flagHalfH
                         Box(
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
@@ -3544,8 +4026,10 @@ private fun CorridorRailOverlay(
 
                 // Bottom TomTom arrow (or scrolled offset pill; tap to smoothly spring back to live position)
                 val isScrolled = clampedScrollDp > 2f
-                val scrolledAheadMeters = (track.trackDpToDistanceMeters(viewBottomTrackDp.toDouble()) - currentRouteDistanceMeters)
-                    .coerceAtLeast(0.0)
+                val scrolledAheadMeters = (
+                    track.trackDpToDistanceMeters((viewBottomTrackDp / stretchScale).toDouble()) -
+                        currentRouteDistanceMeters
+                    ).coerceAtLeast(0.0)
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
@@ -3981,18 +4465,25 @@ private fun MapTapActionMenu(
     tappedPoint: com.veyo.nav.domain.model.GeoPoint,
     tappedLabel: String? = null,
     tappedPoi: Poi? = null,
+    tappedSavedPlace: SavedPlace? = null,
     distanceFromVehicleMeters: Double? = null,
     onRouteHere: () -> Unit,
     onSetAsStart: () -> Unit,
     onAddStop: () -> Unit,
     onExtendDestination: () -> Unit,
+    onSavePosition: () -> Unit = {},
+    onRenameSavedPlace: (SavedPlace) -> Unit = {},
+    onDeleteSavedPlace: (SavedPlace) -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     Surface(
         shape = RoundedCornerShape(18.dp),
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.97f),
         contentColor = MaterialTheme.colorScheme.onSurface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
+        border = BorderStroke(
+            1.dp,
+            if (tappedSavedPlace != null) Color(0xFFF59E0B).copy(alpha = 0.75f) else MaterialTheme.colorScheme.primary.copy(alpha = 0.5f),
+        ),
         shadowElevation = 8.dp,
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -4005,7 +4496,22 @@ private fun MapTapActionMenu(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (tappedPoi != null) {
+                if (tappedSavedPlace != null) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(40.dp)
+                            .background(Color(0xFFF59E0B), CircleShape)
+                            .border(2.dp, Color.White, CircleShape),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Star,
+                            contentDescription = "Saved Place",
+                            tint = Color.White,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
+                } else if (tappedPoi != null) {
                     PoiSemanticBadge(category = tappedPoi.category, sizeDp = 40)
                 }
                 Column(
@@ -4013,14 +4519,35 @@ private fun MapTapActionMenu(
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     Text(
-                        text = tappedPoi?.name
+                        text = tappedSavedPlace?.name
+                            ?: tappedPoi?.name
                             ?: tappedLabel
                             ?: if (hasActiveRoute) "Modify Route at Point C" else "Selected Map Point",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 2,
                     )
-                    if (tappedPoi != null) {
+                    if (tappedSavedPlace != null) {
+                        val distText = distanceFromVehicleMeters?.let { "${formatDistance(it)} away" }
+                        Text(
+                            text = listOfNotNull("Saved Place", distText).joinToString(" • "),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color(0xFFD97706),
+                            fontWeight = FontWeight.Medium,
+                        )
+                        val addr = tappedSavedPlace.address ?: String.format(
+                            Locale.US,
+                            "%.5f, %.5f",
+                            tappedSavedPlace.location.latitude,
+                            tappedSavedPlace.location.longitude,
+                        )
+                        Text(
+                            text = addr,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                        )
+                    } else if (tappedPoi != null) {
                         val distText = distanceFromVehicleMeters?.let { "${formatDistance(it)} away" }
                         val catLine = listOfNotNull(
                             poiCategoryDisplayName(tappedPoi.category),
@@ -4071,7 +4598,46 @@ private fun MapTapActionMenu(
                         )
                     }
                 }
-                IconButton(onClick = onDismiss) {
+                if (tappedSavedPlace != null) {
+                    IconButton(
+                        onClick = { onRenameSavedPlace(tappedSavedPlace) },
+                        modifier = Modifier.size(34.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Edit,
+                            contentDescription = "Rename saved place",
+                            modifier = Modifier.size(18.dp),
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    IconButton(
+                        onClick = { onDeleteSavedPlace(tappedSavedPlace) },
+                        modifier = Modifier.size(34.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Delete,
+                            contentDescription = "Remove saved place",
+                            modifier = Modifier.size(18.dp),
+                            tint = Color(0xFFDC2626),
+                        )
+                    }
+                } else {
+                    IconButton(
+                        onClick = onSavePosition,
+                        modifier = Modifier.size(34.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.StarBorder,
+                            contentDescription = "Save position",
+                            modifier = Modifier.size(20.dp),
+                            tint = Color(0xFFF59E0B),
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(34.dp),
+                ) {
                     Icon(Icons.Default.Close, contentDescription = "Dismiss")
                 }
             }

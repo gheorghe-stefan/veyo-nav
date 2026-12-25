@@ -33,8 +33,10 @@ import com.veyo.nav.domain.model.Route
 import com.veyo.nav.domain.model.RouteElevationProfile
 import com.veyo.nav.domain.model.RouteGeometry
 import com.veyo.nav.domain.model.RouteJurisdictionSummary
+import com.veyo.nav.domain.model.RouteMotionSmoother
 import com.veyo.nav.domain.model.RouteOptimization
 import com.veyo.nav.domain.model.RouteRequest
+import com.veyo.nav.domain.model.SavedPlace
 import com.veyo.nav.domain.model.TollHandling
 import com.veyo.nav.domain.model.TrafficIncident
 import com.veyo.nav.domain.model.TrafficSeverity
@@ -77,6 +79,7 @@ enum class NavPanel {
     SETTINGS,
     PLANNING_CRITERIA,
     SEARCH,
+    SAVED_PLACES,
     PACKS,
 }
 
@@ -164,6 +167,8 @@ data class NavigationUiState(
     val pendingMapTap: GeoPoint? = null,
     val pendingMapTapLabel: String? = null,
     val pendingMapTapPoi: Poi? = null,
+    val pendingMapTapSavedPlace: SavedPlace? = null,
+    val savedPlaces: List<SavedPlace> = emptyList(),
     val activeRoute: Route? = null,
     val alternativeRoutes: List<Route> = emptyList(),
     val plannedRouteSlots: List<Route> = emptyList(),
@@ -349,6 +354,7 @@ class NavigationController(
     private val defaultTomTomApiKey: String = "",
     private val guidanceArbiter: IGuidanceArbiter = DefaultGuidanceArbiter(),
     private val offRouteDetector: OffRouteDetector = OffRouteDetector(),
+    private val motionSmoother: RouteMotionSmoother = RouteMotionSmoother(),
     private val corridorProjector: CorridorEventProjector = CorridorEventProjector(),
     private val corridorBuilder: CorridorTimelineBuilder = CorridorTimelineBuilder(),
     private val corridorLandmarks: List<CorridorLandmark> = EuropeanCorridorCatalog.allLandmarks,
@@ -371,6 +377,7 @@ class NavigationController(
     val uiState: StateFlow<NavigationUiState> = _uiState.asStateFlow()
 
     private var lastPersistedProgressMeters: Double = 0.0
+    private var smoothTickerJob: Job? = null
     private var searchJob: Job? = null
     private var routingJob: Job? = null
     private var detourCountdownJob: Job? = null
@@ -398,6 +405,31 @@ class NavigationController(
         scope.launch {
             simulator.playbackState.collect { playback ->
                 if (playback == null) return@collect
+                if (playback.isFinished) {
+                    val finishedRoute = _uiState.value.activeRoute
+                    if (finishedRoute != null && finishedRoute.geometry.isNotEmpty()) {
+                        simulator.stop()
+                        simulator.loadRoute(finishedRoute, 0.0)
+                        guidanceArbiter.reset()
+                        offRouteDetector.reset()
+                        lastPersistedProgressMeters = 0.0
+                        val startBearing = RouteGeometry.sampleAlongRoute(finishedRoute, 0.0).bearingDegrees
+                        _uiState.update { state ->
+                            state.copy(
+                                vehiclePosition = finishedRoute.geometry.first(),
+                                vehicleBearingDegrees = startBearing,
+                                demoProgressMeters = 0.0,
+                                isDemoDriving = false,
+                                currentSpeedKmh = 0,
+                                currentSpeedLimitKmh = finishedRoute.speedLimitAt(0.0),
+                                activeInstruction = null,
+                                statusBanner = "Demo finished — reset to start",
+                            )
+                        }
+                        persistCurrentState()
+                        return@collect
+                    }
+                }
                 _uiState.update { state ->
                     val routeLen = state.activeRoute?.totalDistanceMeters ?: 0.0
                     val window = corridorBuilder.buildAdaptiveWindow(
@@ -420,9 +452,7 @@ class NavigationController(
                         isDemoDriving = activelyMovingDemo,
                     )
                 }
-                if (kotlin.math.abs(playback.distanceMeters - lastPersistedProgressMeters) >= 250.0 ||
-                    playback.isFinished
-                ) {
+                if (kotlin.math.abs(playback.distanceMeters - lastPersistedProgressMeters) >= 250.0) {
                     lastPersistedProgressMeters = playback.distanceMeters
                     persistCurrentState()
                 }
@@ -479,16 +509,36 @@ class NavigationController(
 
         val speedKmh = (position.speedMps * 3.6).toInt()
         if (!isSimulated) {
-            val proj = if (activelyNavigating) RouteGeometry.projectOntoRoute(route, position.location) else null
-            val step = if (activelyNavigating && proj != null) {
-                RouteGeometry.activeStepAt(route, proj.alongTrackMeters)
-            } else {
-                null
-            }
-            val progress = proj?.alongTrackMeters ?: state.demoProgressMeters
-            val routeLen = route?.totalDistanceMeters ?: 0.0
-            val window = if (activelyNavigating) {
-                corridorBuilder.buildAdaptiveWindow(
+            if (activelyNavigating) {
+                val smoothed = motionSmoother.onGnssFix(route, position, state.destination, now)
+                val destName = state.destinationLabel ?: "your destination"
+                if (smoothed.hasArrived) {
+                    val arrivalInstruction = TurnInstruction(
+                        id = "arrive-${route.id}",
+                        distanceToManeuverMeters = 0.0,
+                        maneuver = ManeuverType.ARRIVE,
+                        text = "You have arrived at $destName",
+                        priority = GuidancePriority.HIGH,
+                        shouldSpeak = true,
+                    )
+                    if (state.voiceGuidanceMode.shouldSpeak(arrivalInstruction.priority)) {
+                        onSpeakInstruction(arrivalInstruction)
+                    }
+                    onLogEvent("ROUTE_ARRIVED", mapOf("routeId" to route.id, "dest" to destName))
+                    clearRoute()
+                    _uiState.update { cur ->
+                        cur.copy(
+                            vehiclePosition = smoothed.location,
+                            origin = smoothed.location,
+                            statusBanner = "Arrived at $destName",
+                        )
+                    }
+                    return
+                }
+
+                val progress = smoothed.alongTrackMeters
+                val routeLen = route.totalDistanceMeters
+                val window = corridorBuilder.buildAdaptiveWindow(
                     currentRouteDistanceMeters = progress,
                     scrollOffsetMeters = state.corridorScrollOffsetMeters,
                     totalRouteLengthMeters = routeLen,
@@ -496,26 +546,42 @@ class NavigationController(
                     enabledTypes = effectiveCorridorTypes(state),
                     maxHorizonMeters = state.corridorLookaheadMeters,
                 )
-            } else {
-                null
-            }
 
-            _uiState.update { cur ->
-                cur.copy(
-                    origin = if (cur.activeRoute == null) position.location else cur.origin,
-                    vehiclePosition = position.location,
-                    vehicleBearingDegrees = if (speedKmh >= 5) position.bearingDegrees else cur.vehicleBearingDegrees,
-                    positionSource = position.source,
-                    positionConfidence = position.confidence,
-                    currentSpeedKmh = speedKmh,
-                    currentSpeedLimitKmh = step?.speedLimitKmh ?: cur.currentSpeedLimitKmh,
-                    activeInstruction = if (cur.isActivelyNavigating) instruction else null,
-                    demoProgressMeters = if (cur.isActivelyNavigating && route != null) progress else cur.demoProgressMeters,
-                    corridorWindowStartMeters = window?.windowStartMeters ?: cur.corridorWindowStartMeters,
-                    corridorAdaptiveHorizonMeters = window?.horizonMeters ?: cur.corridorAdaptiveHorizonMeters,
-                    visibleCorridorItems = window?.items ?: cur.visibleCorridorItems,
-                    isOriginCoveredOffline = offlinePackManager.isPointCoveredOffline(position.location),
-                )
+                _uiState.update { cur ->
+                    cur.copy(
+                        vehiclePosition = smoothed.location,
+                        vehicleBearingDegrees = smoothed.bearingDegrees,
+                        positionSource = position.source,
+                        positionConfidence = position.confidence,
+                        currentSpeedKmh = speedKmh,
+                        currentSpeedLimitKmh = route.speedLimitAt(progress),
+                        activeInstruction = if (cur.isActivelyNavigating) instruction else null,
+                        demoProgressMeters = progress,
+                        corridorWindowStartMeters = window.windowStartMeters,
+                        corridorAdaptiveHorizonMeters = window.horizonMeters,
+                        visibleCorridorItems = window.items,
+                        isOriginCoveredOffline = offlinePackManager.isPointCoveredOffline(position.location),
+                        statusBanner = if (smoothed.isPassingDestination) {
+                            "Passing $destName — keep driving to loop back"
+                        } else {
+                            cur.statusBanner
+                        },
+                    )
+                }
+            } else {
+                _uiState.update { cur ->
+                    cur.copy(
+                        origin = if (cur.activeRoute == null) position.location else cur.origin,
+                        vehiclePosition = position.location,
+                        vehicleBearingDegrees = if (speedKmh >= 5) position.bearingDegrees else cur.vehicleBearingDegrees,
+                        positionSource = position.source,
+                        positionConfidence = position.confidence,
+                        currentSpeedKmh = speedKmh,
+                        currentSpeedLimitKmh = null,
+                        activeInstruction = null,
+                        isOriginCoveredOffline = offlinePackManager.isPointCoveredOffline(position.location),
+                    )
+                }
             }
         } else {
             _uiState.update {
@@ -536,6 +602,36 @@ class NavigationController(
                 triggerAutomaticReroute(fromLocation = position.location)
             }
         }
+    }
+
+    private fun startSmoothMotionTicker() {
+        smoothTickerJob?.cancel()
+        smoothTickerJob = scope.launch {
+            while (true) {
+                delay(33L)
+                val s = _uiState.value
+                if (!s.isLiveDrivingActive || s.isDemoDriving) break
+                val route = s.activeRoute ?: break
+                val out = motionSmoother.tick(route, System.currentTimeMillis()) ?: continue
+                _uiState.update { cur ->
+                    if (!cur.isLiveDrivingActive || cur.activeRoute?.id != route.id) {
+                        cur
+                    } else {
+                        cur.copy(
+                            vehiclePosition = out.location,
+                            vehicleBearingDegrees = out.bearingDegrees,
+                            demoProgressMeters = out.alongTrackMeters,
+                            currentSpeedLimitKmh = route.speedLimitAt(out.alongTrackMeters),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun stopSmoothMotionTicker() {
+        smoothTickerJob?.cancel()
+        smoothTickerJob = null
     }
 
     private fun triggerAutomaticReroute(fromLocation: GeoPoint) {
@@ -636,6 +732,7 @@ class NavigationController(
                     preferredProvider = saved.preferredProvider,
                     mapTilerApiKey = apiKey,
                     tomTomApiKey = ttKey,
+                    savedPlaces = saved.savedPlaces,
                     activeStyle = chain.first(),
                     styleFallbackIndex = 0,
                     isOriginCoveredOffline = offlinePackManager.isPointCoveredOffline(saved.origin),
@@ -647,10 +744,13 @@ class NavigationController(
             if (route != null) {
                 guidanceArbiter.reset()
                 offRouteDetector.reset()
+                motionSmoother.reset()
                 simulator.setSpeedMultiplier(saved.demoSpeedMultiplier)
                 simulator.loadRoute(route, saved.demoProgressMeters)
                 if (saved.isDemoDriving) {
                     simulator.start()
+                } else if (saved.isLiveNavigationActive) {
+                    startSmoothMotionTicker()
                 }
                 fetchElevationAndWeather(route, saved.origin, saved.destination)
                 if (ttKey.isNotBlank()) {
@@ -690,6 +790,7 @@ class NavigationController(
                 pendingMapTap = point,
                 pendingMapTapLabel = null,
                 pendingMapTapPoi = null,
+                pendingMapTapSavedPlace = null,
                 selectedCorridorItem = null,
                 selectedCorridorOpenedFromOverview = false,
                 selectedMapIncident = null,
@@ -712,6 +813,83 @@ class NavigationController(
                 pendingMapTap = null,
                 pendingMapTapLabel = null,
                 pendingMapTapPoi = null,
+                pendingMapTapSavedPlace = null,
+            )
+        }
+    }
+
+    fun savePlace(name: String, location: GeoPoint, address: String? = null) {
+        val trimmed = name.trim()
+        if (trimmed.isBlank()) return
+        val created = SavedPlace(
+            id = "saved-${System.currentTimeMillis()}",
+            name = trimmed,
+            location = location,
+            address = address?.takeIf { it.isNotBlank() },
+            createdAtEpochMs = System.currentTimeMillis(),
+        )
+        _uiState.update { cur ->
+            val matchesTap = cur.pendingMapTap == location
+            cur.copy(
+                savedPlaces = cur.savedPlaces + created,
+                pendingMapTapSavedPlace = if (matchesTap) created else cur.pendingMapTapSavedPlace,
+                pendingMapTapLabel = if (matchesTap) created.name else cur.pendingMapTapLabel,
+                statusBanner = "Saved \"$trimmed\"",
+            )
+        }
+        persistCurrentState()
+    }
+
+    fun renameSavedPlace(id: String, newName: String) {
+        val trimmed = newName.trim()
+        if (trimmed.isBlank()) return
+        _uiState.update { cur ->
+            val updatedList = cur.savedPlaces.map {
+                if (it.id == id) it.copy(name = trimmed) else it
+            }
+            val updatedTap = cur.pendingMapTapSavedPlace?.let {
+                if (it.id == id) it.copy(name = trimmed) else it
+            }
+            cur.copy(
+                savedPlaces = updatedList,
+                pendingMapTapSavedPlace = updatedTap,
+                pendingMapTapLabel = if (cur.pendingMapTapSavedPlace?.id == id) trimmed else cur.pendingMapTapLabel,
+                statusBanner = "Renamed to \"$trimmed\"",
+            )
+        }
+        persistCurrentState()
+    }
+
+    fun deleteSavedPlace(id: String) {
+        _uiState.update { cur ->
+            val isSelected = cur.pendingMapTapSavedPlace?.id == id
+            cur.copy(
+                savedPlaces = cur.savedPlaces.filterNot { it.id == id },
+                pendingMapTapSavedPlace = if (isSelected) null else cur.pendingMapTapSavedPlace,
+                statusBanner = "Removed saved place",
+            )
+        }
+        persistCurrentState()
+    }
+
+    fun onSavedPlaceClicked(place: SavedPlace, centerCamera: Boolean = false) {
+        reverseGeocodeJob?.cancel()
+        _uiState.update {
+            it.copy(
+                activePanel = NavPanel.NONE,
+                pendingMapTap = place.location,
+                pendingMapTapLabel = place.name,
+                pendingMapTapPoi = null,
+                pendingMapTapSavedPlace = place,
+                selectedCorridorItem = null,
+                selectedMapIncident = null,
+                previewedSearchPoi = null,
+                isCameraFollowing = if (centerCamera) false else it.isCameraFollowing,
+                cameraMode = if (centerCamera) CameraMode.TWO_D else it.cameraMode,
+                cameraFocusPoint = if (centerCamera) place.location else it.cameraFocusPoint,
+                cameraFocusBounds = if (centerCamera) emptyList() else it.cameraFocusBounds,
+                cameraFocusRequestId = if (centerCamera) it.cameraFocusRequestId + 1L else it.cameraFocusRequestId,
+                statusBanner = null,
             )
         }
     }
@@ -725,6 +903,7 @@ class NavigationController(
                 pendingMapTap = null,
                 pendingMapTapLabel = null,
                 pendingMapTapPoi = null,
+                pendingMapTapSavedPlace = null,
                 previewedSearchPoi = null,
                 avoidedRouteSections = emptyList(),
             )
@@ -746,6 +925,7 @@ class NavigationController(
                 pendingMapTap = null,
                 pendingMapTapLabel = null,
                 pendingMapTapPoi = null,
+                pendingMapTapSavedPlace = null,
                 isOriginCoveredOffline = offlinePackManager.isPointCoveredOffline(point),
                 statusBanner = "Start set — tap destination on map",
             )
@@ -772,6 +952,7 @@ class NavigationController(
                 pendingMapTap = null,
                 pendingMapTapLabel = null,
                 pendingMapTapPoi = null,
+                pendingMapTapSavedPlace = null,
             )
         }
         calculateRouteTo(
@@ -792,6 +973,7 @@ class NavigationController(
                 pendingMapTap = null,
                 pendingMapTapLabel = null,
                 pendingMapTapPoi = null,
+                pendingMapTapSavedPlace = null,
             )
         }
         calculateRouteTo(
@@ -819,6 +1001,7 @@ class NavigationController(
                     pendingMapTap = target,
                     pendingMapTapLabel = "${poi.name}$apNote",
                     pendingMapTapPoi = poi,
+                    pendingMapTapSavedPlace = null,
                     selectedCorridorItem = null,
                     selectedMapIncident = null,
                     isCameraFollowing = false,
@@ -1118,6 +1301,8 @@ class NavigationController(
             )
             guidanceArbiter.reset()
             offRouteDetector.reset()
+            stopSmoothMotionTicker()
+            motionSmoother.reset()
             simulator.setSpeedMultiplier(state.demoSpeedMultiplier)
             simulator.loadRoute(route, 0.0)
             lastPersistedProgressMeters = 0.0
@@ -1175,7 +1360,7 @@ class NavigationController(
                     isLiveDrivingActive = autoStartLiveNavi && !autoStartDemo,
                     activeInstruction = null,
                     currentSpeedKmh = 0,
-                    currentSpeedLimitKmh = route.steps.firstOrNull()?.speedLimitKmh,
+                    currentSpeedLimitKmh = route.speedLimitAt(0.0),
                     statusBanner = fallbackNotice,
                     activePanel = if (isNavigatingNow) NavPanel.NONE else NavPanel.ROUTE,
                     isCameraFollowing = isNavigatingNow,
@@ -1186,6 +1371,8 @@ class NavigationController(
             }
             if (autoStartDemo) {
                 simulator.start()
+            } else if (autoStartLiveNavi) {
+                startSmoothMotionTicker()
             }
             persistCurrentState()
             fetchElevationAndWeather(route, start, destination)
@@ -1206,6 +1393,7 @@ class NavigationController(
                     pendingMapTap = target,
                     pendingMapTapLabel = poi.name,
                     pendingMapTapPoi = poi,
+                    pendingMapTapSavedPlace = null,
                     selectedCorridorItem = null,
                     selectedMapIncident = null,
                     previewedSearchPoi = null,
@@ -1613,7 +1801,7 @@ class NavigationController(
                 demoProgressMeters = 0.0,
                 isDemoDriving = false,
                 currentSpeedKmh = 0,
-                currentSpeedLimitKmh = route.steps.firstOrNull()?.speedLimitKmh,
+                currentSpeedLimitKmh = route.speedLimitAt(0.0),
                 isCameraFollowing = false,
                 cameraMode = CameraMode.TWO_D,
                 selectedCorridorItem = null,
@@ -1937,6 +2125,7 @@ class NavigationController(
         simulator.stop()
         guidanceArbiter.reset()
         offRouteDetector.reset()
+        motionSmoother.reset()
         onLogEvent("NAVI_START", mapOf("routeId" to route.id, "distM" to route.totalDistanceMeters.toInt()))
         _uiState.update {
             it.copy(
@@ -1952,6 +2141,7 @@ class NavigationController(
                 statusBanner = "Navigation started",
             )
         }
+        startSmoothMotionTicker()
         persistCurrentState()
     }
 
@@ -1961,6 +2151,8 @@ class NavigationController(
     fun stopLiveNavigation() {
         val state = _uiState.value
         val route = state.activeRoute ?: return
+        stopSmoothMotionTicker()
+        motionSmoother.reset()
         guidanceArbiter.reset()
         offRouteDetector.reset()
         val overviewBounds = buildList {
@@ -1996,6 +2188,8 @@ class NavigationController(
             }
             guidanceArbiter.reset()
             offRouteDetector.reset()
+            stopSmoothMotionTicker()
+            motionSmoother.reset()
             simulator.setSpeedMultiplier(state.demoSpeedMultiplier)
             simulator.start()
             _uiState.update {
@@ -2027,6 +2221,8 @@ class NavigationController(
     }
 
     fun clearRoute() {
+        stopSmoothMotionTicker()
+        motionSmoother.reset()
         detourCountdownJob?.cancel()
         trafficJob?.cancel()
         reverseGeocodeJob?.cancel()
@@ -2042,6 +2238,7 @@ class NavigationController(
                 pendingMapTap = null,
                 pendingMapTapLabel = null,
                 pendingMapTapPoi = null,
+                pendingMapTapSavedPlace = null,
                 activeRoute = null,
                 alternativeRoutes = emptyList(),
                 plannedRouteSlots = emptyList(),
@@ -2759,6 +2956,8 @@ class NavigationController(
     }
 
     fun dispose() {
+        stopSmoothMotionTicker()
+        motionSmoother.reset()
         detourCountdownJob?.cancel()
         trafficJob?.cancel()
         viewportTrafficJob?.cancel()
@@ -2808,6 +3007,7 @@ class NavigationController(
             terrainHillshadeEnabled = state.terrainHillshadeEnabled,
             autoZoomEnabled = state.autoZoomEnabled,
             routeOptimization = state.routeOptimization,
+            savedPlaces = state.savedPlaces,
             isLiveNavigationActive = state.isLiveDrivingActive,
             isDemoDriving = state.isDemoDriving,
             demoProgressMeters = state.demoProgressMeters,

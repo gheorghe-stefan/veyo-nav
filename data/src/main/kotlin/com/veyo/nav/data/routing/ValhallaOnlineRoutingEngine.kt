@@ -17,6 +17,7 @@ import com.veyo.nav.domain.model.RouteOptimization
 import com.veyo.nav.domain.model.RouteRequest
 import com.veyo.nav.domain.model.RouteResult
 import com.veyo.nav.domain.model.RouteStep
+import com.veyo.nav.domain.model.SpeedLimitSegment
 import com.veyo.nav.domain.model.TollHandling
 import com.veyo.nav.domain.model.VehicleType
 import com.veyo.nav.domain.port.IRoutingEngine
@@ -198,36 +199,36 @@ class ValhallaOnlineRoutingEngine(
             val orderedAltPairs = rankedPairs.drop(1).take(RouteRequest.MAX_ALTERNATIVES)
 
             // Enrich BOTH primary AND all alternative routes in parallel with dynamic borders, tunnels,
-            // tolls, car trains, and ferries from /trace_attributes (also feeds tunnel-aware elevation!).
+            // tolls, car trains, ferries, AND real OSM speed limits from /trace_attributes.
             coroutineScope {
                 val primaryDeferred = async {
                     val winTrip = winningPrimaryPair.second
                     if (winTrip != null) {
                         runCatching {
-                            extractDynamicCorridorForTrip(winTrip, request.vehicleProfile.type)
-                        }.getOrElse { emptyList() }
+                            extractTraceEnrichmentForTrip(winTrip, request.vehicleProfile.type)
+                        }.getOrElse { TripTraceEnrichment() }
                     } else {
-                        emptyList()
+                        TripTraceEnrichment()
                     }
                 }
                 val altDeferreds = orderedAltPairs.map { (_, altTrip) ->
                     async {
                         if (altTrip != null) {
                             runCatching {
-                                extractDynamicCorridorForTrip(altTrip, request.vehicleProfile.type)
-                            }.getOrElse { emptyList() }
+                                extractTraceEnrichmentForTrip(altTrip, request.vehicleProfile.type)
+                            }.getOrElse { TripTraceEnrichment() }
                         } else {
-                            emptyList()
+                            TripTraceEnrichment()
                         }
                     }
                 }
 
-                val primaryDynamic = primaryDeferred.await()
-                val altDynamics = altDeferreds.awaitAll()
+                val primaryEnrichment = primaryDeferred.await()
+                val altEnrichments = altDeferreds.awaitAll()
                 bestResult = RouteResult(
-                    primary = winningPrimaryPair.first.copy(dynamicCorridorItems = primaryDynamic),
+                    primary = applyTraceEnrichment(winningPrimaryPair.first, primaryEnrichment),
                     alternatives = orderedAltPairs.mapIndexed { idx, (altRoute, _) ->
-                        altRoute.copy(dynamicCorridorItems = altDynamics.getOrElse(idx) { emptyList() })
+                        applyTraceEnrichment(altRoute, altEnrichments.getOrElse(idx) { TripTraceEnrichment() })
                     },
                 )
             }
@@ -467,13 +468,35 @@ class ValhallaOnlineRoutingEngine(
         return sampleEvenly(forbiddenPoints, maxSamples = 6)
     }
 
-    private fun extractDynamicCorridorForTrip(
+    private data class TripTraceEnrichment(
+        val corridorItems: List<CorridorTimelineItem> = emptyList(),
+        val speedLimits: List<SpeedLimitSegment> = emptyList(),
+    )
+
+    private fun applyTraceEnrichment(route: Route, enrichment: TripTraceEnrichment): Route {
+        val enriched = route.copy(
+            dynamicCorridorItems = enrichment.corridorItems,
+            speedLimits = enrichment.speedLimits,
+        )
+        return enriched.copy(
+            steps = enriched.steps.map { step ->
+                step.copy(
+                    speedLimitKmh = enriched.speedLimitAt(
+                        step.distanceFromStartMeters + step.lengthMeters * 0.5,
+                    ),
+                )
+            },
+        )
+    }
+
+    private fun extractTraceEnrichmentForTrip(
         trip: JsonObject,
         vehicleType: VehicleType,
-    ): List<CorridorTimelineItem> {
-        val legs = trip.getAsJsonArray("legs") ?: return emptyList()
+    ): TripTraceEnrichment {
+        val legs = trip.getAsJsonArray("legs") ?: return TripTraceEnrichment()
         val costing = if (vehicleType == VehicleType.CAMPER) "truck" else "auto"
         val items = mutableListOf<CorridorTimelineItem>()
+        val speedLimits = mutableListOf<SpeedLimitSegment>()
         var legStartMeters = 0.0
 
         for (legIdx in 0 until legs.size()) {
@@ -497,6 +520,7 @@ class ValhallaOnlineRoutingEngine(
                                 add("edge.use")
                                 add("edge.length")
                                 add("edge.names")
+                                add("edge.speed_limit")
                                 add("edge.begin_shape_index")
                                 add("edge.end_shape_index")
                                 add("node.admin_index")
@@ -515,9 +539,66 @@ class ValhallaOnlineRoutingEngine(
                 legOffsetMeters = legStartMeters,
                 legIndex = legIdx,
             )
+            speedLimits += parseSpeedLimitsFromTrace(
+                traceJson = traceBody,
+                legOffsetMeters = legStartMeters,
+            )
             legStartMeters += RouteGeometry.polylineLengthMeters(decoded)
         }
-        return items
+        return TripTraceEnrichment(corridorItems = items, speedLimits = speedLimits)
+    }
+
+    /**
+     * Parses real OSM `edge.speed_limit` values from Valhalla `/trace_attributes` into contiguous
+     * [SpeedLimitSegment] runs. Untagged edges (`null` / missing) are skipped so the UI hides
+     * the speed limit sign instead of showing a guessed value.
+     */
+    internal fun parseSpeedLimitsFromTrace(
+        traceJson: String,
+        legOffsetMeters: Double = 0.0,
+    ): List<SpeedLimitSegment> {
+        val traceRoot = JsonParser.parseString(traceJson).asJsonObject
+        val edges = traceRoot.getAsJsonArray("edges") ?: return emptyList()
+        val segments = mutableListOf<SpeedLimitSegment>()
+
+        var cumulativeMeters = legOffsetMeters
+        var activeLimit: Int? = null
+        var activeStartMeters = 0.0
+
+        fun flush(endMeters: Double) {
+            val limit = activeLimit ?: return
+            if (endMeters > activeStartMeters) {
+                segments += SpeedLimitSegment(
+                    startDistanceMeters = activeStartMeters,
+                    endDistanceMeters = endMeters,
+                    speedLimitKmh = limit,
+                )
+            }
+            activeLimit = null
+        }
+
+        for (edgeElem in edges) {
+            val edge = edgeElem.asJsonObject
+            val edgeLenMeters = (edge.get("length")?.asDouble ?: 0.0) * 1_000.0
+            val edgeLimit = edge.get("speed_limit")
+                ?.takeIf { !it.isJsonNull }
+                ?.asInt
+                ?.takeIf { it in 5..160 }
+            val nextCumulative = cumulativeMeters + edgeLenMeters
+
+            when {
+                edgeLimit == null -> flush(cumulativeMeters)
+                edgeLimit == activeLimit -> Unit
+                else -> {
+                    flush(cumulativeMeters)
+                    activeLimit = edgeLimit
+                    activeStartMeters = cumulativeMeters
+                }
+            }
+            cumulativeMeters = nextCumulative
+        }
+        flush(cumulativeMeters)
+        return segments
     }
 
     /**
@@ -905,15 +986,9 @@ class ValhallaOnlineRoutingEngine(
             for (mElem in maneuvers) {
                 val m = mElem.asJsonObject
                 val lengthMeters = (m.get("length")?.asDouble ?: 0.0) * 1_000.0
-                val timeSeconds = m.get("time")?.asDouble ?: 0.0
                 val typeCode = m.get("type")?.asInt ?: 8
                 val instruction = m.get("instruction")?.asString
                 val streetName = m.getAsJsonArray("street_names")?.firstOrNull()?.asString
-                val estimatedSpeedKmh = estimateSpeedLimitKmh(
-                    lengthMeters = lengthMeters,
-                    timeSeconds = timeSeconds,
-                    vehicleType = vehicleType,
-                )
 
                 steps += RouteStep(
                     distanceFromStartMeters = cumulativeMeters,
@@ -921,7 +996,7 @@ class ValhallaOnlineRoutingEngine(
                     maneuver = mapValhallaManeuver(typeCode),
                     roadName = streetName,
                     instructionHint = instruction,
-                    speedLimitKmh = estimatedSpeedKmh,
+                    speedLimitKmh = null,
                 )
                 cumulativeMeters += lengthMeters
             }
@@ -937,22 +1012,6 @@ class ValhallaOnlineRoutingEngine(
             steps = steps,
             summary = summaryPrefix,
         )
-    }
-
-    private fun estimateSpeedLimitKmh(
-        lengthMeters: Double,
-        timeSeconds: Double,
-        vehicleType: VehicleType,
-    ): Int {
-        if (lengthMeters <= 5.0 || timeSeconds <= 0.5) return 30
-        val avgKmh = (lengthMeters / timeSeconds) * 3.6
-        val cap = if (vehicleType == VehicleType.CAMPER) 100 else 120
-        return when {
-            avgKmh >= 95.0 -> cap
-            avgKmh >= 70.0 -> 80
-            avgKmh >= 42.0 -> 50
-            else -> 30
-        }
     }
 
     private fun mapValhallaManeuver(code: Int): ManeuverType = when (code) {

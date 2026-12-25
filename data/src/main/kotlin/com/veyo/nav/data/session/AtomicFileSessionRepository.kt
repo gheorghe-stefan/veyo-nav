@@ -12,6 +12,7 @@ import com.veyo.nav.domain.model.PoiCategory
 import com.veyo.nav.domain.model.Route
 import com.veyo.nav.domain.model.RouteOptimization
 import com.veyo.nav.domain.model.RouteStep
+import com.veyo.nav.domain.model.SavedPlace
 import com.veyo.nav.domain.model.TollHandling
 import com.veyo.nav.domain.model.VehicleProfile
 import com.veyo.nav.domain.model.VehicleType
@@ -129,6 +130,15 @@ class AtomicFileSessionRepository(
         setProperty("map.terrainHillshade", s.terrainHillshadeEnabled.toString())
         setProperty("camera.autoZoom", s.autoZoomEnabled.toString())
         setProperty("route.optimization", s.routeOptimization.name)
+        setProperty("savedPlace.count", s.savedPlaces.size.toString())
+        s.savedPlaces.forEachIndexed { idx, place ->
+            setProperty("savedPlace.$idx.id", place.id)
+            setProperty("savedPlace.$idx.name", place.name)
+            setProperty("savedPlace.$idx.lat", place.location.latitude.toString())
+            setProperty("savedPlace.$idx.lon", place.location.longitude.toString())
+            place.address?.let { setProperty("savedPlace.$idx.address", it) }
+            setProperty("savedPlace.$idx.createdAt", place.createdAtEpochMs.toString())
+        }
         setProperty("navi.liveActive", s.isLiveNavigationActive.toString())
 
         setProperty("demo.driving", s.isDemoDriving.toString())
@@ -276,6 +286,23 @@ class AtomicFileSessionRepository(
                 .toSet()
         }
 
+        val savedPlacesCount = p.getProperty("savedPlace.count", "0").toIntOrNull() ?: 0
+        val savedPlaces = (0 until savedPlacesCount).mapNotNull { idx ->
+            val id = p.getProperty("savedPlace.$idx.id")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val name = p.getProperty("savedPlace.$idx.name")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val lat = p.getProperty("savedPlace.$idx.lat")?.toDoubleOrNull() ?: return@mapNotNull null
+            val lon = p.getProperty("savedPlace.$idx.lon")?.toDoubleOrNull() ?: return@mapNotNull null
+            val address = p.getProperty("savedPlace.$idx.address")?.takeIf { it.isNotBlank() }
+            val createdAt = p.getProperty("savedPlace.$idx.createdAt")?.toLongOrNull() ?: 0L
+            SavedPlace(
+                id = id,
+                name = name,
+                location = GeoPoint(lat, lon),
+                address = address,
+                createdAtEpochMs = createdAt,
+            )
+        }
+
         return NavigationSessionSnapshot(
             origin = origin,
             destination = destination,
@@ -326,6 +353,7 @@ class AtomicFileSessionRepository(
                     p.getProperty("route.optimization", RouteOptimization.FASTEST.name),
                 )
             }.getOrDefault(RouteOptimization.FASTEST),
+            savedPlaces = savedPlaces,
             isLiveNavigationActive = p.getProperty("navi.liveActive", "false").toBoolean(),
             isDemoDriving = p.getProperty("demo.driving", "false").toBoolean(),
             demoProgressMeters = p.getProperty("demo.progress", "0.0").toDouble(),

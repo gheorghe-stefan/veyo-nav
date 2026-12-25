@@ -10,6 +10,7 @@ import com.veyo.nav.domain.model.NavigationSessionSnapshot
 import com.veyo.nav.domain.model.Route
 import com.veyo.nav.domain.model.RouteOptimization
 import com.veyo.nav.domain.model.RouteRequest
+import com.veyo.nav.domain.model.SavedPlace
 import com.veyo.nav.domain.model.TollHandling
 import com.veyo.nav.domain.model.VehicleProfile
 import com.veyo.nav.domain.model.VehicleType
@@ -273,5 +274,77 @@ class M4DataTest {
         )
         assertEquals("scenic", byShortest.first().id)
         assertEquals("diepoldsau", byShortest[1].id)
+    }
+
+    @Test
+    fun `valhalla parses real OSM speed limits and leaves untagged edges null`() {
+        val router = ValhallaOnlineRoutingEngine()
+        val traceJson = """
+            {
+              "edges": [
+                {"length": 0.2, "speed_limit": 50},
+                {"length": 0.3, "speed_limit": 50},
+                {"length": 0.1},
+                {"length": 0.4, "speed_limit": 80}
+              ]
+            }
+        """.trimIndent()
+
+        val segments = router.parseSpeedLimitsFromTrace(traceJson)
+        assertEquals(2, segments.size)
+        assertEquals(0.0, segments[0].startDistanceMeters, 1e-6)
+        assertEquals(500.0, segments[0].endDistanceMeters, 1e-6)
+        assertEquals(50, segments[0].speedLimitKmh)
+        assertEquals(600.0, segments[1].startDistanceMeters, 1e-6)
+        assertEquals(1_000.0, segments[1].endDistanceMeters, 1e-6)
+        assertEquals(80, segments[1].speedLimitKmh)
+
+        val route = Route(
+            id = "test-limits",
+            geometry = listOf(GeoPoint(47.386, 9.518), GeoPoint(47.395, 9.518)),
+            totalDistanceMeters = 1_000.0,
+            estimatedDurationSeconds = 60L,
+            steps = emptyList(),
+            speedLimits = segments,
+        )
+        assertEquals(50, route.speedLimitAt(250.0))
+        assertEquals(null, route.speedLimitAt(550.0))
+        assertEquals(80, route.speedLimitAt(800.0))
+    }
+
+    @Test
+    fun `session repository persists locally saved places with address and timestamp`(
+        @TempDir tempDir: File,
+    ) = runTest {
+        val repo = AtomicFileSessionRepository(File(tempDir, "saved_places_session.properties"))
+        val places = listOf(
+            SavedPlace(
+                id = "saved-1",
+                name = "Andrei's House",
+                location = GeoPoint(47.4245, 9.3767),
+                address = "Multergasse 10, St. Gallen",
+                createdAtEpochMs = 1_798_200_000_000L,
+            ),
+            SavedPlace(
+                id = "saved-2",
+                name = "Home",
+                location = GeoPoint(47.3862, 9.5188),
+                createdAtEpochMs = 1_798_200_001_000L,
+            ),
+        )
+        repo.save(
+            NavigationSessionSnapshot(
+                origin = GeoPoint(47.3862, 9.5188),
+                savedPlaces = places,
+            ),
+        )
+        val restored = repo.load()
+        assertEquals(2, restored?.savedPlaces?.size)
+        assertEquals("Andrei's House", restored?.savedPlaces?.get(0)?.name)
+        assertEquals("Multergasse 10, St. Gallen", restored?.savedPlaces?.get(0)?.address)
+        assertEquals(47.4245, restored?.savedPlaces?.get(0)?.location?.latitude ?: 0.0, 1e-6)
+        assertEquals(1_798_200_000_000L, restored?.savedPlaces?.get(0)?.createdAtEpochMs)
+        assertEquals("Home", restored?.savedPlaces?.get(1)?.name)
+        assertEquals(null, restored?.savedPlaces?.get(1)?.address)
     }
 }

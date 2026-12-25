@@ -82,6 +82,24 @@ data class RouteStep(
     }
 }
 
+data class SpeedLimitSegment(
+    val startDistanceMeters: Double,
+    val endDistanceMeters: Double,
+    val speedLimitKmh: Int,
+) {
+    init {
+        require(startDistanceMeters.isFinite() && startDistanceMeters >= 0.0) {
+            "startDistanceMeters must be >= 0, was $startDistanceMeters"
+        }
+        require(endDistanceMeters.isFinite() && endDistanceMeters >= startDistanceMeters) {
+            "endDistanceMeters must be >= startDistanceMeters, was $endDistanceMeters"
+        }
+        require(speedLimitKmh > 0) {
+            "speedLimitKmh must be positive, was $speedLimitKmh"
+        }
+    }
+}
+
 data class Route(
     val id: String,
     val geometry: List<GeoPoint>,
@@ -90,6 +108,7 @@ data class Route(
     val steps: List<RouteStep>,
     val summary: String = "",
     val dynamicCorridorItems: List<CorridorTimelineItem> = emptyList(),
+    val speedLimits: List<SpeedLimitSegment> = emptyList(),
 ) {
     init {
         require(id.isNotBlank()) { "Route id must not be blank" }
@@ -100,6 +119,11 @@ data class Route(
             "estimatedDurationSeconds must be >= 0, was $estimatedDurationSeconds"
         }
     }
+
+    fun speedLimitAt(distanceMeters: Double): Int? =
+        speedLimits.firstOrNull {
+            distanceMeters >= it.startDistanceMeters && distanceMeters <= it.endDistanceMeters
+        }?.speedLimitKmh
 }
 
 /**

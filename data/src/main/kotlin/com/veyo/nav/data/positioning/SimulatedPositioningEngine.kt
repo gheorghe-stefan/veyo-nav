@@ -113,7 +113,7 @@ class SimulatedPositioningEngine(
                         _playbackState.value = state.copy(
                             distanceMeters = proj.alongTrackMeters,
                             speedKmh = if (finished) 0.0 else drPos.speedMps * 3.6,
-                            speedLimitKmh = step?.speedLimitKmh,
+                            speedLimitKmh = state.route.speedLimitAt(proj.alongTrackMeters) ?: step?.speedLimitKmh,
                             location = drPos.location,
                             bearingDegrees = drPos.bearingDegrees,
                             isFinished = finished,

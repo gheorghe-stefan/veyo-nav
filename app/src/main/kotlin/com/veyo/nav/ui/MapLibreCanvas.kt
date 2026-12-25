@@ -42,6 +42,7 @@ import com.veyo.nav.domain.model.PoiCategory
 import com.veyo.nav.domain.model.PositionSource
 import com.veyo.nav.domain.model.Route
 import com.veyo.nav.domain.model.RouteGeometry
+import com.veyo.nav.domain.model.SavedPlace
 import com.veyo.nav.domain.model.TrafficIncident
 import com.veyo.nav.domain.model.TrafficSeverity
 import kotlinx.coroutines.delay
@@ -92,6 +93,9 @@ private const val TRAFFIC_BADGE_LAYER_ID = "veyo-traffic-badge-layer"
 private const val PAN_POI_SOURCE_ID = "veyo-pan-poi-source"
 private const val PAN_POI_SYMBOL_LAYER_ID = "veyo-pan-poi-symbol-layer"
 private const val PAN_POI_LABEL_LAYER_ID = "veyo-pan-poi-label-layer"
+private const val SAVED_PLACES_SOURCE_ID = "veyo-saved-places-source"
+private const val SAVED_PLACES_SYMBOL_LAYER_ID = "veyo-saved-places-symbol-layer"
+private const val SAVED_PLACES_LABEL_LAYER_ID = "veyo-saved-places-label-layer"
 private const val SELECTED_EVENT_SOURCE_ID = "veyo-selected-event-source"
 private const val SELECTED_EVENT_HALO_LAYER_ID = "veyo-selected-event-halo-layer"
 private const val SELECTED_EVENT_DOT_LAYER_ID = "veyo-selected-event-dot-layer"
@@ -123,6 +127,7 @@ private const val IMG_POI_RESTAURANT = "veyo-poi-restaurant"
 private const val IMG_POI_CAMPING = "veyo-poi-camping"
 private const val IMG_POI_EV = "veyo-poi-ev"
 private const val IMG_POI_CITY = "veyo-poi-city"
+private const val IMG_POI_SAVED = "veyo-poi-saved"
 private const val IMG_TRAFFIC_CLOSED = "veyo-traffic-closed"
 private const val IMG_TRAFFIC_SEVERE = "veyo-traffic-severe"
 private const val IMG_TRAFFIC_MODERATE = "veyo-traffic-moderate"
@@ -160,6 +165,7 @@ fun MapLibreCanvas(
     alternativeRoutes: List<Route>,
     trafficIncidents: List<TrafficIncident>,
     panPois: List<Poi>,
+    savedPlaces: List<SavedPlace>,
     selectedCorridorItem: CorridorTimelineItem?,
     selectedMapIncident: TrafficIncident? = null,
     previewedSearchPoi: Poi? = null,
@@ -181,6 +187,7 @@ fun MapLibreCanvas(
     cameraFocusRequestId: Long = 0L,
     onMapClick: (GeoPoint) -> Unit,
     onMapPoiClick: (Poi) -> Unit = {},
+    onSavedPlaceClick: (SavedPlace) -> Unit = {},
     onSearchPoiPinClick: () -> Unit = {},
     onTrafficIncidentClick: (String) -> Unit = {},
     onViewportIdle: (BoundingBox, Double) -> Unit = { _, _ -> },
@@ -202,12 +209,14 @@ fun MapLibreCanvas(
 
     val latestOnMapClick by rememberUpdatedState(onMapClick)
     val latestOnMapPoiClick by rememberUpdatedState(onMapPoiClick)
+    val latestOnSavedPlaceClick by rememberUpdatedState(onSavedPlaceClick)
     val latestOnSearchPoiPinClick by rememberUpdatedState(onSearchPoiPinClick)
     val latestOnTrafficIncidentClick by rememberUpdatedState(onTrafficIncidentClick)
     val latestOnViewportIdle by rememberUpdatedState(onViewportIdle)
     val latestOnUserPannedMap by rememberUpdatedState(onUserPannedMap)
     val latestOnStyleLoadFailed by rememberUpdatedState(onStyleLoadFailed)
     val latestPanPois by rememberUpdatedState(panPois)
+    val latestSavedPlaces by rememberUpdatedState(savedPlaces)
     val incidentHitRadiusPx = with(density) { 26.dp.toPx() }
     val poiSnapRadiusPx = with(density) { 42.dp.toPx() }
 
@@ -255,6 +264,7 @@ fun MapLibreCanvas(
                 alternativeRoutes = alternativeRoutes,
                 trafficIncidents = trafficIncidents,
                 panPois = panPois,
+                savedPlaces = savedPlaces,
                 selectedCorridorItem = selectedCorridorItem,
                 selectedMapIncident = selectedMapIncident,
                 previewedSearchPoi = previewedSearchPoi,
@@ -285,6 +295,7 @@ fun MapLibreCanvas(
         alternativeRoutes,
         trafficIncidents,
         panPois,
+        savedPlaces,
         selectedCorridorItem,
         selectedMapIncident,
         previewedSearchPoi,
@@ -310,6 +321,7 @@ fun MapLibreCanvas(
             alternativeRoutes = alternativeRoutes,
             trafficIncidents = trafficIncidents,
             panPois = panPois,
+            savedPlaces = savedPlaces,
             selectedCorridorItem = selectedCorridorItem,
             selectedMapIncident = selectedMapIncident,
             previewedSearchPoi = previewedSearchPoi,
@@ -563,6 +575,27 @@ fun MapLibreCanvas(
                     if (hitIncidentId != null) {
                         latestOnTrafficIncidentClick(hitIncidentId)
                         return@addOnMapClickListener true
+                    }
+                    val renderedSaved = runCatching {
+                        map.queryRenderedFeatures(poiSnapBox, SAVED_PLACES_SYMBOL_LAYER_ID, SAVED_PLACES_LABEL_LAYER_ID)
+                            .filter { it.hasProperty("savedId") && it.hasProperty("lat") && it.hasProperty("lon") }
+                    }.getOrElse { emptyList() }
+                    val nearestSaved = renderedSaved.minByOrNull { feat ->
+                        val fLat = feat.getNumberProperty("lat").toDouble()
+                        val fLon = feat.getNumberProperty("lon").toDouble()
+                        val fScreen = map.projection.toScreenLocation(LatLng(fLat, fLon))
+                        kotlin.math.hypot(
+                            (fScreen.x - screenPt.x).toDouble(),
+                            (fScreen.y - screenPt.y).toDouble(),
+                        )
+                    }
+                    if (nearestSaved != null) {
+                        val savedId = nearestSaved.getStringProperty("savedId")
+                        val matchedSaved = latestSavedPlaces.firstOrNull { it.id == savedId }
+                        if (matchedSaved != null) {
+                            latestOnSavedPlaceClick(matchedSaved)
+                            return@addOnMapClickListener true
+                        }
                     }
                     val renderedPois = runCatching {
                         map.queryRenderedFeatures(poiSnapBox, PAN_POI_SYMBOL_LAYER_ID, PAN_POI_LABEL_LAYER_ID)
@@ -834,12 +867,19 @@ private fun resolveStyleFontStack(style: Style): Array<String> {
 }
 
 private fun updatePoiLabelTheme(style: Style, isNightTheme: Boolean) {
-    val poiLabelLayer = style.getLayerAs<SymbolLayer>(PAN_POI_LABEL_LAYER_ID) ?: return
-    poiLabelLayer.setProperties(
+    style.getLayerAs<SymbolLayer>(PAN_POI_LABEL_LAYER_ID)?.setProperties(
         PropertyFactory.textColor(
             Expression.toColor(
                 Expression.get(if (isNightTheme) "labelColorNight" else "labelColorDay"),
             ),
+        ),
+        PropertyFactory.textHaloColor(
+            if (isNightTheme) Color.parseColor("#0F172A") else Color.WHITE,
+        ),
+    )
+    style.getLayerAs<SymbolLayer>(SAVED_PLACES_LABEL_LAYER_ID)?.setProperties(
+        PropertyFactory.textColor(
+            Color.parseColor(if (isNightTheme) "#FDE68A" else "#B45309"),
         ),
         PropertyFactory.textHaloColor(
             if (isNightTheme) Color.parseColor("#0F172A") else Color.WHITE,
@@ -882,7 +922,16 @@ private fun ensureOverlayLayers(style: Style, isNightTheme: Boolean) {
         style.addLayer(
             LineLayer(ROUTE_CASING_LAYER_ID, ROUTE_SOURCE_ID).withProperties(
                 PropertyFactory.lineColor(Color.parseColor("#0369A1")),
-                PropertyFactory.lineWidth(10f),
+                PropertyFactory.lineWidth(
+                    Expression.interpolate(
+                        Expression.exponential(1.4f),
+                        Expression.zoom(),
+                        Expression.stop(8, 8f),
+                        Expression.stop(13, 13f),
+                        Expression.stop(16, 19f),
+                        Expression.stop(18, 26f),
+                    ),
+                ),
                 PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
                 PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
             ),
@@ -892,7 +941,16 @@ private fun ensureOverlayLayers(style: Style, isNightTheme: Boolean) {
         style.addLayer(
             LineLayer(ROUTE_LINE_LAYER_ID, ROUTE_SOURCE_ID).withProperties(
                 PropertyFactory.lineColor(Color.parseColor("#38BDF8")),
-                PropertyFactory.lineWidth(6f),
+                PropertyFactory.lineWidth(
+                    Expression.interpolate(
+                        Expression.exponential(1.4f),
+                        Expression.zoom(),
+                        Expression.stop(8, 5f),
+                        Expression.stop(13, 8.5f),
+                        Expression.stop(16, 13f),
+                        Expression.stop(18, 18.5f),
+                    ),
+                ),
                 PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
                 PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
             ),
@@ -1039,6 +1097,40 @@ private fun ensureOverlayLayers(style: Style, isNightTheme: Boolean) {
                 PropertyFactory.iconPadding(3f),
                 PropertyFactory.symbolSortKey(Expression.get("priority")),
                 PropertyFactory.iconAllowOverlap(false),
+                PropertyFactory.iconIgnorePlacement(false),
+            ),
+        )
+    }
+
+    // Locally saved favorite places: always visible across ALL zoom levels (even zoomed out)
+    if (style.getSource(SAVED_PLACES_SOURCE_ID) == null) {
+        style.addSource(GeoJsonSource(SAVED_PLACES_SOURCE_ID))
+    }
+    if (style.getLayer(SAVED_PLACES_LABEL_LAYER_ID) == null) {
+        style.addLayer(
+            SymbolLayer(SAVED_PLACES_LABEL_LAYER_ID, SAVED_PLACES_SOURCE_ID).withProperties(
+                PropertyFactory.textFont(styleFonts),
+                PropertyFactory.textField(Expression.get("name")),
+                PropertyFactory.textSize(12f),
+                PropertyFactory.textMaxWidth(11f),
+                PropertyFactory.textAnchor(Property.TEXT_ANCHOR_TOP),
+                PropertyFactory.textOffset(arrayOf(0f, 1.35f)),
+                PropertyFactory.textJustify(Property.TEXT_JUSTIFY_CENTER),
+                PropertyFactory.textColor(Color.parseColor(if (isNightTheme) "#FDE68A" else "#B45309")),
+                PropertyFactory.textHaloColor(if (isNightTheme) Color.parseColor("#0F172A") else Color.WHITE),
+                PropertyFactory.textHaloWidth(2.2f),
+                PropertyFactory.textAllowOverlap(true),
+                PropertyFactory.textIgnorePlacement(true),
+            ),
+        )
+    }
+    if (style.getLayer(SAVED_PLACES_SYMBOL_LAYER_ID) == null) {
+        style.addLayer(
+            SymbolLayer(SAVED_PLACES_SYMBOL_LAYER_ID, SAVED_PLACES_SOURCE_ID).withProperties(
+                PropertyFactory.iconImage(IMG_POI_SAVED),
+                PropertyFactory.iconSize(0.88f),
+                PropertyFactory.iconPadding(2f),
+                PropertyFactory.iconAllowOverlap(true),
                 PropertyFactory.iconIgnorePlacement(false),
             ),
         )
@@ -1266,6 +1358,7 @@ private fun updateOverlays(
     alternativeRoutes: List<Route>,
     trafficIncidents: List<TrafficIncident>,
     panPois: List<Poi>,
+    savedPlaces: List<SavedPlace>,
     selectedCorridorItem: CorridorTimelineItem?,
     selectedMapIncident: TrafficIncident?,
     previewedSearchPoi: Poi?,
@@ -1426,6 +1519,22 @@ private fun updateOverlays(
         panPoiSource?.setGeoJson(FeatureCollection.fromFeatures(poiFeatures))
     } else {
         panPoiSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
+    }
+
+    // 4b. Locally saved favorite places (always rendered across all zoom levels)
+    val savedSource = style.getSourceAs<GeoJsonSource>(SAVED_PLACES_SOURCE_ID)
+    if (savedPlaces.isNotEmpty()) {
+        val savedFeatures = savedPlaces.map { place ->
+            Feature.fromGeometry(Point.fromLngLat(place.location.longitude, place.location.latitude)).apply {
+                addStringProperty("savedId", place.id)
+                addStringProperty("name", place.name)
+                addNumberProperty("lat", place.location.latitude)
+                addNumberProperty("lon", place.location.longitude)
+            }
+        }
+        savedSource?.setGeoJson(FeatureCollection.fromFeatures(savedFeatures))
+    } else {
+        savedSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
     }
 
     // 5. Origin / Waypoints / Destination / Tapped markers
@@ -1628,6 +1737,9 @@ private fun ensurePoiBadgeImages(style: Style) {
     if (style.getImage(IMG_POI_CITY) == null) {
         style.addImage(IMG_POI_CITY, createPoiBadgeBitmap("#475569", PoiCategory.CITY_CENTER))
     }
+    if (style.getImage(IMG_POI_SAVED) == null) {
+        style.addImage(IMG_POI_SAVED, createSavedPlaceBadgeBitmap())
+    }
     if (style.getImage(IMG_TRAFFIC_CLOSED) == null) {
         style.addImage(IMG_TRAFFIC_CLOSED, createTrafficBadgeBitmap("#991B1B", isClosed = true, darkText = false))
     }
@@ -1744,6 +1856,46 @@ private fun createSearchPinBitmap(): Bitmap {
     canvas.drawPath(pinPath, rimPaint)
     canvas.drawPath(pinPath, fillPaint)
     canvas.drawCircle(cx, circleCy, 11f, innerDot)
+    return bmp
+}
+
+private fun createSavedPlaceBadgeBitmap(): Bitmap {
+    val size = 88
+    val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+    val canvas = AndroidCanvas(bmp)
+    val cx = size / 2f
+    val cy = size / 2f
+    val r = size * 0.41f
+
+    canvas.drawCircle(cx, cy + 3f, r + 2f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(105, 0, 0, 0)
+        style = Paint.Style.FILL
+    })
+    canvas.drawCircle(cx, cy, r, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#F59E0B")
+        style = Paint.Style.FILL
+    })
+    canvas.drawCircle(cx, cy, r, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.STROKE
+        strokeWidth = 5.5f
+    })
+
+    val starPath = Path()
+    val outerR = 21f
+    val innerR = 9f
+    for (i in 0 until 10) {
+        val angleRad = Math.toRadians((-90 + i * 36).toDouble())
+        val rad = if (i % 2 == 0) outerR else innerR
+        val x = cx + (kotlin.math.cos(angleRad) * rad).toFloat()
+        val y = cy + (kotlin.math.sin(angleRad) * rad).toFloat()
+        if (i == 0) starPath.moveTo(x, y) else starPath.lineTo(x, y)
+    }
+    starPath.close()
+    canvas.drawPath(starPath, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.FILL
+    })
     return bmp
 }
 

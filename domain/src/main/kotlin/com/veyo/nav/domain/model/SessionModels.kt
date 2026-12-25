@@ -1,6 +1,23 @@
 package com.veyo.nav.domain.model
 
 /**
+ * User-saved local favorite place (home, friend's house, frequent destination).
+ * Always visible on the map across zoom levels and persisted locally.
+ */
+data class SavedPlace(
+    val id: String,
+    val name: String,
+    val location: GeoPoint,
+    val address: String? = null,
+    val createdAtEpochMs: Long = 0L,
+) {
+    init {
+        require(id.isNotBlank()) { "SavedPlace id must not be blank" }
+        require(name.isNotBlank()) { "SavedPlace name must not be blank" }
+    }
+}
+
+/**
  * Crash-resilient snapshot of the active navigation session and user preferences.
  * Persisted atomically on every meaningful state change so Veyo automatically resumes
  * an active route after a crash or OS process kill.
@@ -32,6 +49,7 @@ data class NavigationSessionSnapshot(
     val terrainHillshadeEnabled: Boolean = true,
     val autoZoomEnabled: Boolean = true,
     val routeOptimization: RouteOptimization = RouteOptimization.FASTEST,
+    val savedPlaces: List<SavedPlace> = emptyList(),
     val isLiveNavigationActive: Boolean = false,
     val isDemoDriving: Boolean = false,
     val demoProgressMeters: Double = 0.0,
