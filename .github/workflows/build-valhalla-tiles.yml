@@ -110,7 +110,20 @@ jobs:
             cp /tmp/osm/shared/timezones.sqlite "$WORK/tiles/timezones.sqlite"
 
             osmium extract -b "$BBOX" --strategy=smart /tmp/osm/merged.osm.pbf -o "$WORK/${PACK_ID}.osm.pbf"
-            ls -lh "$WORK/${PACK_ID}.osm.pbf"
+
+            # Keep only drivable roads, ferries, car trains, turn restrictions, and barriers.
+            # Drops alpine hiking trails, footpaths, and cycleways (~60-70% smaller tile tar!).
+            osmium tags-filter "$WORK/${PACK_ID}.osm.pbf" \
+              w/highway=motorway,motorway_link,trunk,trunk_link,primary,primary_link,secondary,secondary_link,tertiary,tertiary_link,unclassified,residential,living_street,service,road \
+              w/route=ferry,shuttle_train \
+              w/motor_vehicle=yes,designated,permissive \
+              w/motorcar=yes,designated,permissive \
+              r/type=restriction \
+              r/route=ferry,shuttle_train \
+              n/barrier \
+              -o "$WORK/${PACK_ID}-driving.osm.pbf"
+            rm -f "$WORK/${PACK_ID}.osm.pbf"
+            ls -lh "$WORK/${PACK_ID}-driving.osm.pbf"
 
             docker run --rm -v "$WORK:/data" "$VALHALLA_IMAGE" \
               valhalla_build_config \
@@ -118,11 +131,15 @@ jobs:
               --mjolnir-tile-extract "/data/${TAR_NAME}" \
               --mjolnir-timezone /data/tiles/timezones.sqlite \
               --mjolnir-admin /data/tiles/admins.sqlite \
+              --mjolnir-include-driving True \
+              --mjolnir-include-bicycle False \
+              --mjolnir-include-pedestrian False \
+              --mjolnir-include-platforms False \
               > "$WORK/valhalla.json"
 
-            # Build routing tiles using the unclipped admin & timezone databases
+            # Build driving-only routing tiles using the unclipped admin & timezone databases
             docker run --rm -v "$WORK:/data" "$VALHALLA_IMAGE" \
-              valhalla_build_tiles -c /data/valhalla.json "/data/${PACK_ID}.osm.pbf"
+              valhalla_build_tiles -c /data/valhalla.json "/data/${PACK_ID}-driving.osm.pbf"
 
             # Package indexed tar extract
             docker run --rm -v "$WORK:/data" "$VALHALLA_IMAGE" \
