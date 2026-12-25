@@ -97,7 +97,7 @@ jobs:
             local WORK="/tmp/work-${PACK_ID}"
 
             echo "=== Building $PACK_ID ($BBOX) ==="
-            rm -rf "$WORK"
+            sudo rm -rf "$WORK"
             mkdir -p "$WORK/tiles"
             cp /tmp/osm/shared/admins.sqlite "$WORK/tiles/admins.sqlite"
             cp /tmp/osm/shared/timezones.sqlite "$WORK/tiles/timezones.sqlite"
@@ -122,7 +122,7 @@ jobs:
               valhalla_build_extract -c /data/valhalla.json -v
 
             # Remove loose tiles so the smoke test proves the .tar works standalone (matching Android)
-            rm -rf "$WORK/tiles"
+            sudo rm -rf "$WORK/tiles"
 
             # Smoke test: Altstaetten -> Bregenz route must succeed from the .tar extract alone
             ROUTE_OUT=$(docker run --rm -v "$WORK:/data" "$VALHALLA_IMAGE" \
@@ -149,7 +149,7 @@ jobs:
               > "/tmp/out/entries/${PACK_ID}.json"
 
             echo "Built ${TAR_NAME}: ${SIZE_BYTES} bytes, sha256=${SHA256}"
-            rm -rf "$WORK"
+            sudo rm -rf "$WORK"
           }
 
           if [ "$PACK_INPUT" = "all" ] || [ "$PACK_INPUT" = "rhine-valley-home" ]; then
@@ -159,7 +159,7 @@ jobs:
             build_pack "dach-core" "5.95,45.80,14.50,49.00"
           fi
 
-          rm -rf /tmp/osm/shared /tmp/osm/merged.osm.pbf
+          sudo rm -rf /tmp/osm/shared /tmp/osm/merged.osm.pbf
 
       - name: Generate merged manifest.json
         env:
@@ -179,10 +179,8 @@ jobs:
             --argjson existing "$(jq '.packs // []' "$EXISTING")" \
             --argjson fresh "$NEW_ENTRIES" \
             --arg updatedAt "$UPDATED_AT" \
-            '
-            (($existing + $fresh) | map({(.packId): .}) | add | values) as $merged
-            | { updatedAt: $updatedAt, packs: ([$existing[], $fresh[]] | group_by(.packId) | map(last)) }
-            ' > /tmp/out/manifest.json
+            '{ updatedAt: $updatedAt, packs: (($existing + $fresh) | group_by(.packId) | map(last)) }' \
+            > /tmp/out/manifest.json
 
           cat /tmp/out/manifest.json
           rm -rf /tmp/out/entries "$EXISTING"
