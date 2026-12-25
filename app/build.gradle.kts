@@ -31,6 +31,15 @@ android {
         versionName = "0.9.5"
         buildConfigField("String", "DEFAULT_TOMTOM_API_KEY", "\"$defaultTomTomKey\"")
         buildConfigField("String", "DEFAULT_MAPTILER_API_KEY", "\"$defaultMapTilerKey\"")
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = false
+        }
     }
 
     buildTypes {
@@ -70,4 +79,5 @@ dependencies {
     implementation(libs.androidx.compose.material.icons)
     implementation(libs.androidx.graphics.path)
     implementation(libs.maplibre.android.sdk)
+    implementation(libs.valhalla.mobile)
 }

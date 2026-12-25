@@ -1,6 +1,7 @@
 package com.veyo.nav.state
 
 import com.veyo.nav.data.corridor.EuropeanCorridorCatalog
+import com.veyo.nav.data.packs.InMemoryRoutingPackManager
 import com.veyo.nav.data.positioning.SimulatedPositioningEngine
 import com.veyo.nav.domain.model.AvoidedRouteSection
 import com.veyo.nav.domain.model.BoundingBox
@@ -24,6 +25,7 @@ import com.veyo.nav.domain.model.MapProviderId
 import com.veyo.nav.domain.model.MapStyleSpec
 import com.veyo.nav.domain.model.MapThemeMode
 import com.veyo.nav.domain.model.NavigationSessionSnapshot
+import com.veyo.nav.domain.model.OfflineRoutingUnavailableException
 import com.veyo.nav.domain.model.OffRouteDetector
 import com.veyo.nav.domain.model.Poi
 import com.veyo.nav.domain.model.PoiCategory
@@ -36,6 +38,7 @@ import com.veyo.nav.domain.model.RouteJurisdictionSummary
 import com.veyo.nav.domain.model.RouteMotionSmoother
 import com.veyo.nav.domain.model.RouteOptimization
 import com.veyo.nav.domain.model.RouteRequest
+import com.veyo.nav.domain.model.RoutingEngineSource
 import com.veyo.nav.domain.model.SavedPlace
 import com.veyo.nav.domain.model.TollHandling
 import com.veyo.nav.domain.model.TrafficIncident
@@ -51,6 +54,7 @@ import com.veyo.nav.domain.port.IElevationProvider
 import com.veyo.nav.domain.port.IGuidanceArbiter
 import com.veyo.nav.domain.port.IMapStyleProvider
 import com.veyo.nav.domain.port.IOfflinePackManager
+import com.veyo.nav.domain.port.IRoutingPackManager
 import com.veyo.nav.domain.port.IPoiRepository
 import com.veyo.nav.domain.port.IPositioningEngine
 import com.veyo.nav.domain.port.IRoutingEngine
@@ -172,6 +176,8 @@ data class NavigationUiState(
     val activeRoute: Route? = null,
     val alternativeRoutes: List<Route> = emptyList(),
     val plannedRouteSlots: List<Route> = emptyList(),
+    val routingEngineSource: RoutingEngineSource? = null,
+    val offlineRoutingMissingPackHint: String? = null,
     val isRouting: Boolean = false,
     val hasPendingRouteSettings: Boolean = false,
     val vehiclePosition: GeoPoint = DEFAULT_HOME_ORIGIN,
@@ -248,7 +254,10 @@ data class NavigationUiState(
     val previewedSearchPoi: Poi? = null,
     val isSearching: Boolean = false,
     val offlinePacks: List<RegionPackStatus> = emptyList(),
+    val routingPacks: List<RegionPackStatus> = emptyList(),
     val isOriginCoveredOffline: Boolean = false,
+    val isOriginRoutingCoveredOffline: Boolean = false,
+    val preferredPacksTab: Int = 0,
 ) {
     val isActivelyNavigating: Boolean
         get() = isDemoDriving || (activeRoute != null && isLiveDrivingActive)
@@ -344,6 +353,7 @@ class NavigationController(
     private val sessionRepository: ISessionRepository,
     private val poiRepository: IPoiRepository,
     private val offlinePackManager: IOfflinePackManager,
+    private val routingPackManager: IRoutingPackManager = InMemoryRoutingPackManager(),
     private val livePositioningEngine: IPositioningEngine? = null,
     private val elevationProvider: IElevationProvider? = null,
     private val weatherProvider: IWeatherProvider? = null,
@@ -377,6 +387,9 @@ class NavigationController(
     val uiState: StateFlow<NavigationUiState> = _uiState.asStateFlow()
 
     private var lastPersistedProgressMeters: Double = 0.0
+    private var lastRequestedDestination: GeoPoint? = null
+    private var lastRequestedIntermediateWaypoints: List<GeoPoint> = emptyList()
+    private var lastRequestedLabel: String? = null
     private var smoothTickerJob: Job? = null
     private var searchJob: Job? = null
     private var routingJob: Job? = null
@@ -561,6 +574,7 @@ class NavigationController(
                         corridorAdaptiveHorizonMeters = window.horizonMeters,
                         visibleCorridorItems = window.items,
                         isOriginCoveredOffline = offlinePackManager.isPointCoveredOffline(position.location),
+                        isOriginRoutingCoveredOffline = routingPackManager.isPointCoveredOffline(position.location),
                         statusBanner = if (smoothed.isPassingDestination) {
                             "Passing $destName — keep driving to loop back"
                         } else {
@@ -580,6 +594,7 @@ class NavigationController(
                         currentSpeedLimitKmh = null,
                         activeInstruction = null,
                         isOriginCoveredOffline = offlinePackManager.isPointCoveredOffline(position.location),
+                        isOriginRoutingCoveredOffline = routingPackManager.isPointCoveredOffline(position.location),
                     )
                 }
             }
@@ -668,6 +683,17 @@ class NavigationController(
                 }
             }
         }
+        scope.launch {
+            routingPackManager.routingPacks.collect { packs ->
+                val origin = _uiState.value.origin
+                _uiState.update { state ->
+                    state.copy(
+                        routingPacks = packs,
+                        isOriginRoutingCoveredOffline = routingPackManager.isPointCoveredOffline(origin),
+                    )
+                }
+            }
+        }
     }
 
     private fun hydrateSession() {
@@ -736,6 +762,7 @@ class NavigationController(
                     activeStyle = chain.first(),
                     styleFallbackIndex = 0,
                     isOriginCoveredOffline = offlinePackManager.isPointCoveredOffline(saved.origin),
+                    isOriginRoutingCoveredOffline = routingPackManager.isPointCoveredOffline(saved.origin),
                     restoredFromCrash = route != null,
                     statusBanner = if (route != null) "Restored saved route" else null,
                 )
@@ -778,6 +805,7 @@ class NavigationController(
                 origin = location,
                 vehiclePosition = location,
                 isOriginCoveredOffline = offlinePackManager.isPointCoveredOffline(location),
+                isOriginRoutingCoveredOffline = routingPackManager.isPointCoveredOffline(location),
             )
         }
         refreshOriginWeather()
@@ -927,6 +955,7 @@ class NavigationController(
                 pendingMapTapPoi = null,
                 pendingMapTapSavedPlace = null,
                 isOriginCoveredOffline = offlinePackManager.isPointCoveredOffline(point),
+                isOriginRoutingCoveredOffline = routingPackManager.isPointCoveredOffline(point),
                 statusBanner = "Start set — tap destination on map",
             )
         }
@@ -1236,6 +1265,9 @@ class NavigationController(
     ) {
         routingJob?.cancel()
         detourCountdownJob?.cancel()
+        lastRequestedDestination = destination
+        lastRequestedIntermediateWaypoints = intermediateWaypoints
+        lastRequestedLabel = label
         routingJob = scope.launch {
             val state = _uiState.value
             val start = state.origin
@@ -1244,6 +1276,7 @@ class NavigationController(
                 it.copy(
                     isRouting = true,
                     hasPendingRouteSettings = false,
+                    offlineRoutingMissingPackHint = null,
                     detourProposal = null,
                     statusBanner = "Calculating paved route...",
                 )
@@ -1261,7 +1294,7 @@ class NavigationController(
                 state.avoidedRouteSections.flatMap { it.excludePoints } + excludedLocations
             ).distinct()
 
-            val result = runCatching {
+            val result = try {
                 routingEngine.calculateRoutes(
                     RouteRequest(
                         vehicleProfile = state.vehicleProfile,
@@ -1274,9 +1307,25 @@ class NavigationController(
                         optimization = state.routeOptimization,
                     ),
                 )
-            }.getOrNull()
-
-            if (result == null) {
+            } catch (err: OfflineRoutingUnavailableException) {
+                val hint = err.missingRegionHint ?: "this region"
+                onLogEvent(
+                    "ROUTE_CALC_FAILED",
+                    mapOf("reason" to "OFFLINE_NO_PACK", "hint" to hint),
+                )
+                _uiState.update {
+                    it.copy(
+                        isRouting = false,
+                        offlineRoutingMissingPackHint = hint,
+                        statusBanner = null,
+                    )
+                }
+                return@launch
+            } catch (err: Throwable) {
+                onLogEvent(
+                    "ROUTE_CALC_FAILED",
+                    mapOf("reason" to (err.message ?: err::class.java.simpleName)),
+                )
                 _uiState.update {
                     it.copy(isRouting = false, statusBanner = "Route calculation failed")
                 }
@@ -1306,18 +1355,23 @@ class NavigationController(
             simulator.setSpeedMultiplier(state.demoSpeedMultiplier)
             simulator.loadRoute(route, 0.0)
             lastPersistedProgressMeters = 0.0
+            val engineTag = when (result.source) {
+                RoutingEngineSource.OFFLINE_VALHALLA -> "VALHALLA_OFFLINE"
+                RoutingEngineSource.ONLINE_VALHALLA -> "VALHALLA_ONLINE"
+                RoutingEngineSource.STUB_FALLBACK -> "OFFLINE_STUB_FALLBACK"
+            }
             onLogEvent(
                 "ROUTE_CALC",
                 mapOf(
                     "routeId" to route.id,
-                    "engine" to if (route.id.startsWith("stub")) "OFFLINE_STUB_FALLBACK" else "VALHALLA_ONLINE",
+                    "engine" to engineTag,
                     "distM" to route.totalDistanceMeters.toInt(),
                     "alternatives" to result.alternatives.size,
                 ),
             )
 
-            val fallbackNotice = if (route.id.startsWith("stub")) {
-                "Offline fallback route (no routing server)"
+            val fallbackNotice = if (result.source == RoutingEngineSource.OFFLINE_VALHALLA) {
+                null // Dedicated amber warning banner shown instead of generic pill
             } else if (autoStartDemo) {
                 "Rerouted — resuming navigation"
             } else {
@@ -1342,6 +1396,8 @@ class NavigationController(
                     activeRoute = route,
                     alternativeRoutes = result.alternatives,
                     plannedRouteSlots = listOf(route) + result.alternatives,
+                    routingEngineSource = result.source,
+                    offlineRoutingMissingPackHint = null,
                     allCorridorItems = projected,
                     corridorScrollOffsetMeters = 0.0,
                     corridorWindowStartMeters = window.windowStartMeters,
@@ -2115,6 +2171,58 @@ class NavigationController(
         scope.launch { offlinePackManager.deletePack(packId) }
     }
 
+    fun downloadRoutingPack(packId: String) {
+        onLogEvent("ROUTING_PACK_DOWNLOAD_START", mapOf("packId" to packId))
+        scope.launch { routingPackManager.downloadRoutingPack(packId) }
+    }
+
+    fun pauseRoutingPack(packId: String) {
+        onLogEvent("ROUTING_PACK_PAUSED", mapOf("packId" to packId))
+        scope.launch { routingPackManager.pauseRoutingPack(packId) }
+    }
+
+    fun resumeAllPausedRoutingPacks() {
+        onLogEvent("ROUTING_PACK_RESUME_ALL", emptyMap())
+        scope.launch { routingPackManager.resumeAllPausedRoutingPacks() }
+    }
+
+    fun deleteRoutingPack(packId: String) {
+        onLogEvent("ROUTING_PACK_DELETED", mapOf("packId" to packId))
+        scope.launch { routingPackManager.deleteRoutingPack(packId) }
+    }
+
+    fun openOfflineRoutingPacks() {
+        _uiState.update {
+            it.copy(
+                activePanel = NavPanel.PACKS,
+                preferredPacksTab = 1,
+                offlineRoutingMissingPackHint = null,
+            )
+        }
+    }
+
+    fun selectPacksTab(tabIndex: Int) {
+        _uiState.update { it.copy(preferredPacksTab = tabIndex.coerceIn(0, 1)) }
+    }
+
+    fun dismissOfflineRoutingMissingBanner() {
+        _uiState.update { it.copy(offlineRoutingMissingPackHint = null) }
+    }
+
+    fun retryCurrentRouteOnline() {
+        val state = _uiState.value
+        val dest = state.destination ?: lastRequestedDestination ?: return
+        val waypoints = if (state.destination != null) state.intermediateWaypoints else lastRequestedIntermediateWaypoints
+        val label = state.destinationLabel ?: lastRequestedLabel
+        calculateRouteTo(
+            destination = dest,
+            intermediateWaypoints = waypoints,
+            label = label,
+            autoStartDemo = state.isDemoDriving,
+            autoStartLiveNavi = state.isLiveDrivingActive,
+        )
+    }
+
     /**
      * Explicit Google-Maps-style Start button: accepts the planned route, closes preview panels,
      * enables turn-by-turn voice & banner guidance, and snaps to the 3D heading-up driving camera.
@@ -2242,6 +2350,8 @@ class NavigationController(
                 activeRoute = null,
                 alternativeRoutes = emptyList(),
                 plannedRouteSlots = emptyList(),
+                routingEngineSource = null,
+                offlineRoutingMissingPackHint = null,
                 allCorridorItems = emptyList(),
                 visibleCorridorItems = emptyList(),
                 selectedCorridorItem = null,

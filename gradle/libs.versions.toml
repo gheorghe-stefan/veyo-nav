@@ -1,6 +1,6 @@
 [versions]
 agp = "8.7.3"
-kotlin = "2.0.21"
+kotlin = "2.2.10"
 coroutines = "1.9.0"
 gson = "2.11.0"
 junit5 = "5.11.3"
@@ -10,6 +10,7 @@ androidxLifecycle = "2.8.7"
 androidxActivityCompose = "1.9.3"
 composeBom = "2025.04.01"
 maplibre = "11.13.5"
+valhallaMobile = "0.6.6"
 
 [libraries]
 kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "coroutines" }
@@ -32,6 +33,7 @@ androidx-compose-material3 = { module = "androidx.compose.material3:material3" }
 androidx-compose-material-icons = { module = "androidx.compose.material:material-icons-extended" }
 androidx-graphics-path = { module = "androidx.graphics:graphics-path", version = "1.0.1" }
 maplibre-android-sdk = { module = "org.maplibre.gl:android-sdk", version.ref = "maplibre" }
+valhalla-mobile = { module = "io.github.rallista:valhalla-mobile", version.ref = "valhallaMobile" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

@@ -22,16 +22,18 @@ object EuropeanRegionCatalog {
         RegionPack(
             id = "rhine-valley-home",
             name = "Rhine Valley & Vorarlberg (Home)",
-            subtitle = "St. Gallen, Appenzell, Bregenz, Lake Constance",
-            countryCodes = listOf("CH", "AT", "LI"),
+            subtitle = "Altstätten, St. Gallen, Bregenz, Lindau, Memmingen",
+            countryCodes = listOf("CH", "AT", "LI", "DE"),
             bounds = BoundingBox(
-                southWest = GeoPoint(47.18, 9.20),
-                northEast = GeoPoint(47.58, 9.85),
+                southWest = GeoPoint(47.15, 9.15),
+                northEast = GeoPoint(48.05, 10.35),
             ),
             estimatedSizeMb = 18L,
             minZoom = 6.0,
             maxZoom = 13.0,
             group = "DACH",
+            routingTarFileName = "rhine-valley-home-valhalla.tar",
+            routingEstimatedSizeMb = 28L,
         ),
         RegionPack(
             id = "dach-core",
@@ -46,6 +48,8 @@ object EuropeanRegionCatalog {
             minZoom = 4.0,
             maxZoom = 12.0,
             group = "DACH",
+            routingTarFileName = "dach-core-valhalla.tar",
+            routingEstimatedSizeMb = 380L,
         ),
         RegionPack(
             id = "germany-north-central",

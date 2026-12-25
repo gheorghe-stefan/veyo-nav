@@ -49,6 +49,7 @@ import androidx.compose.material.icons.filled.AirportShuttle
 import androidx.compose.material.icons.filled.Cabin
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DirectionsBoat
@@ -147,6 +148,7 @@ import com.veyo.nav.domain.model.ManeuverType
 import com.veyo.nav.domain.model.MapProviderId
 import com.veyo.nav.domain.model.MapThemeMode
 import com.veyo.nav.domain.model.PackDownloadState
+import com.veyo.nav.domain.model.RegionPackStatus
 import com.veyo.nav.domain.model.Poi
 import com.veyo.nav.domain.model.PoiCategory
 import com.veyo.nav.domain.model.PositionSource
@@ -803,7 +805,23 @@ private fun PortraitHudOverlay(
                 horizontalAlignment = Alignment.Start,
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OfflineReadyBadge(state.isOriginCoveredOffline)
+                    OfflineReadyBadge(
+                        mapReady = state.isOriginCoveredOffline,
+                        routingReady = state.isOriginRoutingCoveredOffline,
+                    )
+                    if (state.activeRoute != null && state.routingEngineSource == com.veyo.nav.domain.model.RoutingEngineSource.OFFLINE_VALHALLA) {
+                        OfflineRoutingWarningPill(
+                            onRetryOnline = controller::retryCurrentRouteOnline,
+                        )
+                    }
+                    state.offlineRoutingMissingPackHint?.let { hint ->
+                        OfflineNoPackCard(
+                            regionHint = hint,
+                            onDownloadPack = controller::openOfflineRoutingPacks,
+                            onRetryOnline = controller::retryCurrentRouteOnline,
+                            onDismiss = controller::dismissOfflineRoutingMissingBanner,
+                        )
+                    }
                     StatusBannerPill(state.statusBanner, controller::dismissBanner)
                 }
 
@@ -981,7 +999,23 @@ private fun LandscapeHudOverlay(
                         currentSpeedKmh = state.currentSpeedKmh,
                         speedLimitKmh = state.currentSpeedLimitKmh,
                     )
-                    OfflineReadyBadge(state.isOriginCoveredOffline)
+                    OfflineReadyBadge(
+                        mapReady = state.isOriginCoveredOffline,
+                        routingReady = state.isOriginRoutingCoveredOffline,
+                    )
+                }
+                if (state.activeRoute != null && state.routingEngineSource == com.veyo.nav.domain.model.RoutingEngineSource.OFFLINE_VALHALLA) {
+                    OfflineRoutingWarningPill(
+                        onRetryOnline = controller::retryCurrentRouteOnline,
+                    )
+                }
+                state.offlineRoutingMissingPackHint?.let { hint ->
+                    OfflineNoPackCard(
+                        regionHint = hint,
+                        onDownloadPack = controller::openOfflineRoutingPacks,
+                        onRetryOnline = controller::retryCurrentRouteOnline,
+                        onDismiss = controller::dismissOfflineRoutingMissingBanner,
+                    )
                 }
                 StatusBannerPill(state.statusBanner, controller::dismissBanner)
             }
@@ -1118,8 +1152,16 @@ private fun LandscapeHudOverlay(
 }
 
 @Composable
-private fun OfflineReadyBadge(visible: Boolean) {
-    if (!visible) return
+private fun OfflineReadyBadge(
+    mapReady: Boolean,
+    routingReady: Boolean,
+) {
+    if (!mapReady && !routingReady) return
+    val label = when {
+        mapReady && routingReady -> "Offline Ready (Map + Routing)"
+        mapReady -> "Offline Map Ready"
+        else -> "Offline Routing Ready"
+    }
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.94f),
@@ -1133,15 +1175,147 @@ private fun OfflineReadyBadge(visible: Boolean) {
         ) {
             Icon(
                 imageVector = Icons.Default.OfflinePin,
-                contentDescription = "Offline Ready",
+                contentDescription = label,
                 tint = MaterialTheme.colorScheme.onPrimaryContainer,
                 modifier = Modifier.size(14.dp),
             )
             Text(
-                text = "Offline Ready",
+                text = label,
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onPrimaryContainer,
             )
+        }
+    }
+}
+
+@Composable
+private fun OfflineRoutingWarningPill(
+    onRetryOnline: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = Color(0xFF92400E).copy(alpha = 0.95f),
+        contentColor = Color.White,
+        border = BorderStroke(1.dp, Color(0xFFF59E0B)),
+        shadowElevation = 3.dp,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Default.CloudOff,
+                contentDescription = "Offline routing",
+                tint = Color(0xFFFDE68A),
+                modifier = Modifier.size(16.dp),
+            )
+            Column(modifier = Modifier.widthIn(max = 200.dp)) {
+                Text(
+                    text = "Offline routing • No live traffic",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                )
+                Text(
+                    text = "Enable mobile data/Wi-Fi if unintended",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFFFDE68A),
+                )
+            }
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = Color(0xFFF59E0B),
+                contentColor = Color(0xFF1C1917),
+                modifier = Modifier.clickable(onClick = onRetryOnline),
+            ) {
+                Text(
+                    text = "Retry Online",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun OfflineNoPackCard(
+    regionHint: String,
+    onDownloadPack: () -> Unit,
+    onRetryOnline: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = Color(0xFF7F1D1D).copy(alpha = 0.96f),
+        contentColor = Color.White,
+        border = BorderStroke(1.dp, Color(0xFFF59E0B)),
+        shadowElevation = 4.dp,
+        modifier = Modifier.widthIn(max = 310.dp),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.CloudOff,
+                        contentDescription = null,
+                        tint = Color(0xFFFDE68A),
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = "Offline — No routing pack",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                    )
+                }
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "Dismiss",
+                    tint = Color(0xFFFECACA),
+                    modifier = Modifier
+                        .size(18.dp)
+                        .clickable(onClick = onDismiss),
+                )
+            }
+            Text(
+                text = "Turn on internet, or download the offline routing pack ($regionHint).",
+                style = MaterialTheme.typography.labelSmall,
+                color = Color(0xFFFECACA),
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = onDownloadPack,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFFF59E0B),
+                        contentColor = Color(0xFF1C1917),
+                    ),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                ) {
+                    Text("Download Pack", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                }
+                OutlinedButton(
+                    onClick = onRetryOnline,
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.7f)),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                ) {
+                    Text("Retry Online", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                }
+            }
         }
     }
 }
@@ -2776,6 +2950,60 @@ private fun OfflinePacksPanel(
     controller: NavigationController,
     freeStorageGb: Double,
 ) {
+    val activeTab = state.preferredPacksTab
+    val installedMapsCount = state.offlinePacks.count { it.state is PackDownloadState.Installed }
+    val installedRoutingCount = state.routingPacks.count { it.state is PackDownloadState.Installed }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = if (activeTab == 0) {
+                "Offline Maps ($installedMapsCount/${state.offlinePacks.size})"
+            } else {
+                "Offline Routing ($installedRoutingCount/${state.routingPacks.size})"
+            },
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Text(
+            text = String.format(Locale.US, "%.1f GB free", freeStorageGb),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.primary,
+            fontWeight = FontWeight.Bold,
+        )
+    }
+
+    Spacer(Modifier.height(8.dp))
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        VeyoChoicePill(
+            label = "Offline Maps ($installedMapsCount/${state.offlinePacks.size})",
+            selected = activeTab == 0,
+            onClick = { controller.selectPacksTab(0) },
+            compact = true,
+        )
+        VeyoChoicePill(
+            label = "Offline Routing ($installedRoutingCount/${state.routingPacks.size})",
+            selected = activeTab == 1,
+            onClick = { controller.selectPacksTab(1) },
+            compact = true,
+        )
+    }
+
+    if (activeTab == 1) {
+        Spacer(Modifier.height(8.dp))
+        OfflineRoutingPacksSection(
+            routingPacks = state.routingPacks,
+            onDownload = controller::downloadRoutingPack,
+            onPause = controller::pauseRoutingPack,
+            onResumeAll = controller::resumeAllPausedRoutingPacks,
+            onDelete = controller::deleteRoutingPack,
+        )
+        return
+    }
+
     val resumableCount = state.offlinePacks.count {
         it.state is PackDownloadState.Paused || it.state is PackDownloadState.Failed
     }
@@ -2789,25 +3017,6 @@ private fun OfflinePacksPanel(
         } else {
             state.offlinePacks.filter { it.pack.group == selectedGroup }
         }
-    }
-
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        val installedCount = state.offlinePacks.count { it.state is PackDownloadState.Installed }
-        Text(
-            text = "Offline Packs ($installedCount/${state.offlinePacks.size})",
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.SemiBold,
-        )
-        Text(
-            text = String.format(Locale.US, "%.1f GB free", freeStorageGb),
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.primary,
-            fontWeight = FontWeight.Bold,
-        )
     }
 
     if (resumableCount > 0) {
@@ -3028,6 +3237,232 @@ private fun OfflinePacksPanel(
                 }
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+        }
+    }
+}
+
+@Composable
+private fun OfflineRoutingPacksSection(
+    routingPacks: List<RegionPackStatus>,
+    onDownload: (String) -> Unit,
+    onPause: (String) -> Unit,
+    onResumeAll: () -> Unit,
+    onDelete: (String) -> Unit,
+) {
+    val resumableCount = routingPacks.count {
+        it.state is PackDownloadState.Paused || it.state is PackDownloadState.Failed
+    }
+    Text(
+        text = "On-device Valhalla routing packs for offline turn-by-turn navigation & rerouting (car & campervan).",
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    if (resumableCount > 0) {
+        Spacer(Modifier.height(8.dp))
+        Button(
+            onClick = onResumeAll,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = Color(0xFF059669),
+                contentColor = Color.White,
+            ),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Icon(
+                imageVector = Icons.Default.PlayArrow,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = "Resume Interrupted Routing Downloads ($resumableCount)",
+                fontWeight = FontWeight.Bold,
+            )
+        }
+    }
+    Spacer(Modifier.height(8.dp))
+    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        items(routingPacks, key = { "routing-${it.pack.id}" }) { status ->
+            val dl = status.state
+            val flags = status.pack.countryCodes.joinToString("") { countryFlagEmoji(it) }
+            val estMb = status.pack.routingEstimatedSizeMb ?: status.pack.estimatedSizeMb
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "$flags ${status.pack.name}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "${status.pack.subtitle} (~$estMb MB)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    when (dl) {
+                        is PackDownloadState.NotInstalled -> {
+                            Button(
+                                onClick = { onDownload(status.pack.id) },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Color(0xFF0284C7),
+                                    contentColor = Color.White,
+                                ),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            ) {
+                                Text("Get", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                        is PackDownloadState.Downloading -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(
+                                    text = "${dl.progressPercent}%",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFF0284C7),
+                                )
+                                IconButton(
+                                    onClick = { onPause(status.pack.id) },
+                                    modifier = Modifier.size(34.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Pause,
+                                        contentDescription = "Pause download",
+                                        tint = Color(0xFFF59E0B),
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { onDelete(status.pack.id) },
+                                    modifier = Modifier.size(34.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Delete,
+                                        contentDescription = "Cancel & delete routing pack",
+                                    )
+                                }
+                            }
+                        }
+                        is PackDownloadState.Paused -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Button(
+                                    onClick = { onDownload(status.pack.id) },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = Color(0xFF059669),
+                                        contentColor = Color.White,
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.PlayArrow,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(Modifier.width(2.dp))
+                                    Text("Resume ${dl.progressPercent}%", fontWeight = FontWeight.Bold)
+                                }
+                                IconButton(
+                                    onClick = { onDelete(status.pack.id) },
+                                    modifier = Modifier.size(34.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Delete,
+                                        contentDescription = "Delete partial routing pack",
+                                    )
+                                }
+                            }
+                        }
+                        is PackDownloadState.Installed -> {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = "✓ ${(dl.sizeBytes / (1024L * 1024L)).coerceAtLeast(1L)} MB",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFF059669),
+                                )
+                                IconButton(onClick = { onDelete(status.pack.id) }) {
+                                    Icon(Icons.Default.Delete, contentDescription = "Delete routing pack")
+                                }
+                            }
+                        }
+                        is PackDownloadState.Failed -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Button(
+                                    onClick = { onDownload(status.pack.id) },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = Color(0xFF059669),
+                                        contentColor = Color.White,
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Text("Resume", fontWeight = FontWeight.Bold)
+                                }
+                                IconButton(
+                                    onClick = { onDelete(status.pack.id) },
+                                    modifier = Modifier.size(34.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Delete,
+                                        contentDescription = "Delete routing pack",
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                when (dl) {
+                    is PackDownloadState.Downloading -> {
+                        Spacer(Modifier.height(4.dp))
+                        LinearProgressIndicator(
+                            progress = { dl.progressPercent / 100f },
+                            color = Color(0xFF0284C7),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    is PackDownloadState.Paused -> {
+                        Spacer(Modifier.height(4.dp))
+                        LinearProgressIndicator(
+                            progress = { dl.progressPercent / 100f },
+                            color = Color(0xFFF59E0B),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Text(
+                            text = "Paused at ${dl.progressPercent}% (partial file saved — tap Resume to continue)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFFF59E0B),
+                        )
+                    }
+                    is PackDownloadState.Failed -> {
+                        Text(
+                            text = dl.reason,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    else -> Unit
+                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+        }
+        item {
+            Text(
+                text = "More European routing packs will be added automatically as they are published.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 4.dp),
+            )
         }
     }
 }

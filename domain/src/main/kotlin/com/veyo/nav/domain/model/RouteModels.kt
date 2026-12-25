@@ -126,12 +126,31 @@ data class Route(
         }?.speedLimitKmh
 }
 
+enum class RoutingEngineSource {
+    ONLINE_VALHALLA,
+    OFFLINE_VALHALLA,
+    STUB_FALLBACK,
+}
+
+class OfflineRoutingUnavailableException(
+    val missingRegionHint: String?,
+    cause: Throwable? = null,
+) : RuntimeException(
+    if (missingRegionHint != null) {
+        "Offline and no routing pack installed covering $missingRegionHint"
+    } else {
+        "Offline and no routing pack installed for this route"
+    },
+    cause,
+)
+
 /**
  * Primary route plus up to 2 alternatives.
  */
 data class RouteResult(
     val primary: Route,
     val alternatives: List<Route> = emptyList(),
+    val source: RoutingEngineSource = RoutingEngineSource.ONLINE_VALHALLA,
 ) {
     init {
         require(alternatives.size <= RouteRequest.MAX_ALTERNATIVES) {

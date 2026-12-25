@@ -3,8 +3,6 @@ package com.veyo.nav.data.routing
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
-import com.veyo.nav.data.network.NetworkTrafficCategory
-import com.veyo.nav.data.network.NetworkTrafficTracker
 import com.veyo.nav.domain.model.CorridorItemType
 import com.veyo.nav.domain.model.CorridorTimelineItem
 import com.veyo.nav.domain.model.GeoPoint
@@ -17,6 +15,7 @@ import com.veyo.nav.domain.model.RouteOptimization
 import com.veyo.nav.domain.model.RouteRequest
 import com.veyo.nav.domain.model.RouteResult
 import com.veyo.nav.domain.model.RouteStep
+import com.veyo.nav.domain.model.RoutingEngineSource
 import com.veyo.nav.domain.model.SpeedLimitSegment
 import com.veyo.nav.domain.model.TollHandling
 import com.veyo.nav.domain.model.VehicleType
@@ -26,9 +25,6 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
-import java.io.OutputStreamWriter
-import java.net.HttpURLConnection
-import java.net.URL
 import kotlin.math.roundToLong
 
 /**
@@ -43,11 +39,25 @@ import kotlin.math.roundToLong
  *   while keeping allowed-country highways enabled.
  */
 class ValhallaOnlineRoutingEngine(
-    private val endpointUrl: String = DEFAULT_VALHALLA_ENDPOINT,
-    private val traceEndpointUrl: String = DEFAULT_VALHALLA_TRACE_ENDPOINT,
-    private val connectTimeoutMs: Int = 6_000,
-    private val readTimeoutMs: Int = 10_000,
+    private val transport: ValhallaTransport,
+    private val engineSource: RoutingEngineSource =
+        if (transport.isOffline) RoutingEngineSource.OFFLINE_VALHALLA else RoutingEngineSource.ONLINE_VALHALLA,
 ) : IRoutingEngine {
+
+    constructor(
+        endpointUrl: String = DEFAULT_VALHALLA_ENDPOINT,
+        traceEndpointUrl: String = DEFAULT_VALHALLA_TRACE_ENDPOINT,
+        connectTimeoutMs: Int = 6_000,
+        readTimeoutMs: Int = 10_000,
+    ) : this(
+        transport = HttpValhallaTransport(
+            endpointUrl = endpointUrl,
+            traceEndpointUrl = traceEndpointUrl,
+            connectTimeoutMs = connectTimeoutMs,
+            readTimeoutMs = readTimeoutMs,
+        ),
+        engineSource = RoutingEngineSource.ONLINE_VALHALLA,
+    )
 
     override suspend fun calculateRoutes(request: RouteRequest): RouteResult =
         withContext(Dispatchers.IO) {
@@ -62,9 +72,8 @@ class ValhallaOnlineRoutingEngine(
 
             // Pass 1: if any country vignette is explicitly ALLOW (e.g., CH ✓ / AT ✓) or mixed,
             // keep use_tolls & use_highways enabled so owned-vignette highways stay usable!
-            val firstResponseJson = postJson(
-                url = endpointUrl,
-                payload = buildRequestPayload(
+            val firstResponseJson = transport.route(
+                buildRequestPayload(
                     request = request,
                     forceAllowTollsForSelectiveAvoidance = hasMixedCountryPolicy,
                     excludeLocations = baseExclusions,
@@ -93,9 +102,8 @@ class ValhallaOnlineRoutingEngine(
                     }
 
                     val refinedJson = runCatching {
-                        postJson(
-                            url = endpointUrl,
-                            payload = buildRequestPayload(
+                        transport.route(
+                            buildRequestPayload(
                                 request = request,
                                 forceAllowTollsForSelectiveAvoidance = true,
                                 excludeLocations = finalExclusions,
@@ -139,7 +147,7 @@ class ValhallaOnlineRoutingEngine(
                     candidatePayloads.map { payload ->
                         async {
                             runCatching {
-                                val json = postJson(endpointUrl, payload)
+                                val json = transport.route(payload)
                                 val root = JsonParser.parseString(json).asJsonObject
                                 val trip = root.getAsJsonObject("trip") ?: return@runCatching null
                                 val parsed = parseTrip(
@@ -230,9 +238,10 @@ class ValhallaOnlineRoutingEngine(
                     alternatives = orderedAltPairs.mapIndexed { idx, (altRoute, _) ->
                         applyTraceEnrichment(altRoute, altEnrichments.getOrElse(idx) { TripTraceEnrichment() })
                     },
+                    source = engineSource,
                 )
             }
-            bestResult
+            bestResult.copy(source = engineSource)
         }
 
     internal fun routeComparator(optimization: RouteOptimization): Comparator<Route> =
@@ -420,7 +429,7 @@ class ValhallaOnlineRoutingEngine(
         return root.toString()
     }
 
-    private fun findForbiddenCountryTollPoints(
+    private suspend fun findForbiddenCountryTollPoints(
         routeJson: String,
         policy: JurisdictionPolicy,
         vehicleType: VehicleType,
@@ -458,7 +467,7 @@ class ValhallaOnlineRoutingEngine(
                 )
             }.toString()
 
-            val traceBody = postJson(traceEndpointUrl, tracePayload)
+            val traceBody = transport.traceAttributes(tracePayload)
             forbiddenPoints += extractForbiddenPointsForPolicy(
                 traceJson = traceBody,
                 decodedShape = decoded,
@@ -489,7 +498,7 @@ class ValhallaOnlineRoutingEngine(
         )
     }
 
-    private fun extractTraceEnrichmentForTrip(
+    private suspend fun extractTraceEnrichmentForTrip(
         trip: JsonObject,
         vehicleType: VehicleType,
     ): TripTraceEnrichment {
@@ -532,7 +541,7 @@ class ValhallaOnlineRoutingEngine(
                 )
             }.toString()
 
-            val traceBody = postJson(traceEndpointUrl, tracePayload)
+            val traceBody = transport.traceAttributes(tracePayload)
             items += parseDynamicCorridorFromTrace(
                 traceJson = traceBody,
                 decodedShape = decoded,
@@ -879,47 +888,6 @@ class ValhallaOnlineRoutingEngine(
         val step = (points.size - 1).toDouble() / (maxSamples - 1).toDouble()
         return (0 until maxSamples).map { i ->
             points[(i * step).roundToLong().toInt().coerceIn(0, points.lastIndex)]
-        }
-    }
-
-    private fun postJson(url: String, payload: String): String {
-        val connection = (URL(url).openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"
-            connectTimeout = connectTimeoutMs
-            readTimeout = readTimeoutMs
-            doOutput = true
-            setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            setRequestProperty("Accept", "application/json")
-            setRequestProperty("User-Agent", "VeyoNav/0.9.5")
-        }
-
-        return try {
-            val reqBytes = payload.toByteArray(Charsets.UTF_8).size.toLong()
-            OutputStreamWriter(connection.outputStream, Charsets.UTF_8).use { writer ->
-                writer.write(payload)
-                writer.flush()
-            }
-            val code = connection.responseCode
-            if (code !in 200..299) {
-                val err = connection.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
-                NetworkTrafficTracker.recordHttpExchange(
-                    category = NetworkTrafficCategory.OTHER,
-                    urlString = url,
-                    requestBodyBytes = reqBytes,
-                    responseBodyBytes = err.toByteArray(Charsets.UTF_8).size.toLong(),
-                )
-                throw IllegalStateException("Valhalla HTTP $code: ${err.take(200)}")
-            }
-            val body = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            NetworkTrafficTracker.recordHttpExchange(
-                category = NetworkTrafficCategory.OTHER,
-                urlString = url,
-                requestBodyBytes = reqBytes,
-                responseBodyBytes = body.toByteArray(Charsets.UTF_8).size.toLong(),
-            )
-            body
-        } finally {
-            connection.disconnect()
         }
     }
 

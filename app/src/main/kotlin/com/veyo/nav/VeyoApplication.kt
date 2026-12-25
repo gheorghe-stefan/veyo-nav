@@ -9,18 +9,20 @@ import com.veyo.nav.data.poi.HybridPoiRepository
 import com.veyo.nav.data.poi.TomTomReverseGeocoder
 import com.veyo.nav.data.poi.TomTomSearchPoiRepository
 import com.veyo.nav.data.positioning.SimulatedPositioningEngine
-import com.veyo.nav.data.routing.FallbackRoutingEngine
-import com.veyo.nav.data.routing.StubRoutingEngine
+import com.veyo.nav.data.routing.HybridValhallaRoutingEngine
 import com.veyo.nav.data.routing.ValhallaOnlineRoutingEngine
 import com.veyo.nav.data.session.AtomicFileSessionRepository
 import com.veyo.nav.data.traffic.TomTomTrafficProvider
 import com.veyo.nav.diagnostics.DriveTelemetryLogger
 import com.veyo.nav.domain.model.DeadReckoningKinematics
 import com.veyo.nav.domain.model.DeadReckoningStepResult
+import com.veyo.nav.domain.model.RoutingEngineSource
 import com.veyo.nav.guidance.VoiceGuidanceSpeaker
 import com.veyo.nav.nativecore.NativeCoreBridge
 import com.veyo.nav.packs.MapLibreOfflinePackManager
+import com.veyo.nav.packs.RoutingPackDownloadManager
 import com.veyo.nav.positioning.AndroidGnssPositioningEngine
+import com.veyo.nav.routing.ValhallaMobileTransport
 import com.veyo.nav.service.NavigationForegroundService
 import com.veyo.nav.state.NavigationController
 import kotlinx.coroutines.CoroutineScope
@@ -70,9 +72,33 @@ class VeyoApplication : Application() {
         }
 
         val sessionFile = File(filesDir, "veyo_session.properties")
-        val routingEngine = FallbackRoutingEngine(
-            primary = ValhallaOnlineRoutingEngine(),
-            fallback = StubRoutingEngine(),
+        var offlineTransportRef: ValhallaMobileTransport? = null
+        val routingPackManager = RoutingPackDownloadManager(
+            context = applicationContext,
+            onPacksChanged = { offlineTransportRef?.invalidateCache() },
+        )
+        val offlineTransport = ValhallaMobileTransport(
+            context = applicationContext,
+            resolveTarForWaypoints = { pts ->
+                routingPackManager.findBestInstalledPackId(pts)?.let { packId ->
+                    routingPackManager.getInstalledTarFile(packId)
+                }
+            },
+            resolveAnyInstalledTar = {
+                routingPackManager.getAnyInstalledTarFile()
+            },
+        )
+        offlineTransportRef = offlineTransport
+        val onlineEngine = ValhallaOnlineRoutingEngine()
+        val offlineEngine = ValhallaOnlineRoutingEngine(
+            transport = offlineTransport,
+            engineSource = RoutingEngineSource.OFFLINE_VALHALLA,
+        )
+        val routingEngine = HybridValhallaRoutingEngine(
+            onlineEngine = onlineEngine,
+            offlineEngine = offlineEngine,
+            isOfflinePackAvailable = { pts -> routingPackManager.isRouteCoveredOffline(pts) },
+            suggestPackName = { pts -> routingPackManager.findSuggestedPackName(pts) },
         )
         val tomTomKeyProvider: () -> String? = {
             if (::controller.isInitialized) {
@@ -94,6 +120,7 @@ class VeyoApplication : Application() {
             sessionRepository = AtomicFileSessionRepository(sessionFile),
             poiRepository = poiRepo,
             offlinePackManager = MapLibreOfflinePackManager(applicationContext),
+            routingPackManager = routingPackManager,
             livePositioningEngine = liveGnssEngine,
             elevationProvider = ValhallaElevationProvider(),
             weatherProvider = OpenMeteoWeatherProvider(),

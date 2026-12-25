@@ -1,0 +1,185 @@
+name: Build Valhalla Offline Routing Tiles
+
+on:
+  workflow_dispatch:
+    inputs:
+      pack:
+        description: "Which routing pack(s) to build"
+        required: true
+        type: choice
+        default: all
+        options:
+          - all
+          - rhine-valley-home
+          - dach-core
+  schedule:
+    # Monthly refresh on the 1st of each month at 03:00 UTC
+    - cron: "0 3 1 * *"
+
+permissions:
+  contents: write
+
+jobs:
+  build-routing-packs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      RELEASE_TAG: routing-tiles-v1
+      VALHALLA_IMAGE: ghcr.io/valhalla/valhalla:latest
+      PACK_INPUT: ${{ github.event.inputs.pack || 'all' }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y osmium-tool jq curl
+
+      - name: Pull Valhalla Docker image
+        run: docker pull "$VALHALLA_IMAGE"
+
+      - name: Download & merge Geofabrik OSM extracts
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/osm /tmp/out
+          URLS=(
+            "https://download.geofabrik.de/europe/switzerland-latest.osm.pbf"
+            "https://download.geofabrik.de/europe/austria-latest.osm.pbf"
+            "https://download.geofabrik.de/europe/liechtenstein-latest.osm.pbf"
+            "https://download.geofabrik.de/europe/germany/bayern-latest.osm.pbf"
+            "https://download.geofabrik.de/europe/germany/baden-wuerttemberg-latest.osm.pbf"
+          )
+          if [ "$PACK_INPUT" = "all" ] || [ "$PACK_INPUT" = "dach-core" ]; then
+            URLS+=(
+              "https://download.geofabrik.de/europe/italy/nord-est-latest.osm.pbf"
+              "https://download.geofabrik.de/europe/italy/nord-ovest-latest.osm.pbf"
+            )
+          fi
+
+          INPUTS=()
+          for url in "${URLS[@]}"; do
+            fname=$(basename "$url")
+            echo "Downloading $fname..."
+            curl -fSL --retry 3 -o "/tmp/osm/$fname" "$url"
+            INPUTS+=("/tmp/osm/$fname")
+          done
+
+          echo "Merging ${#INPUTS[@]} extracts..."
+          osmium merge "${INPUTS[@]}" -o /tmp/osm/merged.osm.pbf
+          rm -f "${INPUTS[@]}"
+          ls -lh /tmp/osm/merged.osm.pbf
+
+      - name: Build requested Valhalla routing packs
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/out/entries
+
+          build_pack() {
+            local PACK_ID="$1"
+            local BBOX="$2"
+            local TAR_NAME="${PACK_ID}-valhalla.tar"
+            local WORK="/tmp/work-${PACK_ID}"
+
+            echo "=== Building $PACK_ID ($BBOX) ==="
+            rm -rf "$WORK"
+            mkdir -p "$WORK/tiles"
+
+            osmium extract -b "$BBOX" --strategy=smart /tmp/osm/merged.osm.pbf -o "$WORK/${PACK_ID}.osm.pbf"
+            ls -lh "$WORK/${PACK_ID}.osm.pbf"
+
+            docker run --rm -v "$WORK:/data" "$VALHALLA_IMAGE" \
+              valhalla_build_config \
+              --mjolnir-tile-dir /data/tiles \
+              --mjolnir-tile-extract "/data/${TAR_NAME}" \
+              --mjolnir-timezone /data/tiles/timezones.sqlite \
+              --mjolnir-admin /data/tiles/admins.sqlite \
+              > "$WORK/valhalla.json"
+
+            # Build admin boundaries (needed for offline country borders & per-country vignettes)
+            docker run --rm -v "$WORK:/data" "$VALHALLA_IMAGE" \
+              valhalla_build_admins -c /data/valhalla.json "/data/${PACK_ID}.osm.pbf"
+
+            # Build routing tiles
+            docker run --rm -v "$WORK:/data" "$VALHALLA_IMAGE" \
+              valhalla_build_tiles -c /data/valhalla.json "/data/${PACK_ID}.osm.pbf"
+
+            # Package indexed tar extract
+            docker run --rm -v "$WORK:/data" "$VALHALLA_IMAGE" \
+              valhalla_build_extract -c /data/valhalla.json -v
+
+            # Smoke test: Altstaetten -> Bregenz route must succeed
+            docker run --rm -v "$WORK:/data" "$VALHALLA_IMAGE" \
+              valhalla_run_route -c /data/valhalla.json \
+              -j '{"locations":[{"lat":47.377,"lon":9.546},{"lat":47.503,"lon":9.747}],"costing":"auto"}' \
+              | grep -q '"status":0'
+
+            cp "$WORK/${TAR_NAME}" "/tmp/out/${TAR_NAME}"
+            local SIZE_BYTES
+            SIZE_BYTES=$(stat -c%s "/tmp/out/${TAR_NAME}")
+            local SHA256
+            SHA256=$(sha256sum "/tmp/out/${TAR_NAME}" | awk '{print $1}')
+            local UPDATED_AT
+            UPDATED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+            jq -n \
+              --arg packId "$PACK_ID" \
+              --arg fileName "$TAR_NAME" \
+              --argjson sizeBytes "$SIZE_BYTES" \
+              --arg sha256 "$SHA256" \
+              --arg bounds "$BBOX" \
+              --arg updatedAt "$UPDATED_AT" \
+              '{packId: $packId, fileName: $fileName, sizeBytes: $sizeBytes, sha256: $sha256, bounds: $bounds, updatedAt: $updatedAt}' \
+              > "/tmp/out/entries/${PACK_ID}.json"
+
+            echo "Built ${TAR_NAME}: ${SIZE_BYTES} bytes, sha256=${SHA256}"
+            rm -rf "$WORK"
+          }
+
+          if [ "$PACK_INPUT" = "all" ] || [ "$PACK_INPUT" = "rhine-valley-home" ]; then
+            build_pack "rhine-valley-home" "9.15,47.15,10.35,48.05"
+          fi
+          if [ "$PACK_INPUT" = "all" ] || [ "$PACK_INPUT" = "dach-core" ]; then
+            build_pack "dach-core" "5.95,45.80,14.50,49.00"
+          fi
+
+          rm -f /tmp/osm/merged.osm.pbf
+
+      - name: Generate merged manifest.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          EXISTING="/tmp/existing-manifest.json"
+          if gh release download "$RELEASE_TAG" -p "manifest.json" -O "$EXISTING" 2>/dev/null; then
+            echo "Loaded existing manifest.json from $RELEASE_TAG"
+          else
+            echo '{"packs":[]}' > "$EXISTING"
+          fi
+
+          NEW_ENTRIES=$(jq -s '.' /tmp/out/entries/*.json)
+          UPDATED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          jq -n \
+            --argjson existing "$(jq '.packs // []' "$EXISTING")" \
+            --argjson fresh "$NEW_ENTRIES" \
+            --arg updatedAt "$UPDATED_AT" \
+            '
+            (($existing + $fresh) | map({(.packId): .}) | add | values) as $merged
+            | { updatedAt: $updatedAt, packs: ([$existing[], $fresh[]] | group_by(.packId) | map(last)) }
+            ' > /tmp/out/manifest.json
+
+          cat /tmp/out/manifest.json
+          rm -rf /tmp/out/entries "$EXISTING"
+
+      - name: Publish to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" \
+              --title "Veyo Offline Routing Tiles (v1)" \
+              --notes "Automated Valhalla offline routing tile packs (.tar) built from Geofabrik OSM extracts."
+          fi
+          gh release upload "$RELEASE_TAG" /tmp/out/* --clobber

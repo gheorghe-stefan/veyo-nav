@@ -13,11 +13,18 @@ data class RegionPack(
     val minZoom: Double = 4.0,
     val maxZoom: Double = 13.0,
     val group: String = "Europe",
+    val routingTarFileName: String? = null,
+    val routingEstimatedSizeMb: Long? = null,
 ) {
     init {
         require(id.isNotBlank()) { "RegionPack id must not be blank" }
         require(name.isNotBlank()) { "RegionPack name must not be blank" }
         require(estimatedSizeMb > 0L) { "estimatedSizeMb must be positive, was $estimatedSizeMb" }
+        if (routingEstimatedSizeMb != null) {
+            require(routingEstimatedSizeMb > 0L) {
+                "routingEstimatedSizeMb must be positive when specified, was $routingEstimatedSizeMb"
+            }
+        }
         require(minZoom >= 0.0 && maxZoom >= minZoom) {
             "Invalid zoom range [$minZoom, $maxZoom]"
         }
