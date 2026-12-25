@@ -40,6 +40,8 @@ data class Poi(
     val category: PoiCategory,
     val centroid: GeoPoint,
     val accessPoints: List<AccessPoint> = emptyList(),
+    val address: String? = null,
+    val description: String? = null,
 ) {
     init {
         require(id.isNotBlank()) { "Poi id must not be blank" }

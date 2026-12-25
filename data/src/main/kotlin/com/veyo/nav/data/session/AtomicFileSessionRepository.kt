@@ -1,5 +1,6 @@
 package com.veyo.nav.data.session
 
+import com.veyo.nav.domain.model.CorridorItemType
 import com.veyo.nav.domain.model.CorridorProximityPreset
 import com.veyo.nav.domain.model.FerryPreference
 import com.veyo.nav.domain.model.GeoPoint
@@ -101,6 +102,14 @@ class AtomicFileSessionRepository(
         setProperty("vehicle.weight", s.vehicleProfile.weightKg.toString())
         s.vehicleProfile.maxSpeedKmh?.let { setProperty("vehicle.maxSpeed", it.toString()) }
         setProperty("vehicle.ferry", s.vehicleProfile.ferryPreference.name)
+        setProperty("vehicle.name", s.vehicleProfile.displayName)
+        setProperty("vehicle.color", s.vehicleProfile.vehicleColor)
+        setProperty("vehicle.plate", s.vehicleProfile.licensePlate)
+
+        val resolvedCar = (s.carProfile ?: if (s.vehicleProfile.type == VehicleType.CAR) s.vehicleProfile else VehicleProfile.defaultCar())
+        val resolvedCamper = (s.camperProfile ?: if (s.vehicleProfile.type == VehicleType.CAMPER) s.vehicleProfile else VehicleProfile.defaultCamper())
+        encodeProfile(this, "profile.car", resolvedCar)
+        encodeProfile(this, "profile.camper", resolvedCamper)
 
         setProperty("map.theme", s.mapTheme.name)
         setProperty("map.provider", s.preferredProvider.name)
@@ -116,6 +125,9 @@ class AtomicFileSessionRepository(
         setProperty("corridor.proximity", s.corridorProximity.name)
         setProperty("voice.mode", s.voiceGuidanceMode.name)
         setProperty("map.panPois", s.panPoiCategories.joinToString(",") { it.name })
+        setProperty("corridor.enabledTypes", s.enabledCorridorTypes.joinToString(",") { it.name })
+        setProperty("map.terrainHillshade", s.terrainHillshadeEnabled.toString())
+        setProperty("camera.autoZoom", s.autoZoomEnabled.toString())
         setProperty("route.optimization", s.routeOptimization.name)
         setProperty("navi.liveActive", s.isLiveNavigationActive.toString())
 
@@ -160,17 +172,50 @@ class AtomicFileSessionRepository(
             null
         }
 
-        val vehicle = VehicleProfile(
-            type = VehicleType.valueOf(p.getProperty("vehicle.type", VehicleType.CAR.name)),
-            heightMeters = p.getProperty("vehicle.height", "1.5").toDouble(),
-            widthMeters = p.getProperty("vehicle.width", "1.85").toDouble(),
-            lengthMeters = p.getProperty("vehicle.length", "4.5").toDouble(),
-            weightKg = p.getProperty("vehicle.weight", "1800.0").toDouble(),
+        val countryCount = p.getProperty("policy.countryCount", "0").toInt()
+        val legacyCountryOverrides = buildMap {
+            for (i in 0 until countryCount) {
+                val code = p.getProperty("policy.country.$i.code") ?: continue
+                val handlingStr = p.getProperty("policy.country.$i.handling") ?: continue
+                runCatching { TollHandling.valueOf(handlingStr) }.getOrNull()?.let {
+                    put(code.uppercase(), it)
+                }
+            }
+        }
+
+        val activeType = VehicleType.valueOf(p.getProperty("vehicle.type", VehicleType.CAR.name))
+        val legacyActiveProfile = VehicleProfile(
+            type = activeType,
+            heightMeters = p.getProperty("vehicle.height", if (activeType == VehicleType.CAMPER) "2.5" else "1.5").toDouble(),
+            widthMeters = p.getProperty("vehicle.width", if (activeType == VehicleType.CAMPER) "2.05" else "1.85").toDouble(),
+            lengthMeters = p.getProperty("vehicle.length", if (activeType == VehicleType.CAMPER) "6.2" else "4.5").toDouble(),
+            weightKg = p.getProperty("vehicle.weight", if (activeType == VehicleType.CAMPER) "3500.0" else "1800.0").toDouble(),
             maxSpeedKmh = p.getProperty("vehicle.maxSpeed")?.toIntOrNull(),
             ferryPreference = FerryPreference.valueOf(
                 p.getProperty("vehicle.ferry", FerryPreference.ALLOW.name),
             ),
+            displayName = p.getProperty("vehicle.name", ""),
+            vehicleColor = p.getProperty("vehicle.color", ""),
+            licensePlate = p.getProperty("vehicle.plate", ""),
+            countryTollOverrides = legacyCountryOverrides,
         )
+
+        val decodedCar = if (p.containsKey("profile.car.height")) {
+            decodeProfile(p, "profile.car", VehicleProfile.defaultCar())
+        } else if (activeType == VehicleType.CAR) {
+            legacyActiveProfile
+        } else {
+            VehicleProfile.defaultCar()
+        }
+        val decodedCamper = if (p.containsKey("profile.camper.height")) {
+            decodeProfile(p, "profile.camper", VehicleProfile.defaultCamper())
+        } else if (activeType == VehicleType.CAMPER) {
+            legacyActiveProfile
+        } else {
+            VehicleProfile.defaultCamper()
+        }
+        val vehicle = if (activeType == VehicleType.CAMPER) decodedCamper else decodedCar
+        val effectiveCountryOverrides = vehicle.countryTollOverrides.ifEmpty { legacyCountryOverrides }
 
         val route = if (p.containsKey("route.id")) {
             val geomCount = p.getProperty("route.geom.count", "0").toInt()
@@ -211,17 +256,6 @@ class AtomicFileSessionRepository(
             )
         }
 
-        val countryCount = p.getProperty("policy.countryCount", "0").toInt()
-        val countryOverrides = buildMap {
-            for (i in 0 until countryCount) {
-                val code = p.getProperty("policy.country.$i.code") ?: continue
-                val handlingStr = p.getProperty("policy.country.$i.handling") ?: continue
-                runCatching { TollHandling.valueOf(handlingStr) }.getOrNull()?.let {
-                    put(code.uppercase(), it)
-                }
-            }
-        }
-
         val panPoisRaw = p.getProperty("map.panPois")
         val panPoiCategories = if (panPoisRaw == null) {
             setOf(PoiCategory.CAMPING, PoiCategory.PARKING, PoiCategory.FUEL, PoiCategory.REST_AREA)
@@ -232,12 +266,36 @@ class AtomicFileSessionRepository(
                 .toSet()
         }
 
+        val corridorTypesRaw = p.getProperty("corridor.enabledTypes")
+        val enabledCorridorTypes = if (corridorTypesRaw == null) {
+            CorridorItemType.entries.toSet()
+        } else {
+            corridorTypesRaw.split(",")
+                .filter { it.isNotBlank() }
+                .mapNotNull { runCatching { CorridorItemType.valueOf(it) }.getOrNull() }
+                .toSet()
+        }
+
         return NavigationSessionSnapshot(
             origin = origin,
             destination = destination,
             intermediateWaypoints = intermediateWaypoints,
             activeRoute = route,
-            vehicleProfile = vehicle,
+            vehicleProfile = vehicle.copy(countryTollOverrides = effectiveCountryOverrides),
+            carProfile = decodedCar.let {
+                if (activeType == VehicleType.CAR && it.countryTollOverrides.isEmpty()) {
+                    it.copy(countryTollOverrides = effectiveCountryOverrides)
+                } else {
+                    it
+                }
+            },
+            camperProfile = decodedCamper.let {
+                if (activeType == VehicleType.CAMPER && it.countryTollOverrides.isEmpty()) {
+                    it.copy(countryTollOverrides = effectiveCountryOverrides)
+                } else {
+                    it
+                }
+            },
             mapTheme = MapThemeMode.valueOf(p.getProperty("map.theme", MapThemeMode.AUTO.name)),
             preferredProvider = MapProviderId.valueOf(
                 p.getProperty("map.provider", MapProviderId.MAPTILER.name),
@@ -247,8 +305,8 @@ class AtomicFileSessionRepository(
             tollHandling = TollHandling.valueOf(
                 p.getProperty("policy.tollHandling", TollHandling.WARN.name),
             ),
-            countryTollOverrides = countryOverrides,
-            corridorLookaheadMeters = p.getProperty("corridor.lookaheadMeters", "100000.0").toDouble(),
+            countryTollOverrides = effectiveCountryOverrides,
+            corridorLookaheadMeters = p.getProperty("corridor.lookaheadMeters", "25000.0").toDouble(),
             corridorProximity = runCatching {
                 CorridorProximityPreset.valueOf(
                     p.getProperty("corridor.proximity", CorridorProximityPreset.TIGHT.name),
@@ -260,6 +318,9 @@ class AtomicFileSessionRepository(
                 )
             }.getOrDefault(VoiceGuidanceMode.FULL),
             panPoiCategories = panPoiCategories,
+            enabledCorridorTypes = enabledCorridorTypes,
+            terrainHillshadeEnabled = p.getProperty("map.terrainHillshade", "true").toBoolean(),
+            autoZoomEnabled = p.getProperty("camera.autoZoom", "true").toBoolean(),
             routeOptimization = runCatching {
                 RouteOptimization.valueOf(
                     p.getProperty("route.optimization", RouteOptimization.FASTEST.name),
@@ -270,6 +331,55 @@ class AtomicFileSessionRepository(
             demoProgressMeters = p.getProperty("demo.progress", "0.0").toDouble(),
             demoSpeedMultiplier = p.getProperty("demo.multiplier", "1.0").toDouble(),
             savedAtEpochMs = p.getProperty("savedAt", "0").toLong(),
+        )
+    }
+
+    private fun encodeProfile(props: Properties, prefix: String, profile: VehicleProfile) {
+        props.setProperty("$prefix.height", profile.heightMeters.toString())
+        props.setProperty("$prefix.width", profile.widthMeters.toString())
+        props.setProperty("$prefix.length", profile.lengthMeters.toString())
+        props.setProperty("$prefix.weight", profile.weightKg.toString())
+        profile.maxSpeedKmh?.let { props.setProperty("$prefix.maxSpeed", it.toString()) }
+        props.setProperty("$prefix.ferry", profile.ferryPreference.name)
+        props.setProperty("$prefix.name", profile.displayName)
+        props.setProperty("$prefix.color", profile.vehicleColor)
+        props.setProperty("$prefix.plate", profile.licensePlate)
+        props.setProperty("$prefix.countryCount", profile.countryTollOverrides.size.toString())
+        profile.countryTollOverrides.entries.forEachIndexed { idx, (code, handling) ->
+            props.setProperty("$prefix.country.$idx.code", code)
+            props.setProperty("$prefix.country.$idx.handling", handling.name)
+        }
+    }
+
+    private fun decodeProfile(
+        p: Properties,
+        prefix: String,
+        fallback: VehicleProfile,
+    ): VehicleProfile {
+        val count = p.getProperty("$prefix.countryCount", "0").toInt()
+        val overrides = buildMap {
+            for (i in 0 until count) {
+                val code = p.getProperty("$prefix.country.$i.code") ?: continue
+                val handlingStr = p.getProperty("$prefix.country.$i.handling") ?: continue
+                runCatching { TollHandling.valueOf(handlingStr) }.getOrNull()?.let {
+                    put(code.uppercase(), it)
+                }
+            }
+        }
+        return VehicleProfile(
+            type = fallback.type,
+            heightMeters = p.getProperty("$prefix.height", fallback.heightMeters.toString()).toDouble(),
+            widthMeters = p.getProperty("$prefix.width", fallback.widthMeters.toString()).toDouble(),
+            lengthMeters = p.getProperty("$prefix.length", fallback.lengthMeters.toString()).toDouble(),
+            weightKg = p.getProperty("$prefix.weight", fallback.weightKg.toString()).toDouble(),
+            maxSpeedKmh = p.getProperty("$prefix.maxSpeed")?.toIntOrNull() ?: fallback.maxSpeedKmh,
+            ferryPreference = runCatching {
+                FerryPreference.valueOf(p.getProperty("$prefix.ferry", fallback.ferryPreference.name))
+            }.getOrDefault(fallback.ferryPreference),
+            displayName = p.getProperty("$prefix.name", ""),
+            vehicleColor = p.getProperty("$prefix.color", ""),
+            licensePlate = p.getProperty("$prefix.plate", ""),
+            countryTollOverrides = overrides,
         )
     }
 }

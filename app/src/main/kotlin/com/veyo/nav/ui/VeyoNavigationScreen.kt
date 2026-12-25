@@ -42,6 +42,7 @@ import androidx.compose.material.icons.automirrored.filled.VolumeMute
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AirportShuttle
+import androidx.compose.material.icons.filled.Cabin
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.DarkMode
@@ -49,19 +50,23 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DirectionsBoat
 import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.EuroSymbol
+import androidx.compose.material.icons.filled.EvStation
 import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.LocalGasStation
 import androidx.compose.material.icons.filled.LocalParking
+import androidx.compose.material.icons.filled.LocationCity
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.OfflinePin
+import androidx.compose.material.icons.filled.Park
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.RemoveRoad
+import androidx.compose.material.icons.filled.Restaurant
 import androidx.compose.material.icons.filled.RoundaboutRight
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
@@ -107,6 +112,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
@@ -125,6 +131,7 @@ import com.veyo.nav.domain.model.ManeuverType
 import com.veyo.nav.domain.model.MapProviderId
 import com.veyo.nav.domain.model.MapThemeMode
 import com.veyo.nav.domain.model.PackDownloadState
+import com.veyo.nav.domain.model.Poi
 import com.veyo.nav.domain.model.PoiCategory
 import com.veyo.nav.domain.model.PositionSource
 import com.veyo.nav.domain.model.Route
@@ -157,6 +164,7 @@ fun VeyoNavigationScreen(
     val state by controller.uiState.collectAsState()
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     var showClearRouteConfirm by remember(state.activeRoute != null) { mutableStateOf(false) }
+    var showReplaceRouteConfirm by remember(state.pendingMapTap) { mutableStateOf(false) }
     var isBottomBarMinimized by remember { mutableStateOf(false) }
     val hasModalPanel = !isInPipMode && state.activePanel != NavPanel.NONE
 
@@ -166,7 +174,9 @@ fun VeyoNavigationScreen(
         }
     }
 
-    val isSettingsModal = state.activePanel == NavPanel.SETTINGS || state.activePanel == NavPanel.VEHICLE
+    val isSettingsModal = state.activePanel == NavPanel.SETTINGS ||
+        state.activePanel == NavPanel.VEHICLE ||
+        state.activePanel == NavPanel.PLANNING_CRITERIA
     BackHandler(enabled = hasModalPanel && !isSettingsModal) {
         controller.closeActivePanel()
     }
@@ -234,6 +244,13 @@ fun VeyoNavigationScreen(
                         }
                     },
                     onRequestClearRoute = { showClearRouteConfirm = true },
+                    onRequestRouteToPendingTap = {
+                        if (state.activeRoute != null) {
+                            showReplaceRouteConfirm = true
+                        } else {
+                            controller.routeToPendingTap()
+                        }
+                    },
                 )
             } else {
                 PortraitHudOverlay(
@@ -247,6 +264,13 @@ fun VeyoNavigationScreen(
                         }
                     },
                     onRequestClearRoute = { showClearRouteConfirm = true },
+                    onRequestRouteToPendingTap = {
+                        if (state.activeRoute != null) {
+                            showReplaceRouteConfirm = true
+                        } else {
+                            controller.routeToPendingTap()
+                        }
+                    },
                 )
             }
         }
@@ -273,6 +297,7 @@ fun VeyoNavigationScreen(
                     powerSnapshot = powerSnapshot,
                     onDumpThreads = onDumpThreads,
                     onResetNetworkCounters = onResetNetworkCounters,
+                    onRequestClearRoute = { showClearRouteConfirm = true },
                     onClose = controller::closeActivePanel,
                 )
             }
@@ -314,6 +339,53 @@ fun VeyoNavigationScreen(
                 },
                 dismissButton = {
                     TextButton(onClick = { showClearRouteConfirm = false }) {
+                        Text("Cancel")
+                    }
+                },
+            )
+        }
+
+        if (showReplaceRouteConfirm && state.activeRoute != null && state.pendingMapTap != null) {
+            val targetName = state.pendingMapTapLabel ?: "this location"
+            AlertDialog(
+                onDismissRequest = { showReplaceRouteConfirm = false },
+                title = {
+                    Text(
+                        text = "Replace existing route?",
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                },
+                text = {
+                    Text(
+                        text = "Replace your current route with a new route to $targetName, or add it as a stop?",
+                    )
+                },
+                confirmButton = {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                showReplaceRouteConfirm = false
+                                controller.addPendingTapAsWaypoint()
+                            },
+                        ) {
+                            Text("Add stop")
+                        }
+                        Button(
+                            onClick = {
+                                showReplaceRouteConfirm = false
+                                controller.routeToPendingTap()
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFF0284C7),
+                                contentColor = Color.White,
+                            ),
+                        ) {
+                            Text("Replace")
+                        }
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showReplaceRouteConfirm = false }) {
                         Text("Cancel")
                     }
                 },
@@ -461,6 +533,7 @@ private fun PortraitHudOverlay(
     isBottomBarMinimized: Boolean,
     onToggleMinimizeBottomBar: () -> Unit,
     onRequestClearRoute: () -> Unit,
+    onRequestRouteToPendingTap: () -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -550,6 +623,7 @@ private fun PortraitHudOverlay(
                     scrollOffsetMeters = state.corridorScrollOffsetMeters,
                     adaptiveHorizonMeters = state.corridorAdaptiveHorizonMeters,
                     totalRouteLengthMeters = state.activeRoute.totalDistanceMeters,
+                    reachesDestination = state.corridorReachesDestination,
                     selectedItemId = state.selectedCorridorItem?.id,
                     onItemClick = { controller.focusOnCorridorItem(it, openedFromOverview = false) },
                     onScrollDeltaMeters = controller::scrollCorridorBy,
@@ -591,7 +665,9 @@ private fun PortraitHudOverlay(
                     hasActiveRoute = state.activeRoute != null,
                     tappedPoint = tapped,
                     tappedLabel = state.pendingMapTapLabel,
-                    onRouteHere = controller::routeToPendingTap,
+                    tappedPoi = state.pendingMapTapPoi,
+                    distanceFromVehicleMeters = RouteGeometry.distanceMeters(state.vehiclePosition, tapped),
+                    onRouteHere = onRequestRouteToPendingTap,
                     onSetAsStart = controller::setPendingTapAsStart,
                     onAddStop = controller::addPendingTapAsWaypoint,
                     onExtendDestination = controller::extendRouteToPendingTap,
@@ -602,7 +678,12 @@ private fun PortraitHudOverlay(
             if (isBottomBarMinimized) {
                 MinimizedControlsPill(
                     state = state,
-                    onExpand = onToggleMinimizeBottomBar,
+                    onExpand = {
+                        if (state.activeRoute != null) {
+                            controller.centerEntireRoute()
+                        }
+                        onToggleMinimizeBottomBar()
+                    },
                     modifier = Modifier.align(Alignment.End),
                 )
             } else {
@@ -618,6 +699,9 @@ private fun PortraitHudOverlay(
                         onToggleOffRoute = controller::toggleOffRouteDrift,
                         onSimulateTraffic = controller::simulateTrafficAhead,
                         onBlockRoad = controller::blockRoadAhead,
+                        onMaximizeRoute = { controller.togglePanel(NavPanel.ROUTE) },
+                        onMinimizeBar = onToggleMinimizeBottomBar,
+                        onCenterRoute = controller::centerEntireRoute,
                         onClearRoute = onRequestClearRoute,
                     )
                 } else if (state.activePanel == NavPanel.NONE) {
@@ -645,6 +729,7 @@ private fun LandscapeHudOverlay(
     isBottomBarMinimized: Boolean,
     onToggleMinimizeBottomBar: () -> Unit,
     onRequestClearRoute: () -> Unit,
+    onRequestRouteToPendingTap: () -> Unit,
 ) {
     // Strictly partitioned 3-column Row: Left driving HUD | Right HUD dock | Rightmost full-height Route Bar.
     // Zero overlapping controls are possible across any screen size or panel state.
@@ -701,32 +786,9 @@ private fun LandscapeHudOverlay(
                 StatusBannerPill(state.statusBanner, controller::dismissBanner)
             }
 
-            if (!state.isCameraFollowing) {
-                RecenterPill(onClick = controller::requestCenterOnVehicle)
-            }
-        }
-
-        // Column 2: Right-side HUD dock (Top Quick Buttons | Middle Flexible Panel | Bottom Route & Icon Bars)
-        Column(
-            modifier = Modifier
-                .fillMaxHeight()
-                .width(268.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-            horizontalAlignment = Alignment.End,
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
-            ) {
-                QuickMapActionButtons(state, controller)
-            }
-
-            // Flexible middle slot guarantees panels/cards never overlap top Quick Buttons or bottom bars
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                contentAlignment = Alignment.BottomEnd,
+            Column(
+                modifier = Modifier.widthIn(max = 330.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 val selectedIncident = state.selectedMapIncident
                 val selectedCorridor = state.selectedCorridorItem
@@ -753,46 +815,84 @@ private fun LandscapeHudOverlay(
                         hasActiveRoute = state.activeRoute != null,
                         tappedPoint = tapped,
                         tappedLabel = state.pendingMapTapLabel,
-                        onRouteHere = controller::routeToPendingTap,
+                        tappedPoi = state.pendingMapTapPoi,
+                        distanceFromVehicleMeters = RouteGeometry.distanceMeters(state.vehiclePosition, tapped),
+                        onRouteHere = onRequestRouteToPendingTap,
                         onSetAsStart = controller::setPendingTapAsStart,
                         onAddStop = controller::addPendingTapAsWaypoint,
                         onExtendDestination = controller::extendRouteToPendingTap,
                         onDismiss = controller::dismissMapTapMenu,
                     )
-                } else if (!isBottomBarMinimized && state.activeRoute == null) {
-                    TapHintPill(isRouting = state.isRouting)
+                }
+                if (!state.isCameraFollowing) {
+                    RecenterPill(onClick = controller::requestCenterOnVehicle)
                 }
             }
+        }
 
-            if (isBottomBarMinimized) {
-                MinimizedControlsPill(
-                    state = state,
-                    onExpand = onToggleMinimizeBottomBar,
-                )
-            } else {
-                if (state.activeRoute != null) {
-                    DemoDriveBar(
-                        state = state,
-                        onStartNavigation = controller::startLiveNavigation,
-                        onStopNavigation = controller::stopLiveNavigation,
-                        onTogglePlay = controller::toggleDemoDrive,
-                        onCycleMultiplier = controller::cycleDemoSpeedMultiplier,
-                        onSelectAlternative = controller::selectAlternativeRoute,
-                        onToggleTunnel = controller::toggleTunnelDropout,
-                        onToggleOffRoute = controller::toggleOffRouteDrift,
-                        onSimulateTraffic = controller::simulateTrafficAhead,
-                        onBlockRoad = controller::blockRoadAhead,
-                        onClearRoute = onRequestClearRoute,
-                    )
+        // Column 2: Right-side HUD dock (Top Quick Buttons | Clean Bottom Route & Icon Bars)
+        Column(
+            modifier = Modifier
+                .fillMaxHeight()
+                .width(288.dp),
+            verticalArrangement = Arrangement.SpaceBetween,
+            horizontalAlignment = Alignment.End,
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+            ) {
+                QuickMapActionButtons(state, controller)
+            }
+
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalAlignment = Alignment.End,
+            ) {
+                if (!isBottomBarMinimized && state.activeRoute == null && state.pendingMapTap == null) {
+                    TapHintPill(isRouting = state.isRouting)
                 }
 
-                MinimalIconBar(
-                    activePanel = state.activePanel,
-                    vehicleType = state.vehicleProfile.type,
-                    onSelect = controller::togglePanel,
-                    onMinimize = onToggleMinimizeBottomBar,
-                    compact = true,
-                )
+                if (isBottomBarMinimized) {
+                    MinimizedControlsPill(
+                        state = state,
+                        onExpand = {
+                            if (state.activeRoute != null) {
+                                controller.centerEntireRoute()
+                            }
+                            onToggleMinimizeBottomBar()
+                        },
+                    )
+                } else {
+                    if (state.activeRoute != null) {
+                        DemoDriveBar(
+                            state = state,
+                            onStartNavigation = controller::startLiveNavigation,
+                            onStopNavigation = controller::stopLiveNavigation,
+                            onTogglePlay = controller::toggleDemoDrive,
+                            onCycleMultiplier = controller::cycleDemoSpeedMultiplier,
+                            onSelectAlternative = controller::selectAlternativeRoute,
+                            onToggleTunnel = controller::toggleTunnelDropout,
+                            onToggleOffRoute = controller::toggleOffRouteDrift,
+                            onSimulateTraffic = controller::simulateTrafficAhead,
+                            onBlockRoad = controller::blockRoadAhead,
+                            onMaximizeRoute = { controller.togglePanel(NavPanel.ROUTE) },
+                            onMinimizeBar = onToggleMinimizeBottomBar,
+                            onCenterRoute = controller::centerEntireRoute,
+                            onClearRoute = onRequestClearRoute,
+                            compactLandscape = true,
+                        )
+                    }
+
+                    MinimalIconBar(
+                        activePanel = state.activePanel,
+                        vehicleType = state.vehicleProfile.type,
+                        onSelect = controller::togglePanel,
+                        onMinimize = onToggleMinimizeBottomBar,
+                        compact = true,
+                    )
+                }
             }
         }
 
@@ -804,6 +904,7 @@ private fun LandscapeHudOverlay(
                 scrollOffsetMeters = state.corridorScrollOffsetMeters,
                 adaptiveHorizonMeters = state.corridorAdaptiveHorizonMeters,
                 totalRouteLengthMeters = state.activeRoute.totalDistanceMeters,
+                reachesDestination = state.corridorReachesDestination,
                 selectedItemId = state.selectedCorridorItem?.id,
                 onItemClick = { controller.focusOnCorridorItem(it, openedFromOverview = false) },
                 onScrollDeltaMeters = controller::scrollCorridorBy,
@@ -1173,7 +1274,11 @@ private fun DemoDriveBar(
     onToggleOffRoute: () -> Unit,
     onSimulateTraffic: () -> Unit,
     onBlockRoad: () -> Unit,
+    onMaximizeRoute: () -> Unit,
+    onMinimizeBar: () -> Unit,
+    onCenterRoute: () -> Unit,
     onClearRoute: () -> Unit,
+    compactLandscape: Boolean = false,
 ) {
     val activeRoute = state.activeRoute ?: return
     val remainingDurationSec = if (activeRoute.totalDistanceMeters > 1.0) {
@@ -1182,6 +1287,9 @@ private fun DemoDriveBar(
     } else {
         activeRoute.estimatedDurationSeconds
     }
+    val latestOnMaximize by rememberUpdatedState(onMaximizeRoute)
+    val latestOnMinimize by rememberUpdatedState(onMinimizeBar)
+    var dragOffsetY by remember { mutableStateOf(0f) }
 
     Surface(
         shape = RoundedCornerShape(18.dp),
@@ -1189,20 +1297,101 @@ private fun DemoDriveBar(
         contentColor = MaterialTheme.colorScheme.onSurface,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
         shadowElevation = 6.dp,
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .graphicsLayer { translationY = dragOffsetY.coerceIn(-48f, 48f) }
+            .pointerInput(Unit) {
+                var totalDrag = 0f
+                detectVerticalDragGestures(
+                    onDragStart = {
+                        totalDrag = 0f
+                        dragOffsetY = 0f
+                    },
+                    onVerticalDrag = { _, dragAmount ->
+                        totalDrag += dragAmount
+                        dragOffsetY = totalDrag * 0.45f
+                    },
+                    onDragCancel = {
+                        totalDrag = 0f
+                        dragOffsetY = 0f
+                    },
+                    onDragEnd = {
+                        when {
+                            totalDrag < -36f -> latestOnMaximize()
+                            totalDrag > 36f -> latestOnMinimize()
+                        }
+                        totalDrag = 0f
+                        dragOffsetY = 0f
+                    },
+                )
+            },
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+                .padding(start = 12.dp, end = 12.dp, top = 5.dp, bottom = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+            // Swipe-up / tap drag handle to maximize full Route Overview (swipe down to minimize)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onMaximizeRoute)
+                    .padding(vertical = 2.dp),
+                contentAlignment = Alignment.Center,
             ) {
+                Box(
+                    modifier = Modifier
+                        .width(42.dp)
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)),
+                )
+            }
+            if (compactLandscape) {
+                // Clean 2-row Landscape layout: zero vertical text wrapping, zero wasted black space!
                 Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onCenterRoute)
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            text = formatDuration(remainingDurationSec),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = if (state.isLiveDrivingActive) Color(0xFF10B981) else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                        )
+                        Text(
+                            text = "• ${formatDistance(state.remainingDistanceMeters)}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                        )
+                    }
+                    IconButton(
+                        onClick = onClearRoute,
+                        modifier = Modifier.size(30.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.Close,
+                            contentDescription = "Clear route",
+                            tint = Color(0xFFEF4444),
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
@@ -1214,92 +1403,176 @@ private fun DemoDriveBar(
                                 contentColor = Color.White,
                             ),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f),
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Stop,
-                                contentDescription = "Stop Navigation",
-                                modifier = Modifier.size(18.dp),
-                            )
+                            Icon(Icons.Default.Stop, contentDescription = "Stop Navigation", modifier = Modifier.size(17.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("Stop", fontWeight = FontWeight.SemiBold)
+                            Text("Stop Navigation", fontWeight = FontWeight.SemiBold, maxLines = 1)
                         }
                     } else if (state.isDemoDriving) {
                         Button(
                             onClick = onTogglePlay,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f),
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Pause,
-                                contentDescription = "Pause Demo",
-                                modifier = Modifier.size(18.dp),
-                            )
+                            Icon(Icons.Default.Pause, contentDescription = "Pause Demo", modifier = Modifier.size(17.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("Pause")
+                            Text("Pause", maxLines = 1)
                         }
                         OutlinedButton(
                             onClick = onCycleMultiplier,
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                         ) {
-                            Text("${state.demoSpeedMultiplier.toInt()}×")
+                            Text("${state.demoSpeedMultiplier.toInt()}×", maxLines = 1)
                         }
                     } else {
-                        // Planning / Preview mode: explicit Start (Google Maps style) + Demo option
                         Button(
                             onClick = onStartNavigation,
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = Color(0xFF059669),
                                 contentColor = Color.White,
                             ),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1.1f),
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Navigation,
-                                contentDescription = "Start Navigation",
-                                modifier = Modifier.size(17.dp),
-                            )
+                            Icon(Icons.Default.Navigation, contentDescription = "Start Navigation", modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("Start", fontWeight = FontWeight.Bold)
+                            Text("Start", fontWeight = FontWeight.Bold, maxLines = 1)
                         }
                         OutlinedButton(
                             onClick = onTogglePlay,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f),
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.PlayArrow,
-                                contentDescription = "Demo Drive",
-                                modifier = Modifier.size(16.dp),
-                            )
+                            Icon(Icons.Default.PlayArrow, contentDescription = "Demo Drive", modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(2.dp))
-                            Text("Demo")
+                            Text("Demo", maxLines = 1)
                         }
                         OutlinedButton(
                             onClick = onCycleMultiplier,
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                         ) {
-                            Text("${state.demoSpeedMultiplier.toInt()}×")
+                            Text("${state.demoSpeedMultiplier.toInt()}×", maxLines = 1)
                         }
                     }
                 }
-
-                Column(horizontalAlignment = Alignment.End) {
-                    Text(
-                        text = formatDuration(remainingDurationSec),
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = if (state.isLiveDrivingActive) Color(0xFF10B981) else MaterialTheme.colorScheme.onSurface,
-                    )
-                    Text(
-                        text = formatDistance(state.remainingDistanceMeters),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-
-                IconButton(
-                    onClick = onClearRoute,
-                    modifier = Modifier.size(36.dp),
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Icon(Icons.Default.Close, contentDescription = "Clear route")
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (state.isLiveDrivingActive) {
+                            Button(
+                                onClick = onStopNavigation,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Color(0xFFDC2626),
+                                    contentColor = Color.White,
+                                ),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Stop,
+                                    contentDescription = "Stop Navigation",
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text("Stop", fontWeight = FontWeight.SemiBold)
+                            }
+                        } else if (state.isDemoDriving) {
+                            Button(
+                                onClick = onTogglePlay,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Pause,
+                                    contentDescription = "Pause Demo",
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text("Pause")
+                            }
+                            OutlinedButton(
+                                onClick = onCycleMultiplier,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Text("${state.demoSpeedMultiplier.toInt()}×")
+                            }
+                        } else {
+                            // Planning / Preview mode: explicit Start (Google Maps style) + Demo option
+                            Button(
+                                onClick = onStartNavigation,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Color(0xFF059669),
+                                    contentColor = Color.White,
+                                ),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Navigation,
+                                    contentDescription = "Start Navigation",
+                                    modifier = Modifier.size(17.dp),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text("Start", fontWeight = FontWeight.Bold)
+                            }
+                            OutlinedButton(
+                                onClick = onTogglePlay,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.PlayArrow,
+                                    contentDescription = "Demo Drive",
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(Modifier.width(2.dp))
+                                Text("Demo")
+                            }
+                            OutlinedButton(
+                                onClick = onCycleMultiplier,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                            ) {
+                                Text("${state.demoSpeedMultiplier.toInt()}×")
+                            }
+                        }
+                    }
+
+                    Column(
+                        horizontalAlignment = Alignment.End,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onCenterRoute)
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            text = formatDuration(remainingDurationSec),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = if (state.isLiveDrivingActive) Color(0xFF10B981) else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                        )
+                        Text(
+                            text = formatDistance(state.remainingDistanceMeters),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                        )
+                    }
+
+                    IconButton(
+                        onClick = onClearRoute,
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.Close,
+                            contentDescription = "Clear route",
+                            tint = Color(0xFFEF4444),
+                        )
+                    }
                 }
             }
 
@@ -1309,9 +1582,9 @@ private fun DemoDriveBar(
                 state.activePanel == NavPanel.NONE
             ) {
                 RouteAlternativesRow(
-                    primary = activeRoute,
-                    alternatives = state.alternativeRoutes,
-                    onSelectAlternative = onSelectAlternative,
+                    selectedRoute = activeRoute,
+                    routeSlots = state.plannedRouteSlots.ifEmpty { listOf(activeRoute) + state.alternativeRoutes },
+                    onSelectRoute = onSelectAlternative,
                 )
             }
 
@@ -1561,13 +1834,26 @@ private fun MinimizedControlsPill(
     } else {
         "Controls"
     }
+    val latestOnExpand by rememberUpdatedState(onExpand)
     Surface(
         shape = RoundedCornerShape(22.dp),
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
         contentColor = MaterialTheme.colorScheme.onSurface,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
         shadowElevation = 6.dp,
-        modifier = modifier.clickable(onClick = onExpand),
+        modifier = modifier
+            .pointerInput(Unit) {
+                var totalDrag = 0f
+                detectVerticalDragGestures(
+                    onDragStart = { totalDrag = 0f },
+                    onVerticalDrag = { _, dragAmount -> totalDrag += dragAmount },
+                    onDragEnd = {
+                        if (totalDrag < -22f) latestOnExpand()
+                        totalDrag = 0f
+                    },
+                )
+            }
+            .clickable(onClick = onExpand),
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
@@ -1678,19 +1964,26 @@ private fun FullScreenPanelModal(
     powerSnapshot: PowerDiagnosticsSnapshot,
     onDumpThreads: () -> Unit,
     onResetNetworkCounters: () -> Unit,
+    onRequestClearRoute: () -> Unit,
     onClose: () -> Unit,
 ) {
-    val isSettingsFlow = state.activePanel == NavPanel.SETTINGS || state.activePanel == NavPanel.VEHICLE
+    val isSettingsFlow = state.activePanel == NavPanel.SETTINGS ||
+        state.activePanel == NavPanel.VEHICLE ||
+        state.activePanel == NavPanel.PLANNING_CRITERIA
     val headerTitle = when (state.activePanel) {
         NavPanel.ROUTE -> "Route Overview"
         NavPanel.GUIDANCE -> "Turn List"
         NavPanel.TRAFFIC -> "Traffic & Hazards"
         NavPanel.VEHICLE -> "Vehicle Profile"
         NavPanel.SETTINGS -> "Settings"
+        NavPanel.PLANNING_CRITERIA -> "Planning Criteria"
         NavPanel.SEARCH -> "Search Address, POI or Lat/Lon"
         NavPanel.PACKS -> "Offline Map Packs"
         NavPanel.NONE -> ""
     }
+
+    val latestOnClose by rememberUpdatedState(onClose)
+    var sheetDragY by remember(state.activePanel) { mutableStateOf(0f) }
 
     Column(
         modifier = Modifier
@@ -1710,7 +2003,8 @@ private fun FullScreenPanelModal(
             shadowElevation = 12.dp,
             modifier = Modifier
                 .weight(1f)
-                .fillMaxWidth(),
+                .fillMaxWidth()
+                .graphicsLayer { translationY = sheetDragY.coerceAtLeast(0f) },
         ) {
             Column(
                 modifier = Modifier
@@ -1720,10 +2014,10 @@ private fun FullScreenPanelModal(
                 if (isSettingsFlow) {
                     SettingsFlowPanel(
                         state = state,
-                        initialScreen = if (state.activePanel == NavPanel.VEHICLE) {
-                            SettingsScreen.VEHICLE
-                        } else {
-                            SettingsScreen.HUB
+                        initialScreen = when (state.activePanel) {
+                            NavPanel.VEHICLE -> SettingsScreen.VEHICLE
+                            NavPanel.PLANNING_CRITERIA -> SettingsScreen.PLANNING
+                            else -> SettingsScreen.HUB
                         },
                         appVersion = appVersion,
                         nativeCoreStatus = nativeCoreStatus,
@@ -1734,30 +2028,116 @@ private fun FullScreenPanelModal(
                         onCancelAll = onClose,
                     )
                 } else {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = headerTitle,
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Surface(
-                            shape = CircleShape,
-                            color = MaterialTheme.colorScheme.secondaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                        ) {
-                            IconButton(
-                                onClick = onClose,
-                                modifier = Modifier.size(36.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Close,
-                                    contentDescription = "Close window",
-                                    modifier = Modifier.size(20.dp),
+                    // Swipe-down drag handle + header (one downward swipe minimizes panel back to live map)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .pointerInput(state.activePanel) {
+                                var totalDrag = 0f
+                                detectVerticalDragGestures(
+                                    onDragStart = {
+                                        totalDrag = 0f
+                                        sheetDragY = 0f
+                                    },
+                                    onVerticalDrag = { _, dragAmount ->
+                                        totalDrag += dragAmount
+                                        sheetDragY = totalDrag.coerceAtLeast(0f) * 0.7f
+                                    },
+                                    onDragCancel = {
+                                        totalDrag = 0f
+                                        sheetDragY = 0f
+                                    },
+                                    onDragEnd = {
+                                        if (totalDrag > 52f) {
+                                            latestOnClose()
+                                        }
+                                        totalDrag = 0f
+                                        sheetDragY = 0f
+                                    },
                                 )
+                            },
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(onClick = onClose)
+                                .padding(bottom = 6.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(46.dp)
+                                    .height(4.5.dp)
+                                    .clip(RoundedCornerShape(3.dp))
+                                    .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)),
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = headerTitle,
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (state.activePanel == NavPanel.ROUTE && state.activeRoute != null) {
+                                    // Minimize (chevron down) keeps the route; red X deletes/clears the route with warning
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = MaterialTheme.colorScheme.secondaryContainer,
+                                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    ) {
+                                        IconButton(
+                                            onClick = onClose,
+                                            modifier = Modifier.size(36.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.KeyboardArrowDown,
+                                                contentDescription = "Minimize Route Overview",
+                                                modifier = Modifier.size(22.dp),
+                                            )
+                                        }
+                                    }
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = Color(0xFFDC2626).copy(alpha = 0.16f),
+                                        contentColor = Color(0xFFDC2626),
+                                    ) {
+                                        IconButton(
+                                            onClick = onRequestClearRoute,
+                                            modifier = Modifier.size(36.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Close,
+                                                contentDescription = "Clear planned route",
+                                                modifier = Modifier.size(20.dp),
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = MaterialTheme.colorScheme.secondaryContainer,
+                                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    ) {
+                                        IconButton(
+                                            onClick = onClose,
+                                            modifier = Modifier.size(36.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Close,
+                                                contentDescription = "Close window",
+                                                modifier = Modifier.size(20.dp),
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -2235,6 +2615,13 @@ private fun RoutePanel(
                             },
                             compact = true,
                         )
+                        VeyoChoicePill(
+                            label = "Criteria",
+                            selected = false,
+                            leadingIcon = Icons.Default.Settings,
+                            onClick = { controller.togglePanel(NavPanel.PLANNING_CRITERIA) },
+                            compact = true,
+                        )
                     }
                 }
                 state.destinationLabel?.let { label ->
@@ -2296,9 +2683,9 @@ private fun RoutePanel(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     RouteAlternativesRow(
-                        primary = route,
-                        alternatives = state.alternativeRoutes,
-                        onSelectAlternative = controller::selectAlternativeRoute,
+                        selectedRoute = route,
+                        routeSlots = state.plannedRouteSlots.ifEmpty { listOf(route) + state.alternativeRoutes },
+                        onSelectRoute = controller::selectAlternativeRoute,
                     )
                 }
             }
@@ -2485,68 +2872,73 @@ private fun RoutePanel(
 
 @Composable
 private fun RouteAlternativesRow(
-    primary: Route,
-    alternatives: List<Route>,
-    onSelectAlternative: (Route) -> Unit,
+    selectedRoute: Route,
+    routeSlots: List<Route>,
+    onSelectRoute: (Route) -> Unit,
 ) {
-    val primaryColor = Color(0xFF38BDF8)
+    // Exact 1:1 color sync with MapLibreCanvas:
+    // Selected = Blue (#0284C7 / #38BDF8), Alt 1 = Teal (#14B8A6), Alt 2 = Violet (#A855F7)
+    val selectedBlue = Color(0xFF0284C7)
+    val selectedDotBlue = Color(0xFF38BDF8)
     val altColors = listOf(Color(0xFF14B8A6), Color(0xFFA855F7))
 
-    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        item {
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = primaryColor.copy(alpha = 0.22f),
-                contentColor = MaterialTheme.colorScheme.onSurface,
-                border = BorderStroke(1.5.dp, primaryColor),
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(10.dp)
-                            .clip(CircleShape)
-                            .background(primaryColor),
-                    )
-                    Column {
-                        Text(
-                            text = "Main • ${formatDuration(primary.estimatedDurationSeconds)}",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Text(
-                            text = formatDistance(primary.totalDistanceMeters),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
+    // Assign Alt 1, Alt 2 strictly in fixed slot order to the unselected routes (matching alternativeRoutes order on map)
+    val altIndexByRouteId = buildMap {
+        var altIdx = 0
+        routeSlots.forEach { r ->
+            if (r.id != selectedRoute.id) {
+                put(r.id, altIdx)
+                altIdx++
             }
         }
+    }
 
-        items(alternatives.withIndex().toList(), key = { it.value.id }) { (idx, alt) ->
-            val accent = altColors.getOrElse(idx) { Color(0xFF14B8A6) }
-            val diffMin = ((alt.estimatedDurationSeconds - primary.estimatedDurationSeconds) / 60L)
-            val timeDelta = when {
-                diffMin > 0L -> " (+${diffMin}m)"
-                diffMin < 0L -> " (${diffMin}m)"
-                else -> ""
+    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        items(routeSlots, key = { it.id }) { candidate ->
+            val isSelected = candidate.id == selectedRoute.id
+            val altIdx = altIndexByRouteId[candidate.id] ?: 0
+            val accent = if (isSelected) selectedDotBlue else altColors.getOrElse(altIdx) { Color(0xFF14B8A6) }
+
+            val bgColor = if (isSelected) {
+                selectedBlue
+            } else {
+                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
             }
-            val diffKm = (alt.totalDistanceMeters - primary.totalDistanceMeters) / 1_000.0
-            val distDelta = when {
-                diffKm >= 0.5 -> String.format(Locale.US, " (+%.1f km)", diffKm)
-                diffKm <= -0.5 -> String.format(Locale.US, " (%.1f km)", diffKm)
-                else -> ""
+            val titleColor = if (isSelected) Color.White else MaterialTheme.colorScheme.onSurface
+            val subtitleColor = if (isSelected) Color.White.copy(alpha = 0.88f) else MaterialTheme.colorScheme.onSurfaceVariant
+            val borderColor = if (isSelected) Color.White.copy(alpha = 0.55f) else accent
+
+            val diffMin = ((candidate.estimatedDurationSeconds - selectedRoute.estimatedDurationSeconds) / 60L)
+            val timeDelta = if (isSelected) {
+                ""
+            } else {
+                when {
+                    diffMin > 0L -> " (+${diffMin}m)"
+                    diffMin < 0L -> " (${diffMin}m)"
+                    else -> ""
+                }
             }
+            val diffKm = (candidate.totalDistanceMeters - selectedRoute.totalDistanceMeters) / 1_000.0
+            val distDelta = if (isSelected) {
+                ""
+            } else {
+                when {
+                    diffKm >= 0.5 -> String.format(Locale.US, " (+%.1f km)", diffKm)
+                    diffKm <= -0.5 -> String.format(Locale.US, " (%.1f km)", diffKm)
+                    else -> ""
+                }
+            }
+            val slotLabel = if (isSelected) "Selected" else "Alt ${altIdx + 1}"
+
             Surface(
                 shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
-                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                border = BorderStroke(1.5.dp, accent),
-                modifier = Modifier.clickable { onSelectAlternative(alt) },
+                color = bgColor,
+                contentColor = titleColor,
+                border = BorderStroke(if (isSelected) 2.dp else 1.5.dp, borderColor),
+                shadowElevation = if (isSelected) 4.dp else 0.dp,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { onSelectRoute(candidate) },
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
@@ -2557,18 +2949,19 @@ private fun RouteAlternativesRow(
                         modifier = Modifier
                             .size(10.dp)
                             .clip(CircleShape)
-                            .background(accent),
+                            .background(if (isSelected) Color.White else accent),
                     )
                     Column {
                         Text(
-                            text = "Alt ${idx + 1} • ${formatDuration(alt.estimatedDurationSeconds)}$timeDelta",
+                            text = "$slotLabel • ${formatDuration(candidate.estimatedDurationSeconds)}$timeDelta",
                             style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
+                            fontWeight = FontWeight.Bold,
+                            color = titleColor,
                         )
                         Text(
-                            text = "${formatDistance(alt.totalDistanceMeters)}$distDelta",
+                            text = "${formatDistance(candidate.totalDistanceMeters)}$distDelta",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = subtitleColor,
                         )
                     }
                 }
@@ -2867,6 +3260,7 @@ private fun CorridorRailOverlay(
     scrollOffsetMeters: Double,
     adaptiveHorizonMeters: Double,
     totalRouteLengthMeters: Double,
+    reachesDestination: Boolean,
     selectedItemId: String?,
     onItemClick: (CorridorTimelineItem) -> Unit,
     onScrollDeltaMeters: (Double) -> Unit,
@@ -2879,8 +3273,6 @@ private fun CorridorRailOverlay(
     val nearestMeters = visible.firstOrNull()?.let {
         (it.routeDistanceMeters - windowStartMeters).coerceAtLeast(0.0)
     }
-    val reachesDestination = totalRouteLengthMeters > 0.0 &&
-        (windowStartMeters + safeHorizon) >= (totalRouteLengthMeters - 150.0)
     val railWidth = if (wideMode) 78.dp else 56.dp
     val spineWidth = if (wideMode) 8.dp else 6.dp
     val stretchWidth = if (wideMode) 11.dp else 8.dp
@@ -2913,21 +3305,19 @@ private fun CorridorRailOverlay(
                 .padding(vertical = 8.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            // Top cap: black-and-white checkered finish flag when destination is reached, plus horizon km
-            if (reachesDestination) {
+            // Top cap: show ONLY the checkered finish flag (no distance underneath) when end is in window
+            val showFinishFlag = reachesDestination &&
+                (scrollOffsetMeters > 0.0 || (totalRouteLengthMeters - windowStartMeters) <= 25_000.0)
+            if (showFinishFlag) {
                 CheckeredFinishFlagBadge(large = wideMode)
-                Spacer(Modifier.height(3.dp))
+            } else {
+                Text(
+                    text = formatShortKm(safeHorizon),
+                    fontSize = if (wideMode) 12.sp else 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color(0xFFCBD5E1),
+                )
             }
-            Text(
-                text = if (reachesDestination) {
-                    formatShortKm((totalRouteLengthMeters - windowStartMeters).coerceAtLeast(0.0))
-                } else {
-                    formatShortKm(safeHorizon)
-                },
-                fontSize = if (wideMode) 12.sp else 10.sp,
-                fontWeight = FontWeight.Bold,
-                color = Color(0xFFCBD5E1),
-            )
 
             // Proportional vertical route track
             BoxWithConstraints(
@@ -3398,10 +3788,61 @@ private fun formatShortKm(meters: Double): String =
     }
 
 @Composable
+private fun PoiSemanticBadge(
+    category: PoiCategory,
+    sizeDp: Int = 40,
+) {
+    val bgColor = when (category) {
+        PoiCategory.PARKING -> Color(0xFF0284C7)
+        PoiCategory.FUEL -> Color(0xFF0EA5E9)
+        PoiCategory.REST_AREA -> Color(0xFF059669)
+        PoiCategory.RESTAURANT -> Color(0xFF9333EA)
+        PoiCategory.CAMPING -> Color(0xFF10B981)
+        PoiCategory.EV_CHARGING -> Color(0xFF06B6D4)
+        PoiCategory.CITY_CENTER -> Color(0xFF475569)
+    }
+    val icon = when (category) {
+        PoiCategory.PARKING -> Icons.Default.LocalParking
+        PoiCategory.FUEL -> Icons.Default.LocalGasStation
+        PoiCategory.REST_AREA -> Icons.Default.Park
+        PoiCategory.RESTAURANT -> Icons.Default.Restaurant
+        PoiCategory.CAMPING -> Icons.Default.Cabin
+        PoiCategory.EV_CHARGING -> Icons.Default.EvStation
+        PoiCategory.CITY_CENTER -> Icons.Default.LocationCity
+    }
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(sizeDp.dp)
+            .background(bgColor, CircleShape)
+            .border(2.dp, Color.White, CircleShape),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = category.name,
+            tint = Color.White,
+            modifier = Modifier.size((sizeDp * 0.56f).dp),
+        )
+    }
+}
+
+private fun poiCategoryDisplayName(category: PoiCategory): String = when (category) {
+    PoiCategory.PARKING -> "Parking"
+    PoiCategory.FUEL -> "Fuel Station"
+    PoiCategory.REST_AREA -> "Highway Rest Area"
+    PoiCategory.RESTAURANT -> "Restaurant"
+    PoiCategory.CAMPING -> "Camping / Stellplatz"
+    PoiCategory.EV_CHARGING -> "EV Charging"
+    PoiCategory.CITY_CENTER -> "Place / Town"
+}
+
+@Composable
 private fun MapTapActionMenu(
     hasActiveRoute: Boolean,
     tappedPoint: com.veyo.nav.domain.model.GeoPoint,
     tappedLabel: String? = null,
+    tappedPoi: Poi? = null,
+    distanceFromVehicleMeters: Double? = null,
     onRouteHere: () -> Unit,
     onSetAsStart: () -> Unit,
     onAddStop: () -> Unit,
@@ -3422,25 +3863,74 @@ private fun MapTapActionMenu(
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                if (tappedPoi != null) {
+                    PoiSemanticBadge(category = tappedPoi.category, sizeDp = 40)
+                }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
                     Text(
-                        text = tappedLabel ?: if (hasActiveRoute) "Modify Route at Point C" else "Selected Map Point",
+                        text = tappedPoi?.name
+                            ?: tappedLabel
+                            ?: if (hasActiveRoute) "Modify Route at Point C" else "Selected Map Point",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
                     )
-                    Text(
-                        text = String.format(
-                            Locale.US,
-                            "%.5f, %.5f",
-                            tappedPoint.latitude,
-                            tappedPoint.longitude,
-                        ),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    if (tappedPoi != null) {
+                        val distText = distanceFromVehicleMeters?.let { "${formatDistance(it)} away" }
+                        val catLine = listOfNotNull(
+                            poiCategoryDisplayName(tappedPoi.category),
+                            distText,
+                        ).joinToString(" • ")
+                        Text(
+                            text = catLine,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        val ap = tappedPoi.accessPoints.firstOrNull()
+                        val apSummary = ap?.let { point ->
+                            val dims = listOfNotNull(
+                                point.maxHeightMeters?.let { "max ${String.format(Locale.US, "%.1fm", it)} H" },
+                                point.maxLengthMeters?.let { "max ${String.format(Locale.US, "%.1fm", it)} L" },
+                            ).joinToString(", ")
+                            listOfNotNull(
+                                point.label?.takeIf { it.isNotBlank() },
+                                dims.takeIf { it.isNotBlank() },
+                            ).joinToString(" • ").takeIf { it.isNotBlank() }
+                        }
+                        val detailLine = listOfNotNull(
+                            tappedPoi.address?.takeIf { it.isNotBlank() },
+                            tappedPoi.description?.takeIf { it.isNotBlank() },
+                            apSummary,
+                        ).distinct().joinToString(" • ")
+                        if (detailLine.isNotBlank()) {
+                            Text(
+                                text = detailLine,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                            )
+                        }
+                    } else {
+                        val distSuffix = distanceFromVehicleMeters?.let { " • ${formatDistance(it)} away" }.orEmpty()
+                        Text(
+                            text = String.format(
+                                Locale.US,
+                                "%.5f, %.5f%s",
+                                tappedPoint.latitude,
+                                tappedPoint.longitude,
+                                distSuffix,
+                            ),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
                 IconButton(onClick = onDismiss) {
                     Icon(Icons.Default.Close, contentDescription = "Dismiss")

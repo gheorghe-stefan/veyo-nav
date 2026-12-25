@@ -23,6 +23,10 @@ data class VehicleProfile(
     val weightKg: Double,
     val maxSpeedKmh: Int? = null,
     val ferryPreference: FerryPreference = FerryPreference.ALLOW,
+    val displayName: String = "",
+    val vehicleColor: String = "",
+    val licensePlate: String = "",
+    val countryTollOverrides: Map<String, TollHandling> = emptyMap(),
 ) {
     init {
         require(heightMeters.isFinite() && heightMeters > 0.0) {
@@ -56,7 +60,7 @@ data class VehicleProfile(
         fun defaultCamper(): VehicleProfile = VehicleProfile(
             type = VehicleType.CAMPER,
             heightMeters = 2.5,
-            widthMeters = 2.3,
+            widthMeters = 2.05,
             lengthMeters = 6.2,
             weightKg = 3_500.0,
             maxSpeedKmh = 110,

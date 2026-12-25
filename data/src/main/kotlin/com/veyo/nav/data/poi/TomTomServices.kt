@@ -332,12 +332,40 @@ class TomTomSearchPoiRepository(
                 }
             }
 
+            val freeformAddress = addrObj?.get("freeformAddress")
+                ?.takeIf { !it.isJsonNull }
+                ?.asString
+                ?.takeIf { it.isNotBlank() }
+            val rawCategories = poiObj?.getAsJsonArray("categories")
+                ?.mapNotNull { it.takeIf { !it.isJsonNull }?.asString?.trim() }
+                ?.filter { it.isNotBlank() }
+                ?.distinct()
+                ?.take(2)
+                .orEmpty()
+            val phone = poiObj?.get("phone")
+                ?.takeIf { !it.isJsonNull }
+                ?.asString
+                ?.takeIf { it.isNotBlank() }
+            val detailParts = buildList {
+                if (rawCategories.isNotEmpty()) {
+                    add(
+                        rawCategories.joinToString(" · ") { cat ->
+                            cat.replaceFirstChar { ch -> ch.uppercaseChar() }
+                        },
+                    )
+                }
+                if (phone != null) add(phone)
+            }
+            val poiDescription = detailParts.joinToString(" • ").takeIf { it.isNotBlank() }
+
             pois += Poi(
                 id = "tt-poi-$id",
                 name = displayName,
                 category = mappedCategory,
                 centroid = centroid,
                 accessPoints = accessPoints,
+                address = freeformAddress,
+                description = poiDescription,
             )
         }
         return pois

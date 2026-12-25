@@ -50,12 +50,17 @@ class ValhallaOnlineRoutingEngine(
 
     override suspend fun calculateRoutes(request: RouteRequest): RouteResult =
         withContext(Dispatchers.IO) {
-            val avoidCountries = countriesToAvoidTolls(request.jurisdictionPolicy)
-            val hasMixedCountryPolicy = hasMixedPerCountryTollPolicy(request.jurisdictionPolicy)
+            val policy = request.jurisdictionPolicy
+            val avoidCountries = countriesToAvoidTolls(policy)
+            val hasMixedCountryPolicy = hasMixedPerCountryTollPolicy(policy)
+            val defaultAvoidsTolls = policy.defaultRule.vignettes == TollHandling.AVOID ||
+                policy.defaultRule.distanceTolls == TollHandling.AVOID
+            val needsSelectiveAvoidance = hasMixedCountryPolicy && (avoidCountries.isNotEmpty() || defaultAvoidsTolls)
 
             val baseExclusions = request.excludedLocations.take(MAX_EXCLUDE_LOCATIONS)
 
-            // Pass 1: if mixed (e.g., CH allowed + AT avoided), keep use_tolls enabled so CH highways stay usable.
+            // Pass 1: if any country vignette is explicitly ALLOW (e.g., CH ✓ / AT ✓) or mixed,
+            // keep use_tolls & use_highways enabled so owned-vignette highways stay usable!
             val firstResponseJson = postJson(
                 url = endpointUrl,
                 payload = buildRequestPayload(
@@ -67,13 +72,13 @@ class ValhallaOnlineRoutingEngine(
             var bestResult = parseResponse(firstResponseJson, request.vehicleProfile.type, request.optimization)
             var currentJson = firstResponseJson
 
-            if (hasMixedCountryPolicy && avoidCountries.isNotEmpty()) {
-                val accumulatedExclusions = baseExclusions.toMutableList()
+            val finalExclusions = baseExclusions.toMutableList()
+            if (needsSelectiveAvoidance) {
                 repeat(2) {
                     val forbiddenPoints = runCatching {
                         findForbiddenCountryTollPoints(
                             routeJson = currentJson,
-                            avoidCountries = avoidCountries,
+                            policy = policy,
                             vehicleType = request.vehicleProfile.type,
                         )
                     }.getOrElse { emptyList() }
@@ -81,8 +86,8 @@ class ValhallaOnlineRoutingEngine(
                     if (forbiddenPoints.isEmpty()) return@repeat
 
                     forbiddenPoints.forEach { pt ->
-                        if (accumulatedExclusions.size < MAX_EXCLUDE_LOCATIONS) {
-                            accumulatedExclusions += pt
+                        if (finalExclusions.size < MAX_EXCLUDE_LOCATIONS) {
+                            finalExclusions += pt
                         }
                     }
 
@@ -92,7 +97,7 @@ class ValhallaOnlineRoutingEngine(
                             payload = buildRequestPayload(
                                 request = request,
                                 forceAllowTollsForSelectiveAvoidance = true,
-                                excludeLocations = accumulatedExclusions,
+                                excludeLocations = finalExclusions,
                             ),
                         )
                     }.getOrNull() ?: return@repeat
@@ -106,48 +111,193 @@ class ValhallaOnlineRoutingEngine(
                 }
             }
 
-            // Enrich BOTH primary AND alternative routes in parallel with dynamic borders, tunnels,
-            // tolls, car trains, and ferries from /trace_attributes (also feeds tunnel-aware elevation!).
+            // Collect (Route, tripJson) pairs for primary + native alternates
             val parsedRoot = runCatching { JsonParser.parseString(currentJson).asJsonObject }.getOrNull()
-            if (parsedRoot != null) {
-                val primaryTrip = parsedRoot.getAsJsonObject("trip")
-                val altArray = parsedRoot.getAsJsonArray("alternates")
-                coroutineScope {
-                    val primaryDeferred = async {
-                        if (primaryTrip != null) {
+            val primaryTrip = parsedRoot?.getAsJsonObject("trip")
+            val nativeAltArray = parsedRoot?.getAsJsonArray("alternates")
+            val altPairs = bestResult.alternatives.mapIndexed { idx, alt ->
+                val altTrip = nativeAltArray?.takeIf { idx < it.size() }
+                    ?.get(idx)?.asJsonObject?.getAsJsonObject("trip")
+                alt to altTrip
+            }.toMutableList()
+
+            // When Valhalla's single-pass `alternates` returns fewer than requested (common on long
+            // single-motorway corridors where alternatives share >70% overlap), synthesize fast
+            // distinct alternatives in parallel (alternate feeder entry, toll-free, alternate mid-corridor).
+            val targetAlts = request.maxAlternatives.coerceIn(0, RouteRequest.MAX_ALTERNATIVES)
+            if (targetAlts > 0 && altPairs.size < targetAlts && request.waypoints.size == 2) {
+                val primary = bestResult.primary
+                val candidatePayloads = buildFallbackAlternativePayloads(
+                    request = request,
+                    primary = primary,
+                    baseExclusions = finalExclusions,
+                    forceAllowTolls = hasMixedCountryPolicy,
+                    tollsAllowedByDefault = !defaultAvoidsTolls,
+                )
+                val synthesized = coroutineScope {
+                    candidatePayloads.map { payload ->
+                        async {
                             runCatching {
-                                extractDynamicCorridorForTrip(primaryTrip, request.vehicleProfile.type)
+                                val json = postJson(endpointUrl, payload)
+                                val root = JsonParser.parseString(json).asJsonObject
+                                val trip = root.getAsJsonObject("trip") ?: return@runCatching null
+                                val parsed = parseTrip(
+                                    trip = trip,
+                                    id = "valhalla-synth",
+                                    vehicleType = request.vehicleProfile.type,
+                                    summaryPrefix = "Alternative",
+                                )
+                                parsed to trip
+                            }.getOrNull()
+                        }
+                    }.awaitAll().filterNotNull()
+                }
+                val maxAcceptableSec = (primary.estimatedDurationSeconds * 1.45).toLong()
+                    .coerceAtLeast(primary.estimatedDurationSeconds + 900L)
+                val comp = routeComparator(request.optimization)
+                for ((candRoute, candTrip) in synthesized.sortedWith(Comparator { a, b -> comp.compare(a.first, b.first) })) {
+                    if (altPairs.size >= targetAlts) break
+                    if (request.optimization == RouteOptimization.FASTEST &&
+                        candRoute.estimatedDurationSeconds > maxAcceptableSec
+                    ) {
+                        continue
+                    }
+                    val existing = listOf(primary) + altPairs.map { it.first }
+                    if (existing.all { isDistinctRoute(candRoute, it) }) {
+                        val nextIdx = altPairs.size + 1
+                        altPairs += candRoute.copy(
+                            id = "valhalla-alt-$nextIdx",
+                            summary = "Alternative $nextIdx",
+                        ) to candTrip
+                    }
+                }
+            }
+
+            // Strictly promote the best route per active criteria (FASTEST = lowest time,
+            // SHORTEST = lowest distance) to Primary and order alternatives accordingly.
+            val modeTag = if (request.optimization == RouteOptimization.SHORTEST) "shortest" else "fastest"
+            val comp = routeComparator(request.optimization)
+            val rankedPairs = (listOf(bestResult.primary to primaryTrip) + altPairs)
+                .sortedWith(Comparator { a, b -> comp.compare(a.first, b.first) })
+                .mapIndexed { idx, (route, trip) ->
+                    val normalized = if (idx == 0) {
+                        route.copy(
+                            id = "valhalla-primary",
+                            summary = "Paved (${request.vehicleProfile.type.name.lowercase()}, $modeTag)",
+                        )
+                    } else {
+                        route.copy(
+                            id = "valhalla-alt-$idx",
+                            summary = "Alternative $idx",
+                        )
+                    }
+                    normalized to trip
+                }
+
+            val winningPrimaryPair = rankedPairs.first()
+            val orderedAltPairs = rankedPairs.drop(1).take(RouteRequest.MAX_ALTERNATIVES)
+
+            // Enrich BOTH primary AND all alternative routes in parallel with dynamic borders, tunnels,
+            // tolls, car trains, and ferries from /trace_attributes (also feeds tunnel-aware elevation!).
+            coroutineScope {
+                val primaryDeferred = async {
+                    val winTrip = winningPrimaryPair.second
+                    if (winTrip != null) {
+                        runCatching {
+                            extractDynamicCorridorForTrip(winTrip, request.vehicleProfile.type)
+                        }.getOrElse { emptyList() }
+                    } else {
+                        emptyList()
+                    }
+                }
+                val altDeferreds = orderedAltPairs.map { (_, altTrip) ->
+                    async {
+                        if (altTrip != null) {
+                            runCatching {
+                                extractDynamicCorridorForTrip(altTrip, request.vehicleProfile.type)
                             }.getOrElse { emptyList() }
                         } else {
                             emptyList()
                         }
                     }
-                    val altDeferreds = bestResult.alternatives.mapIndexed { idx, _ ->
-                        async {
-                            val altTrip = altArray?.takeIf { idx < it.size() }
-                                ?.get(idx)?.asJsonObject?.getAsJsonObject("trip")
-                            if (altTrip != null) {
-                                runCatching {
-                                    extractDynamicCorridorForTrip(altTrip, request.vehicleProfile.type)
-                                }.getOrElse { emptyList() }
-                            } else {
-                                emptyList()
-                            }
-                        }
-                    }
-
-                    val primaryDynamic = primaryDeferred.await()
-                    val altDynamics = altDeferreds.awaitAll()
-                    bestResult = bestResult.copy(
-                        primary = bestResult.primary.copy(dynamicCorridorItems = primaryDynamic),
-                        alternatives = bestResult.alternatives.mapIndexed { idx, alt ->
-                            alt.copy(dynamicCorridorItems = altDynamics.getOrElse(idx) { emptyList() })
-                        },
-                    )
                 }
+
+                val primaryDynamic = primaryDeferred.await()
+                val altDynamics = altDeferreds.awaitAll()
+                bestResult = RouteResult(
+                    primary = winningPrimaryPair.first.copy(dynamicCorridorItems = primaryDynamic),
+                    alternatives = orderedAltPairs.mapIndexed { idx, (altRoute, _) ->
+                        altRoute.copy(dynamicCorridorItems = altDynamics.getOrElse(idx) { emptyList() })
+                    },
+                )
             }
             bestResult
         }
+
+    internal fun routeComparator(optimization: RouteOptimization): Comparator<Route> =
+        when (optimization) {
+            RouteOptimization.FASTEST ->
+                compareBy<Route> { it.estimatedDurationSeconds }.thenBy { it.totalDistanceMeters }
+            RouteOptimization.SHORTEST ->
+                compareBy<Route> { it.totalDistanceMeters }.thenBy { it.estimatedDurationSeconds }
+        }
+
+    internal fun rankRoutesByOptimization(
+        routes: List<Route>,
+        optimization: RouteOptimization,
+    ): List<Route> = routes.sortedWith(routeComparator(optimization))
+
+    internal fun isDistinctRoute(candidate: Route, reference: Route): Boolean {
+        if (candidate.geometry.size < 2 || reference.geometry.size < 2) return false
+        val lenDiff = kotlin.math.abs(candidate.totalDistanceMeters - reference.totalDistanceMeters)
+        val sampleFractions = listOf(0.10, 0.20, 0.30, 0.42, 0.54, 0.66, 0.78, 0.88)
+        var maxDeviationM = 0.0
+        for (frac in sampleFractions) {
+            val pt = RouteGeometry.sampleAlongRoute(candidate, candidate.totalDistanceMeters * frac).location
+            val crossTrack = RouteGeometry.projectOntoRoute(reference, pt).crossTrackMeters
+            if (crossTrack > maxDeviationM) maxDeviationM = crossTrack
+        }
+        return maxDeviationM >= 600.0 || lenDiff >= 1_200.0
+    }
+
+    private fun buildFallbackAlternativePayloads(
+        request: RouteRequest,
+        primary: Route,
+        baseExclusions: List<GeoPoint>,
+        forceAllowTolls: Boolean,
+        tollsAllowedByDefault: Boolean,
+    ): List<String> {
+        val payloads = mutableListOf<String>()
+        if (primary.totalDistanceMeters >= 6_000.0 && baseExclusions.size < MAX_EXCLUDE_LOCATIONS) {
+            val feederExcl = RouteGeometry.sampleAlongRoute(primary, primary.totalDistanceMeters * 0.14).location
+            payloads += buildRequestPayload(
+                request = request,
+                forceAllowTollsForSelectiveAvoidance = forceAllowTolls,
+                excludeLocations = (baseExclusions + feederExcl).take(MAX_EXCLUDE_LOCATIONS),
+                requestAlternates = 0,
+            )
+        }
+        if (tollsAllowedByDefault || forceAllowTolls) {
+            payloads += buildRequestPayload(
+                request = request,
+                forceAllowTollsForSelectiveAvoidance = false,
+                excludeLocations = baseExclusions,
+                overrideTollWeight = 0.0,
+                overrideHighwayWeight = 0.45,
+                requestAlternates = 0,
+            )
+        }
+        if (primary.totalDistanceMeters >= 18_000.0 && baseExclusions.size < MAX_EXCLUDE_LOCATIONS) {
+            val midExcl = RouteGeometry.sampleAlongRoute(primary, primary.totalDistanceMeters * 0.50).location
+            payloads += buildRequestPayload(
+                request = request,
+                forceAllowTollsForSelectiveAvoidance = forceAllowTolls,
+                excludeLocations = (baseExclusions + midExcl).take(MAX_EXCLUDE_LOCATIONS),
+                requestAlternates = 0,
+            )
+        }
+        return payloads
+    }
 
     internal fun countriesToAvoidTolls(policy: JurisdictionPolicy): Set<String> =
         policy.countryOverrides
@@ -158,22 +308,40 @@ class ValhallaOnlineRoutingEngine(
             .map { it.uppercase() }
             .toSet()
 
+    internal fun isCountryTollForbidden(policy: JurisdictionPolicy, countryCode: String): Boolean {
+        val code = countryCode.uppercase()
+        val effectiveRule = policy.countryOverrides[code] ?: policy.defaultRule
+        return effectiveRule.vignettes == TollHandling.AVOID ||
+            effectiveRule.distanceTolls == TollHandling.AVOID
+    }
+
     internal fun hasMixedPerCountryTollPolicy(policy: JurisdictionPolicy): Boolean {
         val avoidCountries = countriesToAvoidTolls(policy)
-        if (avoidCountries.isEmpty()) return false
-        val hasAllowedOrWarnCountry = policy.countryOverrides.values.any { rule ->
+        val hasExplicitAllow = policy.countryOverrides.values.any { rule ->
             rule.vignettes == TollHandling.ALLOW ||
                 rule.vignettes == TollHandling.WARN ||
                 rule.distanceTolls == TollHandling.ALLOW ||
                 rule.distanceTolls == TollHandling.WARN
         }
-        return hasAllowedOrWarnCountry
+        val defaultAvoidsOrPenalizes = policy.defaultRule.vignettes == TollHandling.AVOID ||
+            policy.defaultRule.vignettes == TollHandling.PENALIZE ||
+            policy.defaultRule.distanceTolls == TollHandling.AVOID ||
+            policy.defaultRule.distanceTolls == TollHandling.PENALIZE
+
+        // Explicit per-country ALLOW vignette ALWAYS takes precedence over generic AVOID/PENALIZE default!
+        if (hasExplicitAllow && defaultAvoidsOrPenalizes) return true
+        // Explicit per-country AVOID alongside allowed default or explicit ALLOW countries
+        if (avoidCountries.isNotEmpty() && (hasExplicitAllow || !defaultAvoidsOrPenalizes)) return true
+        return false
     }
 
     internal fun buildRequestPayload(
         request: RouteRequest,
         forceAllowTollsForSelectiveAvoidance: Boolean = false,
         excludeLocations: List<GeoPoint> = emptyList(),
+        overrideTollWeight: Double? = null,
+        overrideHighwayWeight: Double? = null,
+        requestAlternates: Int = request.maxAlternatives,
     ): String {
         val root = JsonObject()
         val locations = JsonArray()
@@ -206,7 +374,7 @@ class ValhallaOnlineRoutingEngine(
 
         val costingOpts = JsonObject()
         val defaultTollRule = request.jurisdictionPolicy.defaultRule
-        val tollWeight = if (forceAllowTollsForSelectiveAvoidance) {
+        val tollWeight = overrideTollWeight ?: if (forceAllowTollsForSelectiveAvoidance) {
             1.0
         } else {
             when (defaultTollRule.distanceTolls) {
@@ -215,19 +383,21 @@ class ValhallaOnlineRoutingEngine(
                 TollHandling.ALLOW, TollHandling.WARN -> 1.0
             }
         }
-        val highwayWeight = if (forceAllowTollsForSelectiveAvoidance) {
-            1.0
+        val highwayWeight = overrideHighwayWeight ?: if (forceAllowTollsForSelectiveAvoidance) {
+            0.75
         } else {
             when (defaultTollRule.vignettes) {
                 TollHandling.AVOID -> 0.35
-                TollHandling.PENALIZE -> 0.65
-                TollHandling.ALLOW, TollHandling.WARN -> 1.0
+                TollHandling.PENALIZE -> 0.55
+                TollHandling.ALLOW, TollHandling.WARN -> 0.75
             }
         }
         val profileOpts = JsonObject().apply {
             addProperty("use_ferry", if (request.allowFerries) 0.5 else 0.0)
             addProperty("use_tolls", tollWeight)
             addProperty("use_highways", highwayWeight)
+            // Realistic Schengen European border crossing time (30s) instead of Valhalla's 600s default
+            addProperty("country_crossing_cost", 30)
             if (request.optimization == RouteOptimization.SHORTEST) {
                 addProperty("shortest", true)
             }
@@ -243,15 +413,15 @@ class ValhallaOnlineRoutingEngine(
         root.add("costing_options", costingOpts)
 
         root.addProperty("units", "kilometers")
-        if (request.maxAlternatives > 0) {
-            root.addProperty("alternates", request.maxAlternatives)
+        if (requestAlternates > 0) {
+            root.addProperty("alternates", requestAlternates)
         }
         return root.toString()
     }
 
     private fun findForbiddenCountryTollPoints(
         routeJson: String,
-        avoidCountries: Set<String>,
+        policy: JurisdictionPolicy,
         vehicleType: VehicleType,
     ): List<GeoPoint> {
         val root = JsonParser.parseString(routeJson).asJsonObject
@@ -267,7 +437,7 @@ class ValhallaOnlineRoutingEngine(
 
             val tracePayload = JsonObject().apply {
                 addProperty("encoded_polyline", shape)
-                addProperty("shape_match", "edge_walk")
+                addProperty("shape_match", "walk_or_snap")
                 addProperty("costing", costing)
                 add(
                     "filters",
@@ -288,10 +458,10 @@ class ValhallaOnlineRoutingEngine(
             }.toString()
 
             val traceBody = postJson(traceEndpointUrl, tracePayload)
-            forbiddenPoints += extractForbiddenPointsFromTrace(
+            forbiddenPoints += extractForbiddenPointsForPolicy(
                 traceJson = traceBody,
                 decodedShape = decoded,
-                avoidCountries = avoidCountries,
+                policy = policy,
             )
         }
         return sampleEvenly(forbiddenPoints, maxSamples = 6)
@@ -314,7 +484,7 @@ class ValhallaOnlineRoutingEngine(
 
             val tracePayload = JsonObject().apply {
                 addProperty("encoded_polyline", shape)
-                addProperty("shape_match", "edge_walk")
+                addProperty("shape_match", "walk_or_snap")
                 addProperty("costing", costing)
                 add(
                     "filters",
@@ -563,6 +733,35 @@ class ValhallaOnlineRoutingEngine(
         flushTunnel(edges.size())
         flushToll(edges.size())
         return items
+    }
+
+    internal fun extractForbiddenPointsForPolicy(
+        traceJson: String,
+        decodedShape: List<GeoPoint>,
+        policy: JurisdictionPolicy,
+    ): List<GeoPoint> {
+        val traceRoot = JsonParser.parseString(traceJson).asJsonObject
+        val admins = traceRoot.getAsJsonArray("admins") ?: return emptyList()
+        val countryCodes = (0 until admins.size()).map { idx ->
+            admins[idx].asJsonObject.get("country_code")?.asString?.uppercase().orEmpty()
+        }
+        val edges = traceRoot.getAsJsonArray("edges") ?: return emptyList()
+
+        val result = mutableListOf<GeoPoint>()
+        for (edgeElem in edges) {
+            val edge = edgeElem.asJsonObject
+            val isToll = edge.get("toll")?.asBoolean == true
+            if (!isToll) continue
+            val adminIndex = edge.getAsJsonObject("end_node")?.get("admin_index")?.asInt ?: continue
+            val country = countryCodes.getOrNull(adminIndex) ?: continue
+            if (!isCountryTollForbidden(policy, country)) continue
+
+            val bsi = edge.get("begin_shape_index")?.asInt ?: continue
+            val esi = edge.get("end_shape_index")?.asInt ?: bsi
+            val midIndex = ((bsi + esi) / 2).coerceIn(0, decodedShape.lastIndex)
+            result += decodedShape[midIndex]
+        }
+        return result
     }
 
     internal fun extractForbiddenPointsFromTrace(

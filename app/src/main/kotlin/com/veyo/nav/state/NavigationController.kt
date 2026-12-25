@@ -40,6 +40,7 @@ import com.veyo.nav.domain.model.TrafficIncident
 import com.veyo.nav.domain.model.TrafficSeverity
 import com.veyo.nav.domain.model.TurnInstruction
 import com.veyo.nav.domain.model.VehicleProfile
+import com.veyo.nav.domain.model.VehicleType
 import com.veyo.nav.domain.model.VoiceGuidanceMode
 import com.veyo.nav.domain.model.Waypoint
 import com.veyo.nav.domain.model.WeatherSnapshot
@@ -74,6 +75,7 @@ enum class NavPanel {
     TRAFFIC,
     VEHICLE,
     SETTINGS,
+    PLANNING_CRITERIA,
     SEARCH,
     PACKS,
 }
@@ -83,10 +85,11 @@ enum class NavPanel {
  * Sub-screens edit a draft copy; nothing is applied or recalculated until the final Settings OK.
  */
 data class SettingsDraft(
-    val vehicleProfile: VehicleProfile,
+    val activeVehicleType: VehicleType,
+    val carProfile: VehicleProfile,
+    val camperProfile: VehicleProfile,
     val routeOptimization: RouteOptimization,
     val tollHandling: TollHandling,
-    val countryTollOverrides: Map<String, TollHandling>,
     val panPoiCategories: Set<PoiCategory>,
     val enabledCorridorTypes: Set<CorridorItemType>,
     val corridorProximity: CorridorProximityPreset,
@@ -99,12 +102,34 @@ data class SettingsDraft(
     val tomTomApiKey: String,
     val mapTilerApiKey: String,
 ) {
+    val vehicleProfile: VehicleProfile
+        get() = if (activeVehicleType == VehicleType.CAMPER) camperProfile else carProfile
+
+    val countryTollOverrides: Map<String, TollHandling>
+        get() = vehicleProfile.countryTollOverrides
+
+    fun profileFor(type: VehicleType): VehicleProfile =
+        if (type == VehicleType.CAMPER) camperProfile else carProfile
+
+    fun updateProfile(
+        type: VehicleType,
+        transform: (VehicleProfile) -> VehicleProfile,
+    ): SettingsDraft = if (type == VehicleType.CAMPER) {
+        copy(camperProfile = transform(camperProfile))
+    } else {
+        copy(carProfile = transform(carProfile))
+    }
+
+    fun updateActiveProfile(transform: (VehicleProfile) -> VehicleProfile): SettingsDraft =
+        updateProfile(activeVehicleType, transform)
+
     fun changeCountFrom(base: SettingsDraft): Int {
         var count = 0
-        if (vehicleProfile != base.vehicleProfile) count++
+        if (activeVehicleType != base.activeVehicleType) count++
+        if (carProfile != base.carProfile) count++
+        if (camperProfile != base.camperProfile) count++
         if (routeOptimization != base.routeOptimization) count++
         if (tollHandling != base.tollHandling) count++
-        if (countryTollOverrides != base.countryTollOverrides) count++
         if (panPoiCategories != base.panPoiCategories) count++
         if (enabledCorridorTypes != base.enabledCorridorTypes) count++
         if (corridorProximity != base.corridorProximity) count++
@@ -120,10 +145,15 @@ data class SettingsDraft(
     }
 
     fun affectsRouting(base: SettingsDraft): Boolean =
-        vehicleProfile != base.vehicleProfile ||
+        activeVehicleType != base.activeVehicleType ||
+            vehicleProfile.heightMeters != base.vehicleProfile.heightMeters ||
+            vehicleProfile.widthMeters != base.vehicleProfile.widthMeters ||
+            vehicleProfile.lengthMeters != base.vehicleProfile.lengthMeters ||
+            vehicleProfile.weightKg != base.vehicleProfile.weightKg ||
+            vehicleProfile.ferryPreference != base.vehicleProfile.ferryPreference ||
+            vehicleProfile.countryTollOverrides != base.vehicleProfile.countryTollOverrides ||
             routeOptimization != base.routeOptimization ||
-            tollHandling != base.tollHandling ||
-            countryTollOverrides != base.countryTollOverrides
+            tollHandling != base.tollHandling
 }
 
 data class NavigationUiState(
@@ -133,8 +163,10 @@ data class NavigationUiState(
     val intermediateWaypoints: List<GeoPoint> = emptyList(),
     val pendingMapTap: GeoPoint? = null,
     val pendingMapTapLabel: String? = null,
+    val pendingMapTapPoi: Poi? = null,
     val activeRoute: Route? = null,
     val alternativeRoutes: List<Route> = emptyList(),
+    val plannedRouteSlots: List<Route> = emptyList(),
     val isRouting: Boolean = false,
     val hasPendingRouteSettings: Boolean = false,
     val vehiclePosition: GeoPoint = DEFAULT_HOME_ORIGIN,
@@ -161,14 +193,17 @@ data class NavigationUiState(
     val isLiveDrivingActive: Boolean = false,
     val demoSpeedMultiplier: Double = 1.0,
     val vehicleProfile: VehicleProfile = VehicleProfile.defaultCar(),
+    val carProfile: VehicleProfile = VehicleProfile.defaultCar(),
+    val camperProfile: VehicleProfile = VehicleProfile.defaultCamper(),
     val routeOptimization: RouteOptimization = RouteOptimization.FASTEST,
     val tollHandling: TollHandling = TollHandling.WARN,
     val countryTollOverrides: Map<String, TollHandling> = emptyMap(),
-    val corridorLookaheadMeters: Double = 100_000.0,
+    val corridorLookaheadMeters: Double = 25_000.0,
     val corridorProximity: CorridorProximityPreset = CorridorProximityPreset.TIGHT,
     val corridorScrollOffsetMeters: Double = 0.0,
     val corridorWindowStartMeters: Double = 0.0,
-    val corridorAdaptiveHorizonMeters: Double = 50_000.0,
+    val corridorAdaptiveHorizonMeters: Double = 25_000.0,
+    val corridorReachesDestination: Boolean = false,
     val enabledCorridorTypes: Set<CorridorItemType> = CorridorItemType.entries.toSet(),
     val panPoiCategories: Set<PoiCategory> = setOf(
         PoiCategory.CAMPING,
@@ -225,10 +260,19 @@ data class NavigationUiState(
         }
 
     fun toSettingsDraft(): SettingsDraft = SettingsDraft(
-        vehicleProfile = vehicleProfile,
+        activeVehicleType = vehicleProfile.type,
+        carProfile = if (vehicleProfile.type == VehicleType.CAR) {
+            vehicleProfile.copy(countryTollOverrides = countryTollOverrides)
+        } else {
+            carProfile
+        },
+        camperProfile = if (vehicleProfile.type == VehicleType.CAMPER) {
+            vehicleProfile.copy(countryTollOverrides = countryTollOverrides)
+        } else {
+            camperProfile
+        },
         routeOptimization = routeOptimization,
         tollHandling = tollHandling,
-        countryTollOverrides = countryTollOverrides,
         panPoiCategories = panPoiCategories,
         enabledCorridorTypes = enabledCorridorTypes,
         corridorProximity = corridorProximity,
@@ -358,6 +402,7 @@ class NavigationController(
                         demoProgressMeters = playback.distanceMeters,
                         corridorWindowStartMeters = window.windowStartMeters,
                         corridorAdaptiveHorizonMeters = window.horizonMeters,
+                        corridorReachesDestination = window.reachesDestination,
                         visibleCorridorItems = window.items,
                         isDemoDriving = activelyMovingDemo,
                     )
@@ -546,6 +591,7 @@ class NavigationController(
                     destination = saved.destination,
                     intermediateWaypoints = saved.intermediateWaypoints,
                     activeRoute = route,
+                    plannedRouteSlots = listOfNotNull(route),
                     allCorridorItems = projected,
                     corridorScrollOffsetMeters = 0.0,
                     corridorWindowStartMeters = window.windowStartMeters,
@@ -559,13 +605,20 @@ class NavigationController(
                     demoSpeedMultiplier = saved.demoSpeedMultiplier,
                     isLiveDrivingActive = route != null && saved.isLiveNavigationActive && !saved.isDemoDriving,
                     vehicleProfile = saved.vehicleProfile,
+                    carProfile = saved.carProfile
+                        ?: if (saved.vehicleProfile.type == VehicleType.CAR) saved.vehicleProfile else VehicleProfile.defaultCar(),
+                    camperProfile = saved.camperProfile
+                        ?: if (saved.vehicleProfile.type == VehicleType.CAMPER) saved.vehicleProfile else VehicleProfile.defaultCamper(),
                     routeOptimization = saved.routeOptimization,
                     tollHandling = saved.tollHandling,
-                    countryTollOverrides = saved.countryTollOverrides,
+                    countryTollOverrides = saved.vehicleProfile.countryTollOverrides.ifEmpty { saved.countryTollOverrides },
                     corridorLookaheadMeters = saved.corridorLookaheadMeters,
                     corridorProximity = saved.corridorProximity,
                     voiceGuidanceMode = saved.voiceGuidanceMode,
                     panPoiCategories = saved.panPoiCategories,
+                    enabledCorridorTypes = saved.enabledCorridorTypes,
+                    terrainHillshadeEnabled = saved.terrainHillshadeEnabled,
+                    autoZoomEnabled = saved.autoZoomEnabled,
                     mapTheme = saved.mapTheme,
                     preferredProvider = saved.preferredProvider,
                     mapTilerApiKey = apiKey,
@@ -623,6 +676,7 @@ class NavigationController(
             it.copy(
                 pendingMapTap = point,
                 pendingMapTapLabel = null,
+                pendingMapTapPoi = null,
                 selectedCorridorItem = null,
                 selectedCorridorOpenedFromOverview = false,
                 selectedMapIncident = null,
@@ -640,7 +694,13 @@ class NavigationController(
 
     fun dismissMapTapMenu() {
         reverseGeocodeJob?.cancel()
-        _uiState.update { it.copy(pendingMapTap = null, pendingMapTapLabel = null) }
+        _uiState.update {
+            it.copy(
+                pendingMapTap = null,
+                pendingMapTapLabel = null,
+                pendingMapTapPoi = null,
+            )
+        }
     }
 
     fun routeToPendingTap() {
@@ -651,6 +711,7 @@ class NavigationController(
             it.copy(
                 pendingMapTap = null,
                 pendingMapTapLabel = null,
+                pendingMapTapPoi = null,
                 previewedSearchPoi = null,
                 avoidedRouteSections = emptyList(),
             )
@@ -670,6 +731,8 @@ class NavigationController(
                 origin = point,
                 vehiclePosition = point,
                 pendingMapTap = null,
+                pendingMapTapLabel = null,
+                pendingMapTapPoi = null,
                 isOriginCoveredOffline = offlinePackManager.isPointCoveredOffline(point),
                 statusBanner = "Start set — tap destination on map",
             )
@@ -691,7 +754,13 @@ class NavigationController(
         val tapped = state.pendingMapTap ?: return
         val dest = state.destination ?: return routeToPendingTap()
         val updatedStops = state.intermediateWaypoints + tapped
-        _uiState.update { it.copy(pendingMapTap = null) }
+        _uiState.update {
+            it.copy(
+                pendingMapTap = null,
+                pendingMapTapLabel = null,
+                pendingMapTapPoi = null,
+            )
+        }
         calculateRouteTo(
             destination = dest,
             intermediateWaypoints = updatedStops,
@@ -705,7 +774,13 @@ class NavigationController(
         val tappedLabel = state.pendingMapTapLabel
         val prevDest = state.destination ?: return routeToPendingTap()
         val updatedStops = state.intermediateWaypoints + prevDest
-        _uiState.update { it.copy(pendingMapTap = null, pendingMapTapLabel = null) }
+        _uiState.update {
+            it.copy(
+                pendingMapTap = null,
+                pendingMapTapLabel = null,
+                pendingMapTapPoi = null,
+            )
+        }
         calculateRouteTo(
             destination = tapped,
             intermediateWaypoints = updatedStops,
@@ -714,28 +789,31 @@ class NavigationController(
     }
 
     /**
-     * Clicking a search result closes Search, drops a highlighted preview pin on the map,
-     * and re-centers the camera directly on it so the user can inspect it on the map first.
-     * Tapping that pin on the map then opens the usual Route-there / Add-stop menu.
+     * Clicking a search result closes Search, drops a bold target pin on the map, re-centers on it,
+     * AND immediately opens the compact bottom action menu (Route here / Add stop / Set as start)
+     * so the user sees the exact pin AND can route in one tap.
      */
     fun onPoiSelected(poi: Poi) {
         scope.launch {
             val profile = _uiState.value.vehicleProfile
             val accessPoint = runCatching { poiRepository.resolveAccessPoint(poi, profile) }.getOrNull()
             val target = accessPoint?.location ?: poi.centroid
+            val apNote = accessPoint?.label?.let { " ($it)" }.orEmpty()
             _uiState.update {
                 it.copy(
                     activePanel = NavPanel.NONE,
                     previewedSearchPoi = poi,
-                    pendingMapTap = null,
-                    pendingMapTapLabel = null,
+                    pendingMapTap = target,
+                    pendingMapTapLabel = "${poi.name}$apNote",
+                    pendingMapTapPoi = poi,
                     selectedCorridorItem = null,
                     selectedMapIncident = null,
                     isCameraFollowing = false,
+                    cameraMode = CameraMode.TWO_D,
                     cameraFocusPoint = target,
                     cameraFocusBounds = emptyList(),
                     cameraFocusRequestId = it.cameraFocusRequestId + 1L,
-                    statusBanner = "Tap pin on map to route to ${poi.name}",
+                    statusBanner = null,
                 )
             }
         }
@@ -756,6 +834,7 @@ class NavigationController(
                 it.copy(
                     pendingMapTap = arrival,
                     pendingMapTapLabel = "${poi.name}$apNote",
+                    pendingMapTapPoi = poi,
                     selectedCorridorItem = null,
                     selectedMapIncident = null,
                     statusBanner = null,
@@ -923,12 +1002,15 @@ class NavigationController(
         _uiState.update {
             it.copy(
                 activeRoute = detour,
+                alternativeRoutes = emptyList(),
+                plannedRouteSlots = listOf(detour),
                 detourProposal = null,
                 activeTrafficIncidents = emptyList(),
                 allCorridorItems = projected,
                 corridorScrollOffsetMeters = 0.0,
                 corridorWindowStartMeters = window.windowStartMeters,
                 corridorAdaptiveHorizonMeters = window.horizonMeters,
+                corridorReachesDestination = window.reachesDestination,
                 visibleCorridorItems = window.items,
                 routeJurisdictionSummary = summary,
                 demoProgressMeters = 0.0,
@@ -1061,6 +1143,7 @@ class NavigationController(
                     intermediateWaypoints = intermediateWaypoints,
                     activeRoute = route,
                     alternativeRoutes = result.alternatives,
+                    plannedRouteSlots = listOf(route) + result.alternatives,
                     allCorridorItems = projected,
                     corridorScrollOffsetMeters = 0.0,
                     corridorWindowStartMeters = window.windowStartMeters,
@@ -1099,16 +1182,23 @@ class NavigationController(
         }
     }
 
-    fun onMapPoiClicked(name: String, point: GeoPoint) {
-        _uiState.update {
-            it.copy(
-                pendingMapTap = point,
-                pendingMapTapLabel = name,
-                selectedCorridorItem = null,
-                selectedMapIncident = null,
-                previewedSearchPoi = null,
-                statusBanner = null,
-            )
+    fun onMapPoiClicked(poi: Poi) {
+        reverseGeocodeJob?.cancel()
+        scope.launch {
+            val profile = _uiState.value.vehicleProfile
+            val accessPoint = runCatching { poiRepository.resolveAccessPoint(poi, profile) }.getOrNull()
+            val target = accessPoint?.location ?: poi.centroid
+            _uiState.update {
+                it.copy(
+                    pendingMapTap = target,
+                    pendingMapTapLabel = poi.name,
+                    pendingMapTapPoi = poi,
+                    selectedCorridorItem = null,
+                    selectedMapIncident = null,
+                    previewedSearchPoi = null,
+                    statusBanner = null,
+                )
+            }
         }
     }
 
@@ -1449,7 +1539,31 @@ class NavigationController(
     fun selectAlternativeRoute(route: Route) {
         val state = _uiState.value
         val currentPrimary = state.activeRoute ?: return
-        val newAlternatives = (state.alternativeRoutes.filter { it.id != route.id } + currentPrimary)
+        val slots = state.plannedRouteSlots.ifEmpty { listOf(currentPrimary) + state.alternativeRoutes }
+        val routeMid = if (route.geometry.isNotEmpty()) {
+            RouteGeometry.sampleAlongRoute(route, route.totalDistanceMeters * 0.5).location
+        } else {
+            state.vehiclePosition
+        }
+
+        // Clicking an already-selected route simply fits & centers it in its entirety on the map
+        if (route.id == currentPrimary.id) {
+            _uiState.update {
+                it.copy(
+                    isCameraFollowing = false,
+                    cameraMode = CameraMode.TWO_D,
+                    selectedCorridorItem = null,
+                    selectedMapIncident = null,
+                    cameraFocusPoint = routeMid,
+                    cameraFocusBounds = route.geometry,
+                    cameraFocusRequestId = it.cameraFocusRequestId + 1L,
+                )
+            }
+            return
+        }
+
+        // Keep original slot ordering intact; unselected slots become Alt 1, Alt 2 in slot order
+        val newAlternatives = slots.filter { it.id != route.id }
             .take(RouteRequest.MAX_ALTERNATIVES)
         val projected = corridorProjector.projectOntoRoute(
             route = route,
@@ -1474,10 +1588,12 @@ class NavigationController(
             it.copy(
                 activeRoute = route,
                 alternativeRoutes = newAlternatives,
+                plannedRouteSlots = slots,
                 allCorridorItems = projected,
                 corridorScrollOffsetMeters = 0.0,
                 corridorWindowStartMeters = window.windowStartMeters,
                 corridorAdaptiveHorizonMeters = window.horizonMeters,
+                corridorReachesDestination = window.reachesDestination,
                 visibleCorridorItems = window.items,
                 routeJurisdictionSummary = summary,
                 elevationProfile = null,
@@ -1485,6 +1601,13 @@ class NavigationController(
                 isDemoDriving = false,
                 currentSpeedKmh = 0,
                 currentSpeedLimitKmh = route.steps.firstOrNull()?.speedLimitKmh,
+                isCameraFollowing = false,
+                cameraMode = CameraMode.TWO_D,
+                selectedCorridorItem = null,
+                selectedMapIncident = null,
+                cameraFocusPoint = routeMid,
+                cameraFocusBounds = route.geometry,
+                cameraFocusRequestId = it.cameraFocusRequestId + 1L,
             )
         }
         persistCurrentState()
@@ -1753,6 +1876,7 @@ class NavigationController(
                 allCorridorItems = projected,
                 corridorWindowStartMeters = window.windowStartMeters,
                 corridorAdaptiveHorizonMeters = window.horizonMeters,
+                corridorReachesDestination = window.reachesDestination,
                 visibleCorridorItems = window.items,
             )
         }
@@ -1903,8 +2027,11 @@ class NavigationController(
                 destinationLabel = null,
                 intermediateWaypoints = emptyList(),
                 pendingMapTap = null,
+                pendingMapTapLabel = null,
+                pendingMapTapPoi = null,
                 activeRoute = null,
                 alternativeRoutes = emptyList(),
+                plannedRouteSlots = emptyList(),
                 allCorridorItems = emptyList(),
                 visibleCorridorItems = emptyList(),
                 selectedCorridorItem = null,
@@ -2073,6 +2200,8 @@ class NavigationController(
         _uiState.update { state ->
             state.copy(
                 vehicleProfile = normalized.vehicleProfile,
+                carProfile = normalized.carProfile,
+                camperProfile = normalized.camperProfile,
                 routeOptimization = normalized.routeOptimization,
                 tollHandling = normalized.tollHandling,
                 countryTollOverrides = normalized.countryTollOverrides,
@@ -2162,6 +2291,7 @@ class NavigationController(
                 enabledTypes = enabled,
                 currentVisibleCount = state.visibleCorridorItems.size,
                 currentHorizonMeters = state.corridorAdaptiveHorizonMeters,
+                maxHorizonMeters = state.corridorLookaheadMeters,
             )
             val window = corridorBuilder.buildAdaptiveWindow(
                 currentRouteDistanceMeters = state.demoProgressMeters,
@@ -2175,6 +2305,7 @@ class NavigationController(
                 corridorScrollOffsetMeters = nextOffset,
                 corridorWindowStartMeters = window.windowStartMeters,
                 corridorAdaptiveHorizonMeters = window.horizonMeters,
+                corridorReachesDestination = window.reachesDestination,
                 visibleCorridorItems = window.items,
             )
         }
@@ -2195,6 +2326,7 @@ class NavigationController(
                 corridorScrollOffsetMeters = 0.0,
                 corridorWindowStartMeters = window.windowStartMeters,
                 corridorAdaptiveHorizonMeters = window.horizonMeters,
+                corridorReachesDestination = window.reachesDestination,
                 visibleCorridorItems = window.items,
             )
         }
@@ -2215,6 +2347,7 @@ class NavigationController(
                 corridorLookaheadMeters = lookaheadMeters,
                 corridorWindowStartMeters = window.windowStartMeters,
                 corridorAdaptiveHorizonMeters = window.horizonMeters,
+                corridorReachesDestination = window.reachesDestination,
                 visibleCorridorItems = window.items,
             )
         }
@@ -2241,6 +2374,7 @@ class NavigationController(
                 enabledCorridorTypes = nextTypes,
                 corridorWindowStartMeters = window.windowStartMeters,
                 corridorAdaptiveHorizonMeters = window.horizonMeters,
+                corridorReachesDestination = window.reachesDestination,
                 visibleCorridorItems = window.items,
             )
         }
@@ -2567,6 +2701,33 @@ class NavigationController(
         }
     }
 
+    /**
+     * Fits the entire active route (plus visible alternatives) cleanly inside the map viewport.
+     */
+    fun centerEntireRoute() {
+        val state = _uiState.value
+        val route = state.activeRoute ?: return
+        if (route.geometry.isEmpty()) return
+        val boundsPoints = buildList {
+            addAll(route.geometry)
+            if (!state.isActivelyNavigating) {
+                state.alternativeRoutes.forEach { addAll(it.geometry) }
+            }
+        }
+        val mid = RouteGeometry.sampleAlongRoute(route, route.totalDistanceMeters * 0.5).location
+        _uiState.update {
+            it.copy(
+                isCameraFollowing = false,
+                cameraMode = CameraMode.TWO_D,
+                selectedCorridorItem = null,
+                selectedMapIncident = null,
+                cameraFocusPoint = mid,
+                cameraFocusBounds = boundsPoints,
+                cameraFocusRequestId = it.cameraFocusRequestId + 1L,
+            )
+        }
+    }
+
     fun dismissBanner() {
         _uiState.update { it.copy(statusBanner = null) }
     }
@@ -2618,6 +2779,8 @@ class NavigationController(
             intermediateWaypoints = state.intermediateWaypoints,
             activeRoute = state.activeRoute,
             vehicleProfile = state.vehicleProfile,
+            carProfile = state.carProfile,
+            camperProfile = state.camperProfile,
             mapTheme = state.mapTheme,
             preferredProvider = state.preferredProvider,
             mapTilerApiKey = state.mapTilerApiKey.takeIf { it.isNotBlank() },
@@ -2628,6 +2791,9 @@ class NavigationController(
             corridorProximity = state.corridorProximity,
             voiceGuidanceMode = state.voiceGuidanceMode,
             panPoiCategories = state.panPoiCategories,
+            enabledCorridorTypes = state.enabledCorridorTypes,
+            terrainHillshadeEnabled = state.terrainHillshadeEnabled,
+            autoZoomEnabled = state.autoZoomEnabled,
             routeOptimization = state.routeOptimization,
             isLiveNavigationActive = state.isLiveDrivingActive,
             isDemoDriving = state.isDemoDriving,

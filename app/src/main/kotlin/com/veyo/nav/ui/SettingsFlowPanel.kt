@@ -564,6 +564,7 @@ fun SettingsFlowPanel(
                 SettingsScreen.VEHICLE -> VehicleProfileScreen(
                     draft = draft,
                     onUpdate = { draft = it },
+                    onOpenCountries = { pushScreen(SettingsScreen.PLANNING_COUNTRIES) },
                 )
                 SettingsScreen.MAP_DISPLAY -> MapDisplayScreen(
                     draft = draft,
@@ -675,10 +676,9 @@ private fun SettingsHubScreen(
         draft.enabledCorridorTypes != baseDraft.enabledCorridorTypes ||
         draft.corridorProximity != baseDraft.corridorProximity ||
         draft.corridorLookaheadMeters != baseDraft.corridorLookaheadMeters
-    val vehicleChanged = draft.vehicleProfile.type != baseDraft.vehicleProfile.type ||
-        draft.vehicleProfile.heightMeters != baseDraft.vehicleProfile.heightMeters ||
-        draft.vehicleProfile.lengthMeters != baseDraft.vehicleProfile.lengthMeters ||
-        draft.vehicleProfile.weightKg != baseDraft.vehicleProfile.weightKg
+    val vehicleChanged = draft.activeVehicleType != baseDraft.activeVehicleType ||
+        draft.carProfile != baseDraft.carProfile ||
+        draft.camperProfile != baseDraft.camperProfile
     val mapChanged = draft.mapTheme != baseDraft.mapTheme ||
         draft.preferredProvider != baseDraft.preferredProvider ||
         draft.terrainHillshadeEnabled != baseDraft.terrainHillshadeEnabled ||
@@ -710,16 +710,21 @@ private fun SettingsHubScreen(
     } else {
         Icons.Default.DirectionsCar
     }
+    val vehicleTitleLabel = draft.vehicleProfile.displayName.takeIf { it.isNotBlank() }
+        ?: if (draft.vehicleProfile.type == VehicleType.CAMPER) "Campervan" else "Car"
+    val platePart = draft.vehicleProfile.licensePlate.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
     val vehicleSubtitle = if (draft.vehicleProfile.type == VehicleType.CAMPER) {
         String.format(
             Locale.US,
-            "Campervan • H %.1fm • L %.1fm • %.1ft",
+            "$vehicleTitleLabel$platePart • H %.1fm • W %.2fm • L %.1fm • %.1ft",
             draft.vehicleProfile.heightMeters,
+            draft.vehicleProfile.widthMeters,
             draft.vehicleProfile.lengthMeters,
             draft.vehicleProfile.weightKg / 1000.0,
         )
     } else {
-        "Car (Standard Auto)"
+        val colorPart = draft.vehicleProfile.vehicleColor.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
+        "$vehicleTitleLabel$platePart$colorPart"
     }
 
     val mapSubtitle = buildList {
@@ -857,16 +862,18 @@ private fun PlanningCriteriaScreen(
         }
 
         item {
-            SectionTitle("Per-Country Vignettes & Tolls")
+            val activeLabel = draft.vehicleProfile.displayName.takeIf { it.isNotBlank() }
+                ?: if (draft.activeVehicleType == VehicleType.CAMPER) "Campervan" else "Car"
+            SectionTitle("Per-Country Vignettes & Tolls ($activeLabel)")
             Spacer(Modifier.height(6.dp))
             SettingsMenuCard(
                 icon = Icons.Default.EuroSymbol,
                 accentColor = Color(0xFFD97706),
-                title = "Configure Country Passes & Avoidances",
+                title = "Vignettes & Tolls per Vehicle",
                 subtitle = if (activeOverrides.isNotBlank()) {
-                    activeOverrides
+                    "$activeLabel: $activeOverrides"
                 } else {
-                    "Tap to set vignettes owned (✓) or countries to avoid (✕)"
+                    "Set owned vignettes (✓) or countries to avoid (✕) per vehicle"
                 },
                 modified = draft.countryTollOverrides.isNotEmpty(),
                 onClick = onOpenCountries,
@@ -888,11 +895,11 @@ private fun PlanningCriteriaScreen(
                 checked = draft.vehicleProfile.ferryPreference == FerryPreference.AVOID,
                 onCheckedChange = { avoid ->
                     onUpdate(
-                        draft.copy(
-                            vehicleProfile = draft.vehicleProfile.copy(
+                        draft.updateActiveProfile { cur ->
+                            cur.copy(
                                 ferryPreference = if (avoid) FerryPreference.AVOID else FerryPreference.ALLOW,
-                            ),
-                        ),
+                            )
+                        },
                     )
                 },
             )
@@ -905,6 +912,10 @@ private fun CountryVignettesScreen(
     draft: SettingsDraft,
     onUpdate: (SettingsDraft) -> Unit,
 ) {
+    var editingType by remember { mutableStateOf(draft.activeVehicleType) }
+    val targetProfile = draft.profileFor(editingType)
+    val overrides = targetProfile.countryTollOverrides
+
     val countries = listOf(
         "CH" to "Switzerland",
         "AT" to "Austria",
@@ -919,14 +930,21 @@ private fun CountryVignettesScreen(
     )
 
     fun cycle(code: String) {
-        val next = draft.countryTollOverrides.toMutableMap()
+        val next = overrides.toMutableMap()
         when (next[code]) {
             null -> next[code] = TollHandling.ALLOW
             TollHandling.ALLOW -> next[code] = TollHandling.AVOID
             else -> next.remove(code)
         }
-        onUpdate(draft.copy(countryTollOverrides = next))
+        onUpdate(draft.updateProfile(editingType) { it.copy(countryTollOverrides = next) })
     }
+
+    val carTabLabel = draft.carProfile.displayName.takeIf { it.isNotBlank() }?.let { "Car ($it)" }
+        ?: draft.carProfile.licensePlate.takeIf { it.isNotBlank() }?.let { "Car ($it)" }
+        ?: "Car"
+    val camperTabLabel = draft.camperProfile.displayName.takeIf { it.isNotBlank() }?.let { "Camper ($it)" }
+        ?: draft.camperProfile.licensePlate.takeIf { it.isNotBlank() }?.let { "Camper ($it)" }
+        ?: "Campervan"
 
     LazyColumn(
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -935,20 +953,46 @@ private fun CountryVignettesScreen(
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                VeyoChoicePill(
+                    label = carTabLabel,
+                    selected = editingType == VehicleType.CAR,
+                    leadingIcon = Icons.Default.DirectionsCar,
+                    onClick = { editingType = VehicleType.CAR },
+                    modifier = Modifier.weight(1f),
+                    compact = true,
+                )
+                VeyoChoicePill(
+                    label = camperTabLabel,
+                    selected = editingType == VehicleType.CAMPER,
+                    leadingIcon = Icons.Default.AirportShuttle,
+                    onClick = { editingType = VehicleType.CAMPER },
+                    modifier = Modifier.weight(1f),
+                    compact = true,
+                )
+            }
+        }
+
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "Tap a country to cycle: ✓ Pass → ✕ Avoid → Default",
+                    text = "Saved per vehicle • Tap: ✓ Pass → ✕ Avoid → Default",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f),
                 )
-                if (draft.countryTollOverrides.isNotEmpty()) {
+                if (overrides.isNotEmpty()) {
                     VeyoChoicePill(
-                        label = "Reset All",
+                        label = "Reset",
                         selected = false,
-                        onClick = { onUpdate(draft.copy(countryTollOverrides = emptyMap())) },
+                        onClick = {
+                            onUpdate(draft.updateProfile(editingType) { it.copy(countryTollOverrides = emptyMap()) })
+                        },
                         compact = true,
                     )
                 }
@@ -961,7 +1005,7 @@ private fun CountryVignettesScreen(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 pair.forEach { (code, name) ->
-                    val mode = draft.countryTollOverrides[code]
+                    val mode = overrides[code]
                     CountryTollCard(
                         code = code,
                         name = name,
@@ -1099,13 +1143,14 @@ private fun PoisAndRouteBarScreen(
         }
 
         item {
-            SectionTitle("Route Bar Max Lookahead Horizon")
+            SectionTitle("Route Bar Sliding Window Length")
             Spacer(Modifier.height(6.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 listOf(
+                    25_000.0 to "25 km",
                     50_000.0 to "50 km",
                     100_000.0 to "100 km",
                     200_000.0 to "200 km",
@@ -1115,6 +1160,7 @@ private fun PoisAndRouteBarScreen(
                         selected = draft.corridorLookaheadMeters == meters,
                         onClick = { onUpdate(draft.copy(corridorLookaheadMeters = meters)) },
                         modifier = Modifier.weight(1f),
+                        compact = true,
                     )
                 }
             }
@@ -1254,17 +1300,46 @@ private fun RouteBarEventsSelectionScreen(
 private fun VehicleProfileScreen(
     draft: SettingsDraft,
     onUpdate: (SettingsDraft) -> Unit,
+    onOpenCountries: () -> Unit,
 ) {
     val profile = draft.vehicleProfile
-    val isCamper = profile.type == VehicleType.CAMPER
+    val isCamper = draft.activeVehicleType == VehicleType.CAMPER
 
-    fun adjust(hDelta: Double = 0.0, lDelta: Double = 0.0, wDelta: Double = 0.0) {
-        val updated = profile.copy(
-            heightMeters = ((profile.heightMeters + hDelta) * 10).toInt().coerceIn(12, 42) / 10.0,
-            lengthMeters = ((profile.lengthMeters + lDelta) * 10).toInt().coerceIn(30, 120) / 10.0,
-            weightKg = (profile.weightKg + wDelta).coerceIn(1_000.0, 12_000.0),
+    fun adjust(
+        hDelta: Double = 0.0,
+        widthDelta: Double = 0.0,
+        lDelta: Double = 0.0,
+        weightDelta: Double = 0.0,
+    ) {
+        onUpdate(
+            draft.updateActiveProfile { cur ->
+                cur.copy(
+                    heightMeters = ((cur.heightMeters + hDelta) * 10.0).toInt().coerceIn(12, 42) / 10.0,
+                    widthMeters = (kotlin.math.round((cur.widthMeters + widthDelta) * 20.0) / 20.0).coerceIn(1.50, 2.65),
+                    lengthMeters = ((cur.lengthMeters + lDelta) * 10.0).toInt().coerceIn(30, 120) / 10.0,
+                    weightKg = (cur.weightKg + weightDelta).coerceIn(1_000.0, 12_000.0),
+                )
+            },
         )
-        onUpdate(draft.copy(vehicleProfile = updated))
+    }
+
+    val carCardSub = buildList {
+        draft.carProfile.displayName.takeIf { it.isNotBlank() }?.let { add(it) }
+        draft.carProfile.licensePlate.takeIf { it.isNotBlank() }?.let { add(it) }
+    }.joinToString(" • ").ifBlank { "Standard passenger car" }
+
+    val camperCardSub = buildList {
+        draft.camperProfile.displayName.takeIf { it.isNotBlank() }?.let { add(it) }
+        draft.camperProfile.licensePlate.takeIf { it.isNotBlank() }?.let { add(it) }
+    }.joinToString(" • ").ifBlank { "Height, width, length & weight" }
+
+    val activeTollSummary = profile.countryTollOverrides.entries.joinToString("  ") { (code, mode) ->
+        val flag = countryFlag(code)
+        when (mode) {
+            TollHandling.ALLOW -> "$flag $code ✓"
+            TollHandling.AVOID -> "$flag $code ✕"
+            else -> "$flag $code"
+        }
     }
 
     LazyColumn(
@@ -1272,7 +1347,7 @@ private fun VehicleProfileScreen(
         modifier = Modifier.fillMaxSize(),
     ) {
         item {
-            SectionTitle("Vehicle Type")
+            SectionTitle("Active Vehicle")
             Spacer(Modifier.height(8.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1280,27 +1355,67 @@ private fun VehicleProfileScreen(
             ) {
                 VehicleTypeCard(
                     title = "Car",
-                    subtitle = "Standard passenger car",
+                    subtitle = carCardSub,
                     icon = Icons.Default.DirectionsCar,
                     selected = !isCamper,
-                    onClick = {
-                        val ferry = profile.ferryPreference
-                        onUpdate(draft.copy(vehicleProfile = VehicleProfile.defaultCar().copy(ferryPreference = ferry)))
-                    },
+                    onClick = { onUpdate(draft.copy(activeVehicleType = VehicleType.CAR)) },
                     modifier = Modifier.weight(1f),
                 )
                 VehicleTypeCard(
                     title = "Campervan",
-                    subtitle = "Height, length & weight aware",
+                    subtitle = camperCardSub,
                     icon = Icons.Default.AirportShuttle,
                     selected = isCamper,
-                    onClick = {
-                        val ferry = profile.ferryPreference
-                        onUpdate(draft.copy(vehicleProfile = VehicleProfile.defaultCamper().copy(ferryPreference = ferry)))
-                    },
+                    onClick = { onUpdate(draft.copy(activeVehicleType = VehicleType.CAMPER)) },
                     modifier = Modifier.weight(1f),
                 )
             }
+        }
+
+        item {
+            SectionTitle(if (isCamper) "Campervan Details (Optional)" else "Car Details (Optional)")
+            Spacer(Modifier.height(6.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = profile.displayName,
+                    onValueChange = { v -> onUpdate(draft.updateActiveProfile { it.copy(displayName = v) }) },
+                    label = { Text(if (isCamper) "Campervan Name (e.g. Grand California)" else "Car Name (e.g. Daily Car)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = profile.vehicleColor,
+                        onValueChange = { v -> onUpdate(draft.updateActiveProfile { it.copy(vehicleColor = v) }) },
+                        label = { Text("Color") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedTextField(
+                        value = profile.licensePlate,
+                        onValueChange = { v -> onUpdate(draft.updateActiveProfile { it.copy(licensePlate = v.uppercase()) }) },
+                        label = { Text("Number Plate") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+
+        item {
+            SectionTitle("Vignettes & Country Tolls for This Vehicle")
+            Spacer(Modifier.height(6.dp))
+            SettingsMenuCard(
+                icon = Icons.Default.EuroSymbol,
+                accentColor = Color(0xFFD97706),
+                title = if (isCamper) "Campervan Vignettes & Tolls" else "Car Vignettes & Tolls",
+                subtitle = activeTollSummary.ifBlank { "No country overrides set — tap to configure" },
+                modified = profile.countryTollOverrides.isNotEmpty(),
+                onClick = onOpenCountries,
+            )
         }
 
         if (isCamper) {
@@ -1315,6 +1430,12 @@ private fun VehicleProfileScreen(
                         onPlus = { adjust(hDelta = 0.1) },
                     )
                     VehicleDimensionRow(
+                        label = "Width",
+                        value = String.format(Locale.US, "%.2f m", profile.widthMeters),
+                        onMinus = { adjust(widthDelta = -0.05) },
+                        onPlus = { adjust(widthDelta = 0.05) },
+                    )
+                    VehicleDimensionRow(
                         label = "Length",
                         value = String.format(Locale.US, "%.1f m", profile.lengthMeters),
                         onMinus = { adjust(lDelta = -0.2) },
@@ -1323,8 +1444,8 @@ private fun VehicleProfileScreen(
                     VehicleDimensionRow(
                         label = "Weight",
                         value = String.format(Locale.US, "%.2f t", profile.weightKg / 1000.0),
-                        onMinus = { adjust(wDelta = -250.0) },
-                        onPlus = { adjust(wDelta = 250.0) },
+                        onMinus = { adjust(weightDelta = -250.0) },
+                        onPlus = { adjust(weightDelta = 250.0) },
                     )
                 }
             }

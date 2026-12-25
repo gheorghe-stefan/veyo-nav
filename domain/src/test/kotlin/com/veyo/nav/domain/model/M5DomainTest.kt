@@ -256,6 +256,25 @@ class M5DomainTest {
     }
 
     @Test
+    fun `elevation profile smooths SRTM hillside pixel jitter so gentle 5 percent road does not show fake 12 percent spikes`() {
+        // 3.5 km hillside descent at true 5% grade (575m -> 400m) sampled every 100m
+        // with realistic ±9m SRTM embankment noise (which previously spiked to 14%+!)
+        val distances = (0..35).map { it * 100.0 }
+        val noisePattern = listOf(0.0, 8.0, -7.0, 5.0, -9.0, 6.0, -4.0, 7.0, -6.0)
+        val rawNoisyAltitudes = distances.mapIndexed { i, d ->
+            val trueAlt = 575.0 - d * 0.05
+            trueAlt + noisePattern[i % noisePattern.size]
+        }
+
+        val profile = RouteElevationProfile.fromRawAltitudes(distances, rawNoisyAltitudes)!!
+        assertFalse(
+            profile.hasSteepCamperGrade,
+            "Expected smoothed 5% hillside descent to stay below 8%, got ${profile.maxGradePercent}%",
+        )
+        assertTrue(profile.maxGradePercent in 3.5..7.5, "Actual max grade was ${profile.maxGradePercent}%")
+    }
+
+    @Test
     fun `coordinate parser accepts decimal lat lon formats and rejects invalid coordinates`() {
         val comma = CoordinateParser.parse("47.5031, 9.7471")
         assertNotNull(comma)

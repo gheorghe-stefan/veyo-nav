@@ -213,4 +213,45 @@ class CorridorTimelineBuilderTest {
         assertEquals(30_000.0, scrolledForward.windowStartMeters, 1e-6)
         assertEquals(listOf("e3"), scrolledForward.items.map { it.id })
     }
+
+    @Test
+    fun `sliding window reachesDestination is true only when finish enters the window`() {
+        val items = listOf(
+            CorridorTimelineItem("t1", CorridorItemType.TUNNEL, 12_000.0, "Tunnel"),
+            CorridorTimelineItem("f1", CorridorItemType.FUEL, 58_000.0, "Fuel"),
+        )
+
+        // 68 km route with 25 km sliding window: at start (0..25 km), end is NOT in window
+        val atStart = builder.buildAdaptiveWindow(
+            currentRouteDistanceMeters = 0.0,
+            scrollOffsetMeters = 0.0,
+            totalRouteLengthMeters = 68_000.0,
+            items = items,
+            maxHorizonMeters = 25_000.0,
+        )
+        assertEquals(false, atStart.reachesDestination)
+        assertEquals(25_000.0, atStart.horizonMeters, 1e-6)
+
+        // Scrolled halfway (20..45 km): end still NOT in window
+        val atMid = builder.buildAdaptiveWindow(
+            currentRouteDistanceMeters = 0.0,
+            scrollOffsetMeters = 20_000.0,
+            totalRouteLengthMeters = 68_000.0,
+            items = items,
+            maxHorizonMeters = 25_000.0,
+        )
+        assertEquals(false, atMid.reachesDestination)
+
+        // Scrolled to end (43..68 km): end IS in window and full 25 km width is preserved
+        val atEnd = builder.buildAdaptiveWindow(
+            currentRouteDistanceMeters = 0.0,
+            scrollOffsetMeters = 48_000.0,
+            totalRouteLengthMeters = 68_000.0,
+            items = items,
+            maxHorizonMeters = 25_000.0,
+        )
+        assertEquals(true, atEnd.reachesDestination)
+        assertEquals(43_000.0, atEnd.windowStartMeters, 1e-6)
+        assertEquals(25_000.0, atEnd.horizonMeters, 1e-6)
+    }
 }

@@ -8,9 +8,11 @@ import com.veyo.nav.domain.model.EuropeanJurisdictions
 import com.veyo.nav.domain.model.GeoPoint
 import com.veyo.nav.domain.model.NavigationSessionSnapshot
 import com.veyo.nav.domain.model.Route
+import com.veyo.nav.domain.model.RouteOptimization
 import com.veyo.nav.domain.model.RouteRequest
 import com.veyo.nav.domain.model.TollHandling
 import com.veyo.nav.domain.model.VehicleProfile
+import com.veyo.nav.domain.model.VehicleType
 import com.veyo.nav.domain.model.Waypoint
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -47,7 +49,8 @@ class M4DataTest {
             ),
         )
         assertTrue(warnPayload.contains("\"use_tolls\":1.0"))
-        assertTrue(warnPayload.contains("\"use_highways\":1.0"))
+        assertTrue(warnPayload.contains("\"use_highways\":0.75"))
+        assertTrue(warnPayload.contains("\"country_crossing_cost\":30"))
     }
 
     @Test
@@ -95,6 +98,48 @@ class M4DataTest {
     }
 
     @Test
+    fun `session repository persists independent car and campervan vignettes and identity details`(
+        @TempDir tempDir: File,
+    ) = runTest {
+        val repo = AtomicFileSessionRepository(File(tempDir, "per_vehicle_session.properties"))
+        val car = VehicleProfile.defaultCar().copy(
+            displayName = "Audi A4",
+            vehicleColor = "Silver",
+            licensePlate = "SG 11111",
+            countryTollOverrides = mapOf("CH" to TollHandling.ALLOW, "AT" to TollHandling.ALLOW),
+        )
+        val camper = VehicleProfile.defaultCamper().copy(
+            displayName = "Grand California",
+            vehicleColor = "White",
+            licensePlate = "SG 22222",
+            widthMeters = 2.05,
+            countryTollOverrides = mapOf("CH" to TollHandling.ALLOW, "AT" to TollHandling.AVOID),
+        )
+        val snapshot = NavigationSessionSnapshot(
+            origin = GeoPoint(47.386, 9.518),
+            vehicleProfile = camper,
+            carProfile = car,
+            camperProfile = camper,
+            countryTollOverrides = camper.countryTollOverrides,
+        )
+
+        repo.save(snapshot)
+        val restored = repo.load()
+
+        assertEquals(VehicleType.CAMPER, restored?.vehicleProfile?.type)
+        assertEquals("Grand California", restored?.camperProfile?.displayName)
+        assertEquals("White", restored?.camperProfile?.vehicleColor)
+        assertEquals("SG 22222", restored?.camperProfile?.licensePlate)
+        assertEquals(2.05, restored?.camperProfile?.widthMeters)
+        assertEquals(TollHandling.AVOID, restored?.camperProfile?.countryTollOverrides?.get("AT"))
+
+        assertEquals("Audi A4", restored?.carProfile?.displayName)
+        assertEquals("Silver", restored?.carProfile?.vehicleColor)
+        assertEquals("SG 11111", restored?.carProfile?.licensePlate)
+        assertEquals(TollHandling.ALLOW, restored?.carProfile?.countryTollOverrides?.get("AT"))
+    }
+
+    @Test
     fun `valhalla extracts forbidden AT toll edges while keeping CH allowed`() {
         val router = ValhallaOnlineRoutingEngine()
         val policy = EuropeanJurisdictions.policyFor(
@@ -123,5 +168,110 @@ class M4DataTest {
         val forbidden = router.extractForbiddenPointsFromTrace(traceJson, decodedShape, setOf("AT"))
         assertEquals(1, forbidden.size)
         assertEquals(decodedShape[2], forbidden.first())
+    }
+
+    @Test
+    fun `explicit owned AT and CH vignettes take precedence over generic AVOID default tolls`() {
+        val router = ValhallaOnlineRoutingEngine()
+        val policy = EuropeanJurisdictions.policyFor(
+            defaultHandling = TollHandling.AVOID,
+            countryOverrides = mapOf("CH" to TollHandling.ALLOW, "AT" to TollHandling.ALLOW),
+        )
+        assertTrue(router.hasMixedPerCountryTollPolicy(policy))
+        assertEquals(false, router.isCountryTollForbidden(policy, "CH"))
+        assertEquals(false, router.isCountryTollForbidden(policy, "AT"))
+        assertEquals(true, router.isCountryTollForbidden(policy, "IT"))
+
+        val decodedShape = listOf(
+            GeoPoint(47.38, 9.52), // 0: CH A13
+            GeoPoint(47.36, 9.61), // 1: AT A14 (Kriessern/Mäder -> Bregenz)
+            GeoPoint(47.48, 9.72), // 2: AT A14
+            GeoPoint(46.00, 11.12), // 3: IT A22 (excluded via default AVOID)
+        )
+        val traceJson = """
+            {
+              "admins": [{"country_code": "CH"}, {"country_code": "AT"}, {"country_code": "IT"}],
+              "edges": [
+                {"toll": true, "begin_shape_index": 0, "end_shape_index": 1, "end_node": {"admin_index": 0}},
+                {"toll": true, "begin_shape_index": 1, "end_shape_index": 2, "end_node": {"admin_index": 1}},
+                {"toll": true, "begin_shape_index": 2, "end_shape_index": 3, "end_node": {"admin_index": 2}}
+              ]
+            }
+        """.trimIndent()
+
+        val forbidden = router.extractForbiddenPointsForPolicy(traceJson, decodedShape, policy)
+        assertEquals(1, forbidden.size)
+        assertEquals(decodedShape[2], forbidden.first())
+    }
+
+    @Test
+    fun `valhalla distinct route check separates divergent corridors while filtering duplicates`() {
+        val router = ValhallaOnlineRoutingEngine()
+        val kriessernRoute = Route(
+            id = "primary",
+            geometry = listOf(
+                GeoPoint(47.386, 9.518),
+                GeoPoint(47.358, 9.607), // Kriessern / Mäder
+                GeoPoint(47.372, 9.658), // Altach A14
+                GeoPoint(47.503, 9.747), // Bregenz
+            ),
+            totalDistanceMeters = 32_000.0,
+            estimatedDurationSeconds = 2_200L,
+            steps = emptyList(),
+        )
+        val diepoldsauAlt = Route(
+            id = "alt",
+            geometry = listOf(
+                GeoPoint(47.386, 9.518),
+                GeoPoint(47.415, 9.635), // Balgach / Widnau / Diepoldsau
+                GeoPoint(47.392, 9.665), // Hohenems A14
+                GeoPoint(47.503, 9.747), // Bregenz
+            ),
+            totalDistanceMeters = 32_400.0,
+            estimatedDurationSeconds = 2_260L,
+            steps = emptyList(),
+        )
+        assertEquals(false, router.isDistinctRoute(kriessernRoute, kriessernRoute))
+        assertEquals(true, router.isDistinctRoute(diepoldsauAlt, kriessernRoute))
+    }
+
+    @Test
+    fun `valhalla ranks primary strictly by fastest time or shortest distance criteria`() {
+        val router = ValhallaOnlineRoutingEngine()
+        val diepoldsau = Route(
+            id = "diepoldsau",
+            geometry = listOf(GeoPoint(47.386, 9.518), GeoPoint(47.988, 10.240)),
+            totalDistanceMeters = 110_200.0,
+            estimatedDurationSeconds = 5_460L, // 1h 31m
+            steps = emptyList(),
+        )
+        val altach = Route(
+            id = "altach",
+            geometry = listOf(GeoPoint(47.386, 9.518), GeoPoint(47.988, 10.240)),
+            totalDistanceMeters = 112_900.0,
+            estimatedDurationSeconds = 5_220L, // 1h 27m (faster!)
+            steps = emptyList(),
+        )
+        val scenicShort = Route(
+            id = "scenic",
+            geometry = listOf(GeoPoint(47.386, 9.518), GeoPoint(47.988, 10.240)),
+            totalDistanceMeters = 104_500.0, // shortest distance!
+            estimatedDurationSeconds = 6_400L,
+            steps = emptyList(),
+        )
+
+        val byFastest = router.rankRoutesByOptimization(
+            listOf(diepoldsau, altach, scenicShort),
+            RouteOptimization.FASTEST,
+        )
+        assertEquals("altach", byFastest.first().id)
+        assertEquals("diepoldsau", byFastest[1].id)
+
+        val byShortest = router.rankRoutesByOptimization(
+            listOf(diepoldsau, altach, scenicShort),
+            RouteOptimization.SHORTEST,
+        )
+        assertEquals("scenic", byShortest.first().id)
+        assertEquals("diepoldsau", byShortest[1].id)
     }
 }

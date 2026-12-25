@@ -93,6 +93,7 @@ data class AdaptiveCorridorWindow(
     val windowStartMeters: Double,
     val horizonMeters: Double,
     val items: List<CorridorTimelineItem>,
+    val reachesDestination: Boolean = false,
 )
 
 /**
@@ -148,10 +149,11 @@ class CorridorTimelineBuilder {
         require(maxVisibleItems > 0) { "maxVisibleItems must be > 0" }
 
         val remainingTotal = (totalRouteLengthMeters - currentRouteDistanceMeters).coerceAtLeast(0.0)
-        val clampedScroll = scrollOffsetMeters.coerceIn(0.0, (remainingTotal - minHorizonMeters).coerceAtLeast(0.0))
-        val windowStart = currentRouteDistanceMeters + clampedScroll
-        val remainingFromWindow = (totalRouteLengthMeters - windowStart).coerceAtLeast(minHorizonMeters)
         val effectiveMaxHorizon = maxHorizonMeters.coerceAtLeast(minHorizonMeters)
+        val maxScrollForFullWindow = (remainingTotal - minHorizonMeters).coerceAtLeast(0.0)
+        val clampedScroll = scrollOffsetMeters.coerceIn(0.0, maxScrollForFullWindow)
+        var windowStart = currentRouteDistanceMeters + clampedScroll
+        var remainingFromWindow = (totalRouteLengthMeters - windowStart).coerceAtLeast(0.0)
 
         val upcoming = items
             .asSequence()
@@ -164,29 +166,44 @@ class CorridorTimelineBuilder {
             val capped = upcoming.take(maxVisibleItems)
             val farthestDelta = (capped.last().routeDistanceMeters - windowStart).coerceAtLeast(0.0)
             val adaptiveHorizon = (farthestDelta * 1.18).coerceIn(minHorizonMeters, effectiveMaxHorizon)
+            val reachesEnd = totalRouteLengthMeters > 0.0 &&
+                (windowStart + adaptiveHorizon) >= (totalRouteLengthMeters - 150.0)
             return AdaptiveCorridorWindow(
                 windowStartMeters = windowStart,
                 horizonMeters = adaptiveHorizon,
                 items = capped,
+                reachesDestination = reachesEnd,
             )
         }
 
+        // True sliding window at the end of the route: keep full window width [totalLen - W .. totalLen]
+        // instead of squishing the window down to 5 km when scrolled to the finish.
+        if (remainingTotal > effectiveMaxHorizon && remainingFromWindow < effectiveMaxHorizon) {
+            windowStart = (totalRouteLengthMeters - effectiveMaxHorizon).coerceAtLeast(currentRouteDistanceMeters)
+            remainingFromWindow = (totalRouteLengthMeters - windowStart).coerceAtLeast(0.0)
+        }
+        val finalUpcoming = items
+            .asSequence()
+            .filter { it.type in enabledTypes }
+            .filter { it.routeDistanceMeters >= windowStart && it.routeDistanceMeters <= windowStart + effectiveMaxHorizon }
+            .sortedWith(compareBy<CorridorTimelineItem> { it.routeDistanceMeters }.thenBy { it.id })
+            .take(maxVisibleItems)
+            .toList()
         val expandedHorizon = remainingFromWindow.coerceIn(minHorizonMeters, effectiveMaxHorizon)
+        val reachesEnd = totalRouteLengthMeters > 0.0 &&
+            (windowStart + expandedHorizon) >= (totalRouteLengthMeters - 150.0)
         return AdaptiveCorridorWindow(
             windowStartMeters = windowStart,
             horizonMeters = expandedHorizon,
-            items = upcoming,
+            items = finalUpcoming,
+            reachesDestination = reachesEnd,
         )
     }
 
     /**
-     * Event-aware Route Bar scroll helper:
-     * - Over dense sections: moves smoothly at 1× precision.
-     * - Over empty stretches (no visible events in the current window): accelerates 6× through the
-     *   dead zone and automatically brakes right as the next event cluster enters the window so
-     *   you reach upcoming incidents/tolls/ferries quickly without overshooting them.
-     * - Over sparse stretches (<= 1 visible item): accelerates 3× toward the next event cluster.
-     * - Never scrolls backward behind the vehicle (`>= 0.0`).
+     * Event-aware Route Bar sliding-window scroll helper:
+     * - Slides the window forward toward the destination or back toward the vehicle (clamped >= 0).
+     * - Stops cleanly as soon as the destination enters the top of the sliding window.
      */
     fun computeSmartScrollOffset(
         currentRouteDistanceMeters: Double,
@@ -198,9 +215,15 @@ class CorridorTimelineBuilder {
         currentVisibleCount: Int,
         currentHorizonMeters: Double = 5_000.0,
         minHorizonMeters: Double = 5_000.0,
+        maxHorizonMeters: Double = 25_000.0,
     ): Double {
-        val maxOffset = (totalRouteLengthMeters - currentRouteDistanceMeters - minHorizonMeters)
-            .coerceAtLeast(0.0)
+        val remainingTotal = (totalRouteLengthMeters - currentRouteDistanceMeters).coerceAtLeast(0.0)
+        val effectiveWindow = if (currentVisibleCount >= 5) {
+            minHorizonMeters
+        } else {
+            maxHorizonMeters.coerceAtLeast(minHorizonMeters)
+        }
+        val maxOffset = (remainingTotal - effectiveWindow).coerceAtLeast(0.0)
         if (maxOffset <= 0.0) return 0.0
 
         val currentWindowStart = currentRouteDistanceMeters + currentScrollOffsetMeters
