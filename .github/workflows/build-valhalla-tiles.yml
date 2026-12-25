@@ -74,7 +74,21 @@ jobs:
       - name: Build requested Valhalla routing packs
         run: |
           set -euo pipefail
-          mkdir -p /tmp/out/entries
+          mkdir -p /tmp/out/entries /tmp/osm/shared
+
+          # Build admin boundaries and timezones ONCE on the unclipped merged PBF so countries
+          # (CH, AT, LI, DE/Bayern, BW, etc.) are complete rather than clipped & skipped.
+          docker run --rm -v /tmp/osm:/data "$VALHALLA_IMAGE" \
+            valhalla_build_config \
+            --mjolnir-admin /data/shared/admins.sqlite \
+            --mjolnir-timezone /data/shared/timezones.sqlite \
+            > /tmp/osm/shared/admin_config.json
+
+          docker run --rm -v /tmp/osm:/data "$VALHALLA_IMAGE" \
+            valhalla_build_admins -c /data/shared/admin_config.json /data/merged.osm.pbf
+
+          docker run --rm -v /tmp/osm:/data "$VALHALLA_IMAGE" \
+            bash -c "valhalla_build_timezones > /data/shared/timezones.sqlite"
 
           build_pack() {
             local PACK_ID="$1"
@@ -85,6 +99,8 @@ jobs:
             echo "=== Building $PACK_ID ($BBOX) ==="
             rm -rf "$WORK"
             mkdir -p "$WORK/tiles"
+            cp /tmp/osm/shared/admins.sqlite "$WORK/tiles/admins.sqlite"
+            cp /tmp/osm/shared/timezones.sqlite "$WORK/tiles/timezones.sqlite"
 
             osmium extract -b "$BBOX" --strategy=smart /tmp/osm/merged.osm.pbf -o "$WORK/${PACK_ID}.osm.pbf"
             ls -lh "$WORK/${PACK_ID}.osm.pbf"
@@ -97,11 +113,7 @@ jobs:
               --mjolnir-admin /data/tiles/admins.sqlite \
               > "$WORK/valhalla.json"
 
-            # Build admin boundaries (needed for offline country borders & per-country vignettes)
-            docker run --rm -v "$WORK:/data" "$VALHALLA_IMAGE" \
-              valhalla_build_admins -c /data/valhalla.json "/data/${PACK_ID}.osm.pbf"
-
-            # Build routing tiles
+            # Build routing tiles using the unclipped admin & timezone databases
             docker run --rm -v "$WORK:/data" "$VALHALLA_IMAGE" \
               valhalla_build_tiles -c /data/valhalla.json "/data/${PACK_ID}.osm.pbf"
 
@@ -109,11 +121,14 @@ jobs:
             docker run --rm -v "$WORK:/data" "$VALHALLA_IMAGE" \
               valhalla_build_extract -c /data/valhalla.json -v
 
-            # Smoke test: Altstaetten -> Bregenz route must succeed
-            docker run --rm -v "$WORK:/data" "$VALHALLA_IMAGE" \
-              valhalla_run_route -c /data/valhalla.json \
-              -j '{"locations":[{"lat":47.377,"lon":9.546},{"lat":47.503,"lon":9.747}],"costing":"auto"}' \
-              | grep -q '"status":0'
+            # Remove loose tiles so the smoke test proves the .tar works standalone (matching Android)
+            rm -rf "$WORK/tiles"
+
+            # Smoke test: Altstaetten -> Bregenz route must succeed from the .tar extract alone
+            ROUTE_OUT=$(docker run --rm -v "$WORK:/data" "$VALHALLA_IMAGE" \
+              valhalla_service /data/valhalla.json route \
+              '{"locations":[{"lat":47.377,"lon":9.546},{"lat":47.503,"lon":9.747}],"costing":"auto"}')
+            echo "$ROUTE_OUT" | grep -q '"status":0'
 
             cp "$WORK/${TAR_NAME}" "/tmp/out/${TAR_NAME}"
             local SIZE_BYTES
@@ -144,7 +159,7 @@ jobs:
             build_pack "dach-core" "5.95,45.80,14.50,49.00"
           fi
 
-          rm -f /tmp/osm/merged.osm.pbf
+          rm -rf /tmp/osm/shared /tmp/osm/merged.osm.pbf
 
       - name: Generate merged manifest.json
         env:
