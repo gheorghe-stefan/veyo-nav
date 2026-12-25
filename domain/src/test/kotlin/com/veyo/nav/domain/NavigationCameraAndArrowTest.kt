@@ -23,8 +23,8 @@ class NavigationCameraAndArrowTest {
 
         assertTrue(city3d.zoom > rural3d.zoom)
         assertTrue(rural3d.zoom > autobahn3d.zoom)
-        assertEquals(17.2, city3d.zoom, 0.01)
-        assertEquals(14.5, autobahn3d.zoom, 0.01)
+        assertEquals(17.7, city3d.zoom, 0.01)
+        assertEquals(15.2, autobahn3d.zoom, 0.01)
 
         val city2d = NavigationCameraPolicy.computeTarget(CameraMode.TWO_D, 25.0, null, null)
         val autobahn2d = NavigationCameraPolicy.computeTarget(CameraMode.TWO_D, 130.0, null, null)

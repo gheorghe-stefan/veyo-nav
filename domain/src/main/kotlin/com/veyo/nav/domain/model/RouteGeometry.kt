@@ -38,11 +38,101 @@ data class ManeuverArrowOverlay(
 )
 
 /**
+ * Zoom-adaptive rendering Level-of-Detail tier for route polylines.
+ * Turn-by-turn snapping and maneuver arrows always use full-precision `route.geometry`.
+ */
+enum class RouteLodTier(val toleranceMeters: Double) {
+    OVERVIEW(220.0), // Europe / multi-country overview (zoom < 9.5)
+    REGIONAL(35.0),  // Regional corridor (zoom 9.5 .. < 13.0)
+    STREET(0.0),     // Full street precision (zoom >= 13.0)
+}
+
+/**
  * Pure geodesic utilities for paved-road route polylines (WGS84 spherical approximation).
+ * Uses a lightweight cached chunked bounding-box + cumulative-distance index per polyline so
+ * long European routes (1,800+ km, 35,000+ vertices) run in sub-millisecond time with zero GC churn.
  */
 object RouteGeometry {
     private const val EARTH_RADIUS_METERS = 6_371_000.0
     private const val METERS_PER_DEGREE_LAT = 111_320.0
+    private const val CHUNK_SIZE = 64
+    private const val MAX_CACHED_ROUTES = 12
+
+    private class RouteIndex(geometry: List<GeoPoint>) {
+        val size: Int = geometry.size
+        val lats = DoubleArray(size)
+        val lons = DoubleArray(size)
+        val cumDistMeters = DoubleArray(size)
+        val segCount: Int = (size - 1).coerceAtLeast(0)
+        val chunkCount: Int = if (segCount == 0) 0 else (segCount + CHUNK_SIZE - 1) / CHUNK_SIZE
+        val chunkMinLat = DoubleArray(chunkCount)
+        val chunkMaxLat = DoubleArray(chunkCount)
+        val chunkMinLon = DoubleArray(chunkCount)
+        val chunkMaxLon = DoubleArray(chunkCount)
+
+        @Volatile
+        var overviewGeometry: List<GeoPoint>? = null
+
+        @Volatile
+        var regionalGeometry: List<GeoPoint>? = null
+
+        init {
+            if (size > 0) {
+                lats[0] = geometry[0].latitude
+                lons[0] = geometry[0].longitude
+                cumDistMeters[0] = 0.0
+                for (i in 1 until size) {
+                    val p = geometry[i]
+                    lats[i] = p.latitude
+                    lons[i] = p.longitude
+                    cumDistMeters[i] = cumDistMeters[i - 1] + distanceMeters(geometry[i - 1], p)
+                }
+                for (c in 0 until chunkCount) {
+                    val startSeg = c * CHUNK_SIZE
+                    val endSegExclusive = (startSeg + CHUNK_SIZE).coerceAtMost(segCount)
+                    var minLat = Double.POSITIVE_INFINITY
+                    var maxLat = Double.NEGATIVE_INFINITY
+                    var minLon = Double.POSITIVE_INFINITY
+                    var maxLon = Double.NEGATIVE_INFINITY
+                    for (i in startSeg..endSegExclusive) {
+                        val lat = lats[i]
+                        val lon = lons[i]
+                        if (lat < minLat) minLat = lat
+                        if (lat > maxLat) maxLat = lat
+                        if (lon < minLon) minLon = lon
+                        if (lon > maxLon) maxLon = lon
+                    }
+                    chunkMinLat[c] = minLat
+                    chunkMaxLat[c] = maxLat
+                    chunkMinLon[c] = minLon
+                    chunkMaxLon[c] = maxLon
+                }
+            }
+        }
+    }
+
+    private class IdentityKey(val ref: List<GeoPoint>) {
+        override fun equals(other: Any?): Boolean = other is IdentityKey && other.ref === ref
+        override fun hashCode(): Int = System.identityHashCode(ref)
+    }
+
+    private val indexCacheLock = Any()
+    private val indexCache = object : LinkedHashMap<IdentityKey, RouteIndex>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<IdentityKey, RouteIndex>?): Boolean =
+            size > MAX_CACHED_ROUTES
+    }
+
+    private fun indexFor(geometry: List<GeoPoint>): RouteIndex {
+        val key = IdentityKey(geometry)
+        synchronized(indexCacheLock) {
+            indexCache[key]?.let { return it }
+        }
+        val built = RouteIndex(geometry)
+        synchronized(indexCacheLock) {
+            indexCache[key] = built
+        }
+        return built
+    }
 
     fun offsetPointMeters(origin: GeoPoint, northMeters: Double, eastMeters: Double): GeoPoint {
         val dLat = northMeters / METERS_PER_DEGREE_LAT
@@ -55,9 +145,10 @@ object RouteGeometry {
     }
 
     fun projectOntoRoute(route: Route, point: GeoPoint): RouteProjection {
-        require(route.geometry.isNotEmpty()) { "Route geometry must not be empty" }
-        if (route.geometry.size == 1) {
-            val only = route.geometry.first()
+        val geometry = route.geometry
+        require(geometry.isNotEmpty()) { "Route geometry must not be empty" }
+        if (geometry.size == 1) {
+            val only = geometry.first()
             return RouteProjection(
                 snappedLocation = only,
                 alongTrackMeters = 0.0,
@@ -66,47 +157,80 @@ object RouteGeometry {
             )
         }
 
-        val cosRefLat = cos(Math.toRadians(point.latitude)).coerceAtLeast(1e-6)
-        var bestCrossTrack = Double.POSITIVE_INFINITY
-        var bestAlongTrack = 0.0
-        var bestSnapped = route.geometry.first()
-        var bestBearing = 0.0
-        var accumulated = 0.0
+        val index = indexFor(geometry)
+        val pLat = point.latitude
+        val pLon = point.longitude
+        val cosRefLat = cos(Math.toRadians(pLat)).coerceAtLeast(1e-6)
+        val lonScale = METERS_PER_DEGREE_LAT * cosRefLat
 
-        for (i in 0 until route.geometry.lastIndex) {
-            val a = route.geometry[i]
-            val b = route.geometry[i + 1]
-            val segLen = distanceMeters(a, b)
+        var bestSegIdx = 0
+        var bestT = 0.0
+        var bestPlanarDistSq = Double.POSITIVE_INFINITY
 
-            val ax = (a.longitude - point.longitude) * METERS_PER_DEGREE_LAT * cosRefLat
-            val ay = (a.latitude - point.latitude) * METERS_PER_DEGREE_LAT
-            val bx = (b.longitude - point.longitude) * METERS_PER_DEGREE_LAT * cosRefLat
-            val by = (b.latitude - point.latitude) * METERS_PER_DEGREE_LAT
-
-            val dx = bx - ax
-            val dy = by - ay
-            val lenSq = dx * dx + dy * dy
-            val t = if (lenSq <= 1e-9) 0.0 else (-(ax * dx + ay * dy) / lenSq).coerceIn(0.0, 1.0)
-
-            val projLat = a.latitude + (b.latitude - a.latitude) * t
-            val projLon = a.longitude + (b.longitude - a.longitude) * t
-            val snapped = GeoPoint(projLat, projLon)
-            val crossTrack = distanceMeters(point, snapped)
-
-            if (crossTrack < bestCrossTrack) {
-                bestCrossTrack = crossTrack
-                bestAlongTrack = accumulated + segLen * t
-                bestSnapped = snapped
-                bestBearing = bearingDegrees(a, b)
-            }
-            accumulated += segLen
+        fun chunkDistSq(c: Int): Double {
+            val clLat = pLat.coerceIn(index.chunkMinLat[c], index.chunkMaxLat[c])
+            val clLon = pLon.coerceIn(index.chunkMinLon[c], index.chunkMaxLon[c])
+            val dLatM = (clLat - pLat) * METERS_PER_DEGREE_LAT
+            val dLonM = (clLon - pLon) * lonScale
+            return dLatM * dLatM + dLonM * dLonM
         }
 
+        fun scanChunk(c: Int) {
+            val startSeg = c * CHUNK_SIZE
+            val endSegExclusive = (startSeg + CHUNK_SIZE).coerceAtMost(index.segCount)
+            for (i in startSeg until endSegExclusive) {
+                val ax = (index.lons[i] - pLon) * lonScale
+                val ay = (index.lats[i] - pLat) * METERS_PER_DEGREE_LAT
+                val bx = (index.lons[i + 1] - pLon) * lonScale
+                val by = (index.lats[i + 1] - pLat) * METERS_PER_DEGREE_LAT
+
+                val dx = bx - ax
+                val dy = by - ay
+                val lenSq = dx * dx + dy * dy
+                val t = if (lenSq <= 1e-9) 0.0 else (-(ax * dx + ay * dy) / lenSq).coerceIn(0.0, 1.0)
+                val px = ax + dx * t
+                val py = ay + dy * t
+                val distSq = px * px + py * py
+                if (distSq < bestPlanarDistSq) {
+                    bestPlanarDistSq = distSq
+                    bestSegIdx = i
+                    bestT = t
+                }
+            }
+        }
+
+        // Seed tight upper bound from the closest chunk bounding box first
+        var closestChunk = 0
+        var minBoxDistSq = Double.POSITIVE_INFINITY
+        for (c in 0 until index.chunkCount) {
+            val dSq = chunkDistSq(c)
+            if (dSq < minBoxDistSq) {
+                minBoxDistSq = dSq
+                closestChunk = c
+            }
+        }
+        scanChunk(closestChunk)
+
+        // Prune all chunks whose lower-bound BBox distance exceeds our best found hit
+        for (c in 0 until index.chunkCount) {
+            if (c == closestChunk) continue
+            if (chunkDistSq(c) < bestPlanarDistSq) {
+                scanChunk(c)
+            }
+        }
+
+        val a = geometry[bestSegIdx]
+        val b = geometry[bestSegIdx + 1]
+        val segLen = index.cumDistMeters[bestSegIdx + 1] - index.cumDistMeters[bestSegIdx]
+        val snapped = GeoPoint(
+            latitude = a.latitude + (b.latitude - a.latitude) * bestT,
+            longitude = a.longitude + (b.longitude - a.longitude) * bestT,
+        )
         return RouteProjection(
-            snappedLocation = bestSnapped,
-            alongTrackMeters = bestAlongTrack,
-            crossTrackMeters = bestCrossTrack,
-            segmentBearingDegrees = bestBearing,
+            snappedLocation = snapped,
+            alongTrackMeters = index.cumDistMeters[bestSegIdx] + segLen * bestT,
+            crossTrackMeters = distanceMeters(point, snapped),
+            segmentBearingDegrees = bearingDegrees(a, b),
         )
     }
 
@@ -133,60 +257,195 @@ object RouteGeometry {
 
     fun polylineLengthMeters(geometry: List<GeoPoint>): Double {
         if (geometry.size < 2) return 0.0
-        var total = 0.0
-        for (i in 0 until geometry.lastIndex) {
-            total += distanceMeters(geometry[i], geometry[i + 1])
+        return indexFor(geometry).cumDistMeters.last()
+    }
+
+    fun lodTierForZoom(zoom: Double): RouteLodTier = when {
+        zoom < 9.5 -> RouteLodTier.OVERVIEW
+        zoom < 13.0 -> RouteLodTier.REGIONAL
+        else -> RouteLodTier.STREET
+    }
+
+    /**
+     * Returns a lazily-cached simplified polyline matching [tier] for fast MapLibre rendering.
+     * Always keeps exact start and end coordinates; never modifies `route.geometry`.
+     */
+    fun geometryForLod(route: Route, tier: RouteLodTier): List<GeoPoint> {
+        val geom = route.geometry
+        if (tier == RouteLodTier.STREET || geom.size <= 300) return geom
+        val index = indexFor(geom)
+        return when (tier) {
+            RouteLodTier.OVERVIEW -> index.overviewGeometry ?: simplifyPolyline(geom, tier.toleranceMeters).also {
+                index.overviewGeometry = it
+            }
+            RouteLodTier.REGIONAL -> index.regionalGeometry ?: simplifyPolyline(geom, tier.toleranceMeters).also {
+                index.regionalGeometry = it
+            }
+            RouteLodTier.STREET -> geom
         }
-        return total
+    }
+
+    /**
+     * Iterative (stack-based, recursion-free) Douglas-Peucker polyline simplification safe for
+     * 35,000+ vertex European routes.
+     */
+    fun simplifyPolyline(points: List<GeoPoint>, toleranceMeters: Double): List<GeoPoint> {
+        val n = points.size
+        if (n <= 2 || toleranceMeters <= 0.0) return points
+
+        val tolSq = toleranceMeters * toleranceMeters
+        val keep = BooleanArray(n)
+        keep[0] = true
+        keep[n - 1] = true
+
+        var stackCap = 64
+        var starts = IntArray(stackCap)
+        var ends = IntArray(stackCap)
+        var sp = 0
+        starts[sp] = 0
+        ends[sp] = n - 1
+        sp++
+
+        while (sp > 0) {
+            sp--
+            val startIdx = starts[sp]
+            val endIdx = ends[sp]
+            if (endIdx - startIdx <= 1) continue
+
+            val a = points[startIdx]
+            val b = points[endIdx]
+            val midLat = (a.latitude + b.latitude) * 0.5
+            val cosLat = cos(Math.toRadians(midLat)).coerceAtLeast(1e-6)
+            val lonScale = METERS_PER_DEGREE_LAT * cosLat
+
+            val abx = (b.longitude - a.longitude) * lonScale
+            val aby = (b.latitude - a.latitude) * METERS_PER_DEGREE_LAT
+            val abLenSq = abx * abx + aby * aby
+
+            var maxDistSq = -1.0
+            var splitIdx = -1
+
+            for (i in (startIdx + 1) until endIdx) {
+                val p = points[i]
+                val apx = (p.longitude - a.longitude) * lonScale
+                val apy = (p.latitude - a.latitude) * METERS_PER_DEGREE_LAT
+                val t = if (abLenSq <= 1e-9) 0.0 else ((apx * abx + apy * aby) / abLenSq).coerceIn(0.0, 1.0)
+                val dx = apx - abx * t
+                val dy = apy - aby * t
+                val distSq = dx * dx + dy * dy
+                if (distSq > maxDistSq) {
+                    maxDistSq = distSq
+                    splitIdx = i
+                }
+            }
+
+            if (splitIdx != -1 && maxDistSq > tolSq) {
+                keep[splitIdx] = true
+                if (sp + 2 >= stackCap) {
+                    stackCap *= 2
+                    starts = starts.copyOf(stackCap)
+                    ends = ends.copyOf(stackCap)
+                }
+                starts[sp] = startIdx
+                ends[sp] = splitIdx
+                sp++
+                starts[sp] = splitIdx
+                ends[sp] = endIdx
+                sp++
+            }
+        }
+
+        val out = ArrayList<GeoPoint>()
+        for (i in 0 until n) {
+            if (keep[i]) out += points[i]
+        }
+        return out
     }
 
     fun activeStepAt(route: Route, distanceMeters: Double): RouteStep? {
-        if (route.steps.isEmpty()) return null
+        val steps = route.steps
+        if (steps.isEmpty()) return null
         val clamped = distanceMeters.coerceAtLeast(0.0)
-        return route.steps.lastOrNull { it.distanceFromStartMeters <= clamped } ?: route.steps.first()
+        if (clamped <= steps.first().distanceFromStartMeters) return steps.first()
+        var low = 0
+        var high = steps.lastIndex
+        var ans = 0
+        while (low <= high) {
+            val mid = (low + high) ushr 1
+            if (steps[mid].distanceFromStartMeters <= clamped) {
+                ans = mid
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
+        }
+        return steps[ans]
     }
 
     fun sampleAlongRoute(route: Route, distanceMeters: Double): SampledRoutePoint {
-        require(route.geometry.isNotEmpty()) { "Route geometry must not be empty" }
+        val geometry = route.geometry
+        require(geometry.isNotEmpty()) { "Route geometry must not be empty" }
         val clamped = distanceMeters.coerceAtLeast(0.0)
         val step = activeStepAt(route, clamped)
 
-        if (route.geometry.size == 1) {
+        if (geometry.size == 1) {
             return SampledRoutePoint(
-                location = route.geometry.first(),
+                location = geometry.first(),
                 bearingDegrees = 0.0,
                 distanceFromStartMeters = 0.0,
                 activeStep = step,
             )
         }
 
-        var accumulated = 0.0
-        for (i in 0 until route.geometry.lastIndex) {
-            val start = route.geometry[i]
-            val end = route.geometry[i + 1]
-            val segLen = distanceMeters(start, end)
-            if (segLen <= 0.0) continue
-
-            if (accumulated + segLen >= clamped) {
-                val fraction = ((clamped - accumulated) / segLen).coerceIn(0.0, 1.0)
-                val lat = start.latitude + (end.latitude - start.latitude) * fraction
-                val lon = start.longitude + (end.longitude - start.longitude) * fraction
-                return SampledRoutePoint(
-                    location = GeoPoint(lat, lon),
-                    bearingDegrees = bearingDegrees(start, end),
-                    distanceFromStartMeters = clamped,
-                    activeStep = step,
-                )
-            }
-            accumulated += segLen
+        val index = indexFor(geometry)
+        val cum = index.cumDistMeters
+        val total = cum[cum.lastIndex]
+        if (total <= 0.0) {
+            return SampledRoutePoint(
+                location = geometry.last(),
+                bearingDegrees = 0.0,
+                distanceFromStartMeters = clamped,
+                activeStep = step,
+            )
+        }
+        if (clamped >= total) {
+            val lastStart = geometry[geometry.lastIndex - 1]
+            val lastEnd = geometry.last()
+            return SampledRoutePoint(
+                location = lastEnd,
+                bearingDegrees = bearingDegrees(lastStart, lastEnd),
+                distanceFromStartMeters = total,
+                activeStep = step,
+            )
         }
 
-        val lastStart = route.geometry[route.geometry.lastIndex - 1]
-        val lastEnd = route.geometry.last()
+        // Binary search for the segment i where cum[i] <= clamped <= cum[i + 1]
+        var low = 0
+        var high = index.segCount - 1
+        var segIdx = 0
+        while (low <= high) {
+            val mid = (low + high) ushr 1
+            if (cum[mid + 1] < clamped) {
+                low = mid + 1
+            } else if (cum[mid] > clamped) {
+                high = mid - 1
+            } else {
+                segIdx = mid
+                break
+            }
+            segIdx = low.coerceIn(0, index.segCount - 1)
+        }
+        val segLen = cum[segIdx + 1] - cum[segIdx]
+        val start = geometry[segIdx]
+        val end = geometry[segIdx + 1]
+        val fraction = if (segLen <= 0.0) 0.0 else ((clamped - cum[segIdx]) / segLen).coerceIn(0.0, 1.0)
         return SampledRoutePoint(
-            location = lastEnd,
-            bearingDegrees = bearingDegrees(lastStart, lastEnd),
-            distanceFromStartMeters = accumulated,
+            location = GeoPoint(
+                latitude = start.latitude + (end.latitude - start.latitude) * fraction,
+                longitude = start.longitude + (end.longitude - start.longitude) * fraction,
+            ),
+            bearingDegrees = bearingDegrees(start, end),
+            distanceFromStartMeters = clamped,
             activeStep = step,
         )
     }

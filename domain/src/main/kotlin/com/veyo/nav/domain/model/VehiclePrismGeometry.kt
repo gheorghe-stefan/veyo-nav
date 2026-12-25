@@ -24,7 +24,7 @@ data class VehiclePrismMesh(
  * cursor stays a consistent screen size while rising into a sculpted 3D ridge when tilted.
  */
 object VehiclePrismGeometry {
-    private const val STEPS = 10
+    private const val STEPS = 6
     private const val DEFAULT_RADIUS_DP = 23.0
     private const val METERS_PER_DEGREE_LAT = 111_320.0
     private const val EQUATOR_METERS_PER_DP_Z0 = 78_271.517

@@ -16,7 +16,7 @@ class VehiclePrismGeometryTest {
     fun buildMeshGeneratesClosedSteppedSlicesAndSculptedHump() {
         val mesh = VehiclePrismGeometry.buildMesh(center, bearingDegrees = 0.0, zoom = 16.0, PositionSource.GNSS)
 
-        assertEquals(21, mesh.slices.size)
+        assertEquals(13, mesh.slices.size)
         assertTrue(mesh.shadowRing.size >= 4)
         assertEquals(mesh.shadowRing.first(), mesh.shadowRing.last())
 

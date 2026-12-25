@@ -17,6 +17,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -47,6 +49,9 @@ import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AirportShuttle
 import androidx.compose.material.icons.filled.Cabin
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ChevronLeft
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudOff
@@ -111,6 +116,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -128,11 +134,13 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.input.pointer.util.addPointerInputChange
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.veyo.nav.diagnostics.PowerDiagnosticsSnapshot
@@ -143,6 +151,7 @@ import com.veyo.nav.domain.model.CorridorProximityPreset
 import com.veyo.nav.domain.model.CorridorTimelineBuilder
 import com.veyo.nav.domain.model.CorridorTimelineItem
 import com.veyo.nav.domain.model.DetourProposal
+import com.veyo.nav.domain.model.EuropeanJurisdictions
 import com.veyo.nav.domain.model.FerryPreference
 import com.veyo.nav.domain.model.ManeuverType
 import com.veyo.nav.domain.model.MapProviderId
@@ -167,6 +176,8 @@ import com.veyo.nav.domain.model.VoiceGuidanceMode
 import com.veyo.nav.state.NavPanel
 import com.veyo.nav.state.NavigationController
 import com.veyo.nav.state.NavigationUiState
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -721,6 +732,7 @@ private fun PipNavigationOverlay(state: NavigationUiState) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PortraitHudOverlay(
     state: NavigationUiState,
@@ -777,9 +789,10 @@ private fun PortraitHudOverlay(
                     speedLimitKmh = state.currentSpeedLimitKmh,
                 )
 
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier.weight(1f, fill = false),
                 ) {
                     QuickMapActionButtons(state, controller)
                 }
@@ -937,6 +950,7 @@ private fun PortraitHudOverlay(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun LandscapeHudOverlay(
     state: NavigationUiState,
@@ -949,8 +963,11 @@ private fun LandscapeHudOverlay(
     onRequestRenameSavedPlace: (SavedPlace) -> Unit,
     onRequestDeleteSavedPlace: (SavedPlace) -> Unit,
 ) {
-    // Strictly partitioned 3-column Row: Left driving HUD | Right HUD dock | Rightmost full-height Route Bar.
-    // Zero overlapping controls are possible across any screen size or panel state.
+    // Strictly partitioned 4-column Row:
+    // Left vertical menu rail | Open highway canvas | Minimizable vertical ETA/STOP strip | Full-height Route Bar.
+    // Zero overlapping controls across any screen size or panel state.
+    var isLandscapeMenuMinimized by rememberSaveable { mutableStateOf(false) }
+
     Row(
         modifier = Modifier
             .fillMaxSize()
@@ -958,70 +975,93 @@ private fun LandscapeHudOverlay(
             .navigationBarsPadding()
             .imePadding()
             .displayCutoutPadding()
-            .padding(horizontal = 8.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+            .padding(horizontal = 6.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        // Column 1: Left driving area (Turn Banner + Detour + Speed top-left; Re-center pill bottom-left)
+        // Column 1: Slim vertical left menu rail (4 core icons, collapsible!)
+        LandscapeVerticalMenuRail(
+            activePanel = state.activePanel,
+            vehicleType = state.vehicleProfile.type,
+            minimized = isLandscapeMenuMinimized,
+            onSelect = controller::togglePanel,
+            onToggleMinimize = { isLandscapeMenuMinimized = !isLandscapeMenuMinimized },
+            modifier = Modifier.fillMaxHeight(),
+        )
+
+        // Column 2: Wide open highway canvas (car positioned dead bottom-center!)
         Column(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxHeight(),
             verticalArrangement = Arrangement.SpaceBetween,
-            horizontalAlignment = Alignment.Start,
         ) {
-            Column(
-                modifier = Modifier.widthIn(max = 320.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Top,
             ) {
-                val activeInstruction = state.activeInstruction
-                if (activeInstruction != null && state.activeRoute != null) {
-                    TurnGuidanceBanner(
-                        instruction = activeInstruction,
-                        positionSource = state.positionSource,
-                        positionConfidence = state.positionConfidence,
-                        voiceMode = state.voiceGuidanceMode,
-                        onCycleVoiceMode = controller::cycleVoiceGuidanceMode,
-                    )
-                }
-                val proposal = state.detourProposal
-                if (proposal != null) {
-                    DetourProposalCard(
-                        proposal = proposal,
-                        onAccept = controller::acceptDetourProposal,
-                        onDismiss = controller::dismissDetourProposal,
-                    )
-                }
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                Column(
+                    modifier = Modifier.widthIn(max = 360.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    SpeedHudCluster(
-                        currentSpeedKmh = state.currentSpeedKmh,
-                        speedLimitKmh = state.currentSpeedLimitKmh,
-                    )
-                    OfflineReadyBadge(
-                        mapReady = state.isOriginCoveredOffline,
-                        routingReady = state.isOriginRoutingCoveredOffline,
-                    )
+                    val activeInstruction = state.activeInstruction
+                    if (activeInstruction != null && state.activeRoute != null) {
+                        TurnGuidanceBanner(
+                            instruction = activeInstruction,
+                            positionSource = state.positionSource,
+                            positionConfidence = state.positionConfidence,
+                            voiceMode = state.voiceGuidanceMode,
+                            onCycleVoiceMode = controller::cycleVoiceGuidanceMode,
+                        )
+                    }
+                    val proposal = state.detourProposal
+                    if (proposal != null) {
+                        DetourProposalCard(
+                            proposal = proposal,
+                            onAccept = controller::acceptDetourProposal,
+                            onDismiss = controller::dismissDetourProposal,
+                        )
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        SpeedHudCluster(
+                            currentSpeedKmh = state.currentSpeedKmh,
+                            speedLimitKmh = state.currentSpeedLimitKmh,
+                        )
+                        OfflineReadyBadge(
+                            mapReady = state.isOriginCoveredOffline,
+                            routingReady = state.isOriginRoutingCoveredOffline,
+                        )
+                    }
+                    if (state.activeRoute != null && state.routingEngineSource == com.veyo.nav.domain.model.RoutingEngineSource.OFFLINE_VALHALLA) {
+                        OfflineRoutingWarningPill(
+                            onRetryOnline = controller::retryCurrentRouteOnline,
+                        )
+                    }
+                    state.offlineRoutingMissingPackHint?.let { hint ->
+                        OfflineNoPackCard(
+                            regionHint = hint,
+                            onDownloadPack = controller::openOfflineRoutingPacks,
+                            onRetryOnline = controller::retryCurrentRouteOnline,
+                            onDismiss = controller::dismissOfflineRoutingMissingBanner,
+                        )
+                    }
+                    StatusBannerPill(state.statusBanner, controller::dismissBanner)
                 }
-                if (state.activeRoute != null && state.routingEngineSource == com.veyo.nav.domain.model.RoutingEngineSource.OFFLINE_VALHALLA) {
-                    OfflineRoutingWarningPill(
-                        onRetryOnline = controller::retryCurrentRouteOnline,
-                    )
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier.weight(1f, fill = false),
+                ) {
+                    QuickMapActionButtons(state, controller)
                 }
-                state.offlineRoutingMissingPackHint?.let { hint ->
-                    OfflineNoPackCard(
-                        regionHint = hint,
-                        onDownloadPack = controller::openOfflineRoutingPacks,
-                        onRetryOnline = controller::retryCurrentRouteOnline,
-                        onDismiss = controller::dismissOfflineRoutingMissingBanner,
-                    )
-                }
-                StatusBannerPill(state.statusBanner, controller::dismissBanner)
             }
 
             Column(
-                modifier = Modifier.widthIn(max = 330.dp),
+                modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 val selectedIncident = state.selectedMapIncident
@@ -1062,79 +1102,92 @@ private fun LandscapeHudOverlay(
                         onDismiss = controller::dismissMapTapMenu,
                     )
                 }
+
                 if (!state.isCameraFollowing) {
                     RecenterPill(onClick = controller::requestCenterOnVehicle)
                 }
-            }
-        }
 
-        // Column 2: Right-side HUD dock (Top Quick Buttons | Clean Bottom Route & Icon Bars)
-        Column(
-            modifier = Modifier
-                .fillMaxHeight()
-                .width(288.dp),
-            verticalArrangement = Arrangement.SpaceBetween,
-            horizontalAlignment = Alignment.End,
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
-            ) {
-                QuickMapActionButtons(state, controller)
-            }
-
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                horizontalAlignment = Alignment.End,
-            ) {
-                if (!isBottomBarMinimized && state.activeRoute == null && state.pendingMapTap == null) {
-                    TapHintPill(isRouting = state.isRouting)
-                }
-
-                if (isBottomBarMinimized) {
-                    MinimizedControlsPill(
-                        state = state,
-                        onExpand = {
-                            if (state.activeRoute != null) {
-                                controller.centerEntireRoute()
-                            }
-                            onToggleMinimizeBottomBar()
-                        },
-                    )
-                } else {
-                    if (state.activeRoute != null) {
-                        DemoDriveBar(
-                            state = state,
-                            onStartNavigation = controller::startLiveNavigation,
-                            onStopNavigation = controller::stopLiveNavigation,
-                            onTogglePlay = controller::toggleDemoDrive,
-                            onCycleMultiplier = controller::cycleDemoSpeedMultiplier,
-                            onSelectAlternative = controller::selectAlternativeRoute,
-                            onToggleTunnel = controller::toggleTunnelDropout,
-                            onToggleOffRoute = controller::toggleOffRouteDrift,
-                            onSimulateTraffic = controller::simulateTrafficAhead,
-                            onBlockRoad = controller::blockRoadAhead,
-                            onMaximizeRoute = { controller.togglePanel(NavPanel.ROUTE) },
-                            onMinimizeBar = onToggleMinimizeBottomBar,
-                            onCenterRoute = controller::centerEntireRoute,
-                            onClearRoute = onRequestClearRoute,
-                            compactLandscape = true,
+                if (state.activeRoute != null &&
+                    !state.isActivelyNavigating &&
+                    state.alternativeRoutes.isNotEmpty() &&
+                    state.activePanel == NavPanel.NONE
+                ) {
+                    Box(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        RouteAlternativesRow(
+                            selectedRoute = state.activeRoute,
+                            routeSlots = state.plannedRouteSlots.ifEmpty { listOf(state.activeRoute) + state.alternativeRoutes },
+                            onSelectRoute = controller::selectAlternativeRoute,
                         )
                     }
-
-                    MinimalIconBar(
-                        activePanel = state.activePanel,
-                        vehicleType = state.vehicleProfile.type,
-                        onSelect = controller::togglePanel,
-                        onMinimize = onToggleMinimizeBottomBar,
-                        compact = true,
-                    )
+                } else if (state.isDemoDriving) {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        VeyoChoicePill(
+                            label = "Sim Traffic",
+                            selected = state.activeTrafficIncidents.isNotEmpty(),
+                            activeColor = Color(0xFFDC2626),
+                            onClick = controller::simulateTrafficAhead,
+                            compact = true,
+                        )
+                        VeyoChoicePill(
+                            label = "Block 500m",
+                            selected = false,
+                            onClick = controller::blockRoadAhead,
+                            compact = true,
+                        )
+                        VeyoChoicePill(
+                            label = if (state.isTunnelDropoutSimulated) "Tunnel DR ON" else "Sim Tunnel",
+                            selected = state.isTunnelDropoutSimulated,
+                            activeColor = Color(0xFFD97706),
+                            onClick = controller::toggleTunnelDropout,
+                            compact = true,
+                        )
+                        VeyoChoicePill(
+                            label = if (state.isOffRouteDriftSimulated) "Drifting 90m..." else "Sim Off-Route",
+                            selected = state.isOffRouteDriftSimulated,
+                            activeColor = Color(0xFFD97706),
+                            onClick = controller::toggleOffRouteDrift,
+                            compact = true,
+                        )
+                    }
+                } else if (!isBottomBarMinimized && state.activeRoute == null && state.pendingMapTap == null) {
+                    Box(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        TapHintPill(isRouting = state.isRouting)
+                    }
                 }
             }
         }
 
-        // Column 3: Landscape Wide Route Bar stretched 100% top-to-bottom on the rightmost edge
+        // Column 3: Minimizable vertical ETA / Remaining / STOP strip
+        if (state.activeRoute != null) {
+            LandscapeVerticalRouteStrip(
+                state = state,
+                minimized = isBottomBarMinimized,
+                onExpand = {
+                    if (!state.isActivelyNavigating) controller.centerEntireRoute()
+                    onToggleMinimizeBottomBar()
+                },
+                onMinimize = onToggleMinimizeBottomBar,
+                onOpenOverview = { controller.togglePanel(NavPanel.ROUTE) },
+                onStartNavigation = controller::startLiveNavigation,
+                onStopNavigation = controller::stopLiveNavigation,
+                onTogglePlay = controller::toggleDemoDrive,
+                onCycleMultiplier = controller::cycleDemoSpeedMultiplier,
+                onClearRoute = onRequestClearRoute,
+                modifier = Modifier.fillMaxHeight(),
+            )
+        }
+
+        // Column 4: Landscape Wide Route Bar stretched 100% top-to-bottom on the rightmost edge
         if (state.activeRoute != null) {
             CorridorRailOverlay(
                 routeId = state.activeRoute.id,
@@ -1354,12 +1407,12 @@ private fun QuickMapActionButtons(
     ) {
         IconButton(
             onClick = { controller.togglePanel(NavPanel.SEARCH) },
-            modifier = Modifier.size(38.dp),
+            modifier = Modifier.size(43.dp),
         ) {
             Icon(
                 imageVector = Icons.Default.Search,
                 contentDescription = "Search POIs",
-                modifier = Modifier.size(20.dp),
+                modifier = Modifier.size(24.dp),
                 tint = if (state.activePanel == NavPanel.SEARCH) {
                     MaterialTheme.colorScheme.primary
                 } else {
@@ -1388,7 +1441,7 @@ private fun QuickMapActionButtons(
     ) {
         IconButton(
             onClick = { controller.togglePanel(NavPanel.SAVED_PLACES) },
-            modifier = Modifier.size(38.dp),
+            modifier = Modifier.size(43.dp),
         ) {
             Icon(
                 imageVector = if (state.savedPlaces.isNotEmpty() || state.activePanel == NavPanel.SAVED_PLACES) {
@@ -1397,7 +1450,7 @@ private fun QuickMapActionButtons(
                     Icons.Default.StarBorder
                 },
                 contentDescription = "Saved Places",
-                modifier = Modifier.size(20.dp),
+                modifier = Modifier.size(24.dp),
                 tint = if (state.savedPlaces.isNotEmpty() || state.activePanel == NavPanel.SAVED_PLACES) {
                     Color(0xFFF59E0B)
                 } else {
@@ -1430,12 +1483,12 @@ private fun QuickMapActionButtons(
     ) {
         IconButton(
             onClick = { controller.togglePanel(NavPanel.PACKS) },
-            modifier = Modifier.size(38.dp),
+            modifier = Modifier.size(43.dp),
         ) {
             Icon(
                 imageVector = Icons.Default.CloudDownload,
                 contentDescription = "Offline Packs",
-                modifier = Modifier.size(20.dp),
+                modifier = Modifier.size(24.dp),
                 tint = when {
                     hasPausedPacks -> Color(0xFFF59E0B)
                     hasActiveDownloads -> Color(0xFF0284C7)
@@ -1454,7 +1507,7 @@ private fun QuickMapActionButtons(
     ) {
         IconButton(
             onClick = controller::toggleDayNightQuick,
-            modifier = Modifier.size(38.dp),
+            modifier = Modifier.size(43.dp),
         ) {
             Icon(
                 imageVector = if (state.activeStyle.effectiveTheme == MapThemeMode.NIGHT) {
@@ -1463,7 +1516,7 @@ private fun QuickMapActionButtons(
                     Icons.Default.DarkMode
                 },
                 contentDescription = "Toggle Day/Night",
-                modifier = Modifier.size(20.dp),
+                modifier = Modifier.size(24.dp),
                 tint = MaterialTheme.colorScheme.onSurface,
             )
         }
@@ -1477,7 +1530,7 @@ private fun QuickMapActionButtons(
     ) {
         IconButton(
             onClick = controller::cycleVoiceGuidanceMode,
-            modifier = Modifier.size(38.dp),
+            modifier = Modifier.size(43.dp),
         ) {
             VoiceModeIcon(
                 mode = state.voiceGuidanceMode,
@@ -1509,11 +1562,11 @@ private fun QuickMapActionButtons(
     ) {
         IconButton(
             onClick = controller::toggleCameraMode,
-            modifier = Modifier.size(38.dp),
+            modifier = Modifier.size(43.dp),
         ) {
             Text(
                 text = if (state.cameraMode == CameraMode.THREE_D) "3D" else "2D",
-                style = MaterialTheme.typography.labelMedium,
+                fontSize = 14.sp,
                 fontWeight = FontWeight.ExtraBold,
             )
         }
@@ -1527,12 +1580,12 @@ private fun QuickMapActionButtons(
     ) {
         IconButton(
             onClick = controller::requestCenterOnVehicle,
-            modifier = Modifier.size(38.dp),
+            modifier = Modifier.size(43.dp),
         ) {
             Icon(
                 imageVector = Icons.Default.MyLocation,
                 contentDescription = "Center map",
-                modifier = Modifier.size(20.dp),
+                modifier = Modifier.size(24.dp),
                 tint = MaterialTheme.colorScheme.onSurface,
             )
         }
@@ -1631,26 +1684,31 @@ private fun SpeedHudCluster(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Surface(
-            shape = RoundedCornerShape(14.dp),
+            shape = RoundedCornerShape(16.dp),
             color = bgColor,
             contentColor = numberColor,
-            border = BorderStroke(if (overspeedKmh > 0) 2.dp else 1.dp, borderColor),
-            shadowElevation = 4.dp,
+            border = BorderStroke(if (overspeedKmh > 0) 2.5.dp else 1.5.dp, borderColor),
+            shadowElevation = 5.dp,
+            modifier = Modifier.widthIn(min = 78.dp),
         ) {
             Column(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Text(
                     text = currentSpeedKmh.toString(),
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold,
+                    fontSize = 42.sp,
+                    lineHeight = 44.sp,
+                    fontWeight = FontWeight.Black,
                     color = numberColor,
+                    maxLines = 1,
                 )
                 Text(
                     text = "km/h",
-                    style = MaterialTheme.typography.labelSmall,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
                     color = unitColor,
+                    maxLines = 1,
                 )
             }
         }
@@ -1659,22 +1717,26 @@ private fun SpeedHudCluster(
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .size(48.dp)
+                    .size(74.dp)
                     .clip(CircleShape)
                     .background(Color.White)
-                    .border(BorderStroke(5.dp, Color(0xFFDC2626)), CircleShape),
+                    .border(BorderStroke(6.dp, Color(0xFFDC2626)), CircleShape),
             ) {
                 Text(
                     text = speedLimitKmh.toString(),
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = if (speedLimitKmh >= 100) 32.sp else 38.sp,
+                    letterSpacing = (-1).sp,
+                    fontWeight = FontWeight.Black,
                     color = Color.Black,
+                    maxLines = 1,
+                    softWrap = false,
                 )
             }
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DemoDriveBar(
     state: NavigationUiState,
@@ -1880,21 +1942,21 @@ private fun DemoDriveBar(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         if (state.isLiveDrivingActive) {
-                            Button(
-                                onClick = onStopNavigation,
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = Color(0xFFDC2626),
-                                    contentColor = Color.White,
-                                ),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = Color(0xFFDC2626),
+                                shadowElevation = 3.dp,
+                                modifier = Modifier
+                                    .size(width = 48.dp, height = 44.dp)
+                                    .clickable(onClick = onStopNavigation),
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.Stop,
-                                    contentDescription = "Stop Navigation",
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Spacer(Modifier.width(4.dp))
-                                Text("Stop", fontWeight = FontWeight.SemiBold)
+                                Box(contentAlignment = Alignment.Center) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(18.dp)
+                                            .background(Color.White, RoundedCornerShape(3.dp)),
+                                    )
+                                }
                             }
                         } else if (state.isDemoDriving) {
                             Button(
@@ -1963,14 +2025,16 @@ private fun DemoDriveBar(
                     ) {
                         Text(
                             text = formatDuration(remainingDurationSec),
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
+                            fontSize = 20.sp,
+                            lineHeight = 22.sp,
+                            fontWeight = FontWeight.ExtraBold,
                             color = if (state.isLiveDrivingActive) Color(0xFF10B981) else MaterialTheme.colorScheme.onSurface,
                             maxLines = 1,
                         )
                         Text(
                             text = formatDistance(state.remainingDistanceMeters),
-                            style = MaterialTheme.typography.labelSmall,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                         )
@@ -2002,45 +2066,38 @@ private fun DemoDriveBar(
             }
 
             if (state.isDemoDriving) {
-                LazyRow(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    item {
-                        VeyoChoicePill(
-                            label = "Sim Traffic",
-                            selected = state.activeTrafficIncidents.isNotEmpty(),
-                            activeColor = Color(0xFFDC2626),
-                            onClick = onSimulateTraffic,
-                            compact = true,
-                        )
-                    }
-                    item {
-                        VeyoChoicePill(
-                            label = "Block 500m",
-                            selected = false,
-                            onClick = onBlockRoad,
-                            compact = true,
-                        )
-                    }
-                    item {
-                        VeyoChoicePill(
-                            label = if (state.isTunnelDropoutSimulated) "Tunnel DR ON" else "Sim Tunnel",
-                            selected = state.isTunnelDropoutSimulated,
-                            activeColor = Color(0xFFD97706),
-                            onClick = onToggleTunnel,
-                            compact = true,
-                        )
-                    }
-                    item {
-                        VeyoChoicePill(
-                            label = if (state.isOffRouteDriftSimulated) "Drifting 90m..." else "Sim Off-Route",
-                            selected = state.isOffRouteDriftSimulated,
-                            activeColor = Color(0xFFD97706),
-                            onClick = onToggleOffRoute,
-                            compact = true,
-                        )
-                    }
+                    VeyoChoicePill(
+                        label = "Sim Traffic",
+                        selected = state.activeTrafficIncidents.isNotEmpty(),
+                        activeColor = Color(0xFFDC2626),
+                        onClick = onSimulateTraffic,
+                        compact = true,
+                    )
+                    VeyoChoicePill(
+                        label = "Block 500m",
+                        selected = false,
+                        onClick = onBlockRoad,
+                        compact = true,
+                    )
+                    VeyoChoicePill(
+                        label = if (state.isTunnelDropoutSimulated) "Tunnel DR ON" else "Sim Tunnel",
+                        selected = state.isTunnelDropoutSimulated,
+                        activeColor = Color(0xFFD97706),
+                        onClick = onToggleTunnel,
+                        compact = true,
+                    )
+                    VeyoChoicePill(
+                        label = if (state.isOffRouteDriftSimulated) "Drifting 90m..." else "Sim Off-Route",
+                        selected = state.isOffRouteDriftSimulated,
+                        activeColor = Color(0xFFD97706),
+                        onClick = onToggleOffRoute,
+                        compact = true,
+                    )
                 }
             }
         }
@@ -2165,7 +2222,7 @@ private fun TurnGuidanceBanner(
                 imageVector = maneuverIcon(instruction.maneuver),
                 contentDescription = instruction.maneuver.name,
                 tint = Color(0xFF99F6E4),
-                modifier = Modifier.size(32.dp),
+                modifier = Modifier.size(48.dp),
             )
             Column(modifier = Modifier.weight(1f)) {
                 Row(
@@ -2174,8 +2231,9 @@ private fun TurnGuidanceBanner(
                 ) {
                     Text(
                         text = formatDistance(instruction.distanceToManeuverMeters),
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
+                        fontSize = 34.sp,
+                        lineHeight = 36.sp,
+                        fontWeight = FontWeight.ExtraBold,
                         color = Color.White,
                     )
                     if (positionSource != PositionSource.GNSS) {
@@ -2205,8 +2263,10 @@ private fun TurnGuidanceBanner(
                 }
                 Text(
                     text = instruction.text,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color(0xFFE2E8F0),
+                    fontSize = 19.sp,
+                    lineHeight = 23.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White,
                     maxLines = 2,
                 )
             }
@@ -2317,12 +2377,6 @@ private fun MinimalIconBar(
             IconBarItem(Icons.AutoMirrored.Filled.AltRoute, "Route", activePanel == NavPanel.ROUTE, compact) {
                 onSelect(NavPanel.ROUTE)
             }
-            IconBarItem(Icons.Default.Navigation, "Turns", activePanel == NavPanel.GUIDANCE, compact) {
-                onSelect(NavPanel.GUIDANCE)
-            }
-            IconBarItem(Icons.Default.Traffic, "Traffic", activePanel == NavPanel.TRAFFIC, compact) {
-                onSelect(NavPanel.TRAFFIC)
-            }
             IconBarItem(vehicleIcon, vehicleLabel, activePanel == NavPanel.VEHICLE, compact) {
                 onSelect(NavPanel.VEHICLE)
             }
@@ -2331,6 +2385,341 @@ private fun MinimalIconBar(
             }
             IconBarItem(Icons.Default.KeyboardArrowDown, "Hide", false, compact) {
                 onMinimize()
+            }
+        }
+    }
+}
+
+@Composable
+private fun LandscapeVerticalMenuRail(
+    activePanel: NavPanel,
+    vehicleType: VehicleType,
+    minimized: Boolean,
+    onSelect: (NavPanel) -> Unit,
+    onToggleMinimize: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val vehicleIcon = if (vehicleType == VehicleType.CAMPER) {
+        Icons.Default.AirportShuttle
+    } else {
+        Icons.Default.DirectionsCar
+    }
+
+    if (minimized) {
+        Box(
+            modifier = modifier,
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            Surface(
+                shape = RoundedCornerShape(topEnd = 16.dp, bottomEnd = 16.dp, topStart = 8.dp, bottomStart = 8.dp),
+                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                contentColor = MaterialTheme.colorScheme.onSurface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                shadowElevation = 6.dp,
+                modifier = Modifier
+                    .size(width = 36.dp, height = 64.dp)
+                    .clickable(onClick = onToggleMinimize),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Default.ChevronRight,
+                        contentDescription = "Expand menu rail",
+                        tint = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+            }
+        }
+        return
+    }
+
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+        shadowElevation = 6.dp,
+        modifier = modifier.width(58.dp),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(vertical = 8.dp, horizontal = 4.dp),
+            verticalArrangement = Arrangement.SpaceBetween,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                IconBarItem(Icons.AutoMirrored.Filled.AltRoute, "Route", activePanel == NavPanel.ROUTE, compact = true) {
+                    onSelect(NavPanel.ROUTE)
+                }
+                IconBarItem(vehicleIcon, "Vehicle", activePanel == NavPanel.VEHICLE, compact = true) {
+                    onSelect(NavPanel.VEHICLE)
+                }
+                IconBarItem(Icons.Default.Settings, "Settings", activePanel == NavPanel.SETTINGS, compact = true) {
+                    onSelect(NavPanel.SETTINGS)
+                }
+            }
+            IconButton(
+                onClick = onToggleMinimize,
+                modifier = Modifier.size(40.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.ChevronLeft,
+                    contentDescription = "Collapse menu rail",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LandscapeVerticalRouteStrip(
+    state: NavigationUiState,
+    minimized: Boolean,
+    onExpand: () -> Unit,
+    onMinimize: () -> Unit,
+    onOpenOverview: () -> Unit,
+    onStartNavigation: () -> Unit,
+    onStopNavigation: () -> Unit,
+    onTogglePlay: () -> Unit,
+    onCycleMultiplier: () -> Unit,
+    onClearRoute: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val activeRoute = state.activeRoute ?: return
+    val totalDist = activeRoute.totalDistanceMeters.coerceAtLeast(1.0)
+    val remainingDurationSec = (activeRoute.estimatedDurationSeconds * (state.remainingDistanceMeters / totalDist))
+        .toLong()
+        .coerceAtLeast(1L)
+
+    // Compute ETA to next ahead intermediate waypoint (if any), else final destination
+    val nextStopProjection = state.intermediateWaypoints
+        .map { wp -> RouteGeometry.projectOntoRoute(activeRoute, wp) }
+        .filter { it.alongTrackMeters > state.demoProgressMeters + 120.0 }
+        .minByOrNull { it.alongTrackMeters }
+    val etaDistanceMeters = if (nextStopProjection != null) {
+        (nextStopProjection.alongTrackMeters - state.demoProgressMeters).coerceAtLeast(0.0)
+    } else {
+        state.remainingDistanceMeters
+    }
+    val etaSec = (activeRoute.estimatedDurationSeconds * (etaDistanceMeters / totalDist)).toLong().coerceAtLeast(0L)
+    val etaEpochMs = System.currentTimeMillis() + etaSec * 1_000L
+    val etaText = remember(etaEpochMs / 60_000L) {
+        java.text.SimpleDateFormat("HH:mm", Locale.getDefault()).format(java.util.Date(etaEpochMs))
+    }
+
+    if (minimized) {
+        Box(
+            modifier = modifier,
+            contentAlignment = Alignment.CenterEnd,
+        ) {
+            Surface(
+                shape = RoundedCornerShape(topStart = 16.dp, bottomStart = 16.dp, topEnd = 8.dp, bottomEnd = 8.dp),
+                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                contentColor = MaterialTheme.colorScheme.onSurface,
+                border = BorderStroke(1.dp, Color(0xFF10B981).copy(alpha = 0.65f)),
+                shadowElevation = 6.dp,
+                modifier = Modifier
+                    .size(width = 44.dp, height = 88.dp)
+                    .clickable(onClick = onExpand),
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxSize().padding(vertical = 6.dp),
+                    verticalArrangement = Arrangement.SpaceEvenly,
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ChevronLeft,
+                        contentDescription = "Expand ETA strip",
+                        tint = Color(0xFF34D399),
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = formatDuration(remainingDurationSec).replace(" ", ""),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = Color(0xFF34D399),
+                        maxLines = 1,
+                    )
+                    Text(
+                        text = formatShortKm(state.remainingDistanceMeters).replace("km", ""),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+        return
+    }
+
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+        shadowElevation = 6.dp,
+        modifier = modifier.width(76.dp),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(vertical = 6.dp, horizontal = 6.dp),
+            verticalArrangement = Arrangement.SpaceBetween,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            IconButton(
+                onClick = onMinimize,
+                modifier = Modifier.size(32.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.ChevronRight,
+                    contentDescription = "Minimize ETA strip",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(onClick = onOpenOverview)
+                    .padding(vertical = 6.dp),
+            ) {
+                Text(
+                    text = if (nextStopProjection != null) "STOP" else "ETA",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
+                Text(
+                    text = etaText,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                )
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = 4.dp, horizontal = 8.dp),
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                )
+                Text(
+                    text = formatDuration(remainingDurationSec).replace(" ", ""),
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = if (state.isLiveDrivingActive) Color(0xFF34D399) else MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                )
+                Text(
+                    text = formatDistance(state.remainingDistanceMeters),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
+            }
+
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                when {
+                    state.isLiveDrivingActive -> {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = Color(0xFFDC2626),
+                            border = BorderStroke(1.dp, Color(0xFFFCA5A5).copy(alpha = 0.6f)),
+                            shadowElevation = 4.dp,
+                            modifier = Modifier
+                                .size(56.dp)
+                                .clickable(onClick = onStopNavigation),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(20.dp)
+                                        .background(Color.White, RoundedCornerShape(3.dp)),
+                                )
+                            }
+                        }
+                    }
+                    state.isDemoDriving -> {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = Color(0xFF0284C7),
+                            modifier = Modifier
+                                .size(width = 52.dp, height = 48.dp)
+                                .clickable(onClick = onTogglePlay),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Default.Pause,
+                                    contentDescription = "Pause Demo",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(24.dp),
+                                )
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onCycleMultiplier,
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
+                            modifier = Modifier.size(width = 52.dp, height = 32.dp),
+                        ) {
+                            Text("${state.demoSpeedMultiplier.toInt()}×", fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                        }
+                    }
+                    else -> {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = Color(0xFF059669),
+                            shadowElevation = 4.dp,
+                            modifier = Modifier
+                                .size(width = 54.dp, height = 52.dp)
+                                .clickable(onClick = onStartNavigation),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Default.Navigation,
+                                    contentDescription = "Start Navigation",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(26.dp),
+                                )
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onTogglePlay,
+                            contentPadding = PaddingValues(0.dp),
+                            modifier = Modifier.size(width = 52.dp, height = 40.dp),
+                        ) {
+                            Icon(Icons.Default.PlayArrow, contentDescription = "Demo Drive", modifier = Modifier.size(22.dp))
+                        }
+                        OutlinedButton(
+                            onClick = onCycleMultiplier,
+                            contentPadding = PaddingValues(0.dp),
+                            modifier = Modifier.size(width = 52.dp, height = 30.dp),
+                        ) {
+                            Text("${state.demoSpeedMultiplier.toInt()}×", fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                        }
+                    }
+                }
+                IconButton(
+                    onClick = onClearRoute,
+                    modifier = Modifier.size(32.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Clear route",
+                        tint = Color(0xFFEF4444),
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
             }
         }
     }
@@ -2355,7 +2744,7 @@ private fun IconBarItem(
             .clickable(onClick = onClick)
             .padding(horizontal = if (compact) 6.dp else 10.dp, vertical = if (compact) 5.dp else 6.dp),
     ) {
-        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(if (compact) 20.dp else 22.dp))
+        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(if (compact) 25.dp else 27.dp))
         if (!compact) {
             Text(
                 text = label,
@@ -2801,6 +3190,7 @@ private fun SavedPlacesPanel(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SearchPanel(
     state: NavigationUiState,
@@ -2871,8 +3261,12 @@ private fun SearchPanel(
             PoiCategory.EV_CHARGING to "EV",
             PoiCategory.CITY_CENTER to "Cities",
         )
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            items(quickCategories) { (category, label) ->
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            quickCategories.forEach { (category, label) ->
                 VeyoChoicePill(
                     label = label,
                     selected = state.selectedPoiCategory == category,
@@ -2944,6 +3338,7 @@ private fun SearchPanel(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun OfflinePacksPanel(
     state: NavigationUiState,
@@ -3044,16 +3439,18 @@ private fun OfflinePacksPanel(
     }
 
     Spacer(Modifier.height(8.dp))
-    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        item {
-            VeyoChoicePill(
-                label = "All (${state.offlinePacks.size})",
-                selected = selectedGroup == null,
-                onClick = { selectedGroup = null },
-                compact = true,
-            )
-        }
-        items(groups) { grp ->
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        VeyoChoicePill(
+            label = "All (${state.offlinePacks.size})",
+            selected = selectedGroup == null,
+            onClick = { selectedGroup = null },
+            compact = true,
+        )
+        groups.forEach { grp ->
             VeyoChoicePill(
                 label = grp,
                 selected = selectedGroup == grp,
@@ -3467,6 +3864,7 @@ private fun OfflineRoutingPacksSection(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RoutePanel(
     state: NavigationUiState,
@@ -3503,44 +3901,42 @@ private fun RoutePanel(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             item {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Route Overview", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Text("Route Overview", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        VeyoChoicePill(
-                            label = "Fastest",
-                            selected = state.routeOptimization == RouteOptimization.FASTEST,
-                            onClick = {
-                                controller.setRouteOptimization(
-                                    RouteOptimization.FASTEST,
-                                    recalculateImmediately = true,
-                                )
-                            },
-                            compact = true,
-                        )
-                        VeyoChoicePill(
-                            label = "Shortest",
-                            selected = state.routeOptimization == RouteOptimization.SHORTEST,
-                            onClick = {
-                                controller.setRouteOptimization(
-                                    RouteOptimization.SHORTEST,
-                                    recalculateImmediately = true,
-                                )
-                            },
-                            compact = true,
-                        )
-                        VeyoChoicePill(
-                            label = "Criteria",
-                            selected = false,
-                            leadingIcon = Icons.Default.Settings,
-                            onClick = { controller.togglePanel(NavPanel.PLANNING_CRITERIA) },
-                            compact = true,
-                        )
-                    }
+                    VeyoChoicePill(
+                        label = "Fastest",
+                        selected = state.routeOptimization == RouteOptimization.FASTEST,
+                        onClick = {
+                            controller.setRouteOptimization(
+                                RouteOptimization.FASTEST,
+                                recalculateImmediately = true,
+                            )
+                        },
+                        compact = true,
+                    )
+                    VeyoChoicePill(
+                        label = "Shortest",
+                        selected = state.routeOptimization == RouteOptimization.SHORTEST,
+                        onClick = {
+                            controller.setRouteOptimization(
+                                RouteOptimization.SHORTEST,
+                                recalculateImmediately = true,
+                            )
+                        },
+                        compact = true,
+                    )
+                    VeyoChoicePill(
+                        label = "Criteria",
+                        selected = false,
+                        leadingIcon = Icons.Default.Settings,
+                        onClick = { controller.togglePanel(NavPanel.PLANNING_CRITERIA) },
+                        compact = true,
+                    )
                 }
                 state.destinationLabel?.let { label ->
                     Text(label, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
@@ -3556,10 +3952,18 @@ private fun RoutePanel(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 val summary = state.routeJurisdictionSummary
-                if (summary != null && (summary.borderCount > 0 || summary.tollOrVignetteCount > 0 || summary.tunnelCount > 0)) {
+                if (summary != null &&
+                    (summary.borderCount > 0 ||
+                        summary.tollOrVignetteCount > 0 ||
+                        summary.ferryCount > 0 ||
+                        summary.carTrainCount > 0 ||
+                        summary.tunnelCount > 0)
+                ) {
                     val parts = buildList {
                         if (summary.borderCount > 0) add("Borders: ${summary.borderCount}")
                         if (summary.tollOrVignetteCount > 0) add("Tolls: ${summary.tollOrVignetteCount}")
+                        if (summary.ferryCount > 0) add("Ferries: ${summary.ferryCount}")
+                        if (summary.carTrainCount > 0) add("Car Trains: ${summary.carTrainCount}")
                         if (summary.tunnelCount > 0) add("Tunnels: ${summary.tunnelCount}")
                     }.joinToString(" • ")
                     Text(
@@ -3634,8 +4038,12 @@ private fun RoutePanel(
                             )
                         }
                     }
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        items(state.avoidedRouteSections, key = { it.id }) { avoided ->
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        state.avoidedRouteSections.forEach { avoided ->
                             VeyoChoicePill(
                                 label = "${avoided.label} ✕",
                                 selected = true,
@@ -3668,8 +4076,12 @@ private fun RoutePanel(
                     CorridorItemType.FERRY to "Ferries ($ferryCount)",
                     CorridorItemType.TUNNEL to "Tunnels ($tunnelCount)",
                 )
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(filterChips) { (cat, label) ->
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    filterChips.forEach { (cat, label) ->
                         VeyoChoicePill(
                             label = label,
                             selected = selectedCategory == cat,
@@ -3697,6 +4109,8 @@ private fun RoutePanel(
             items(filteredSections, key = { it.id }) { section ->
                 RouteDecisionSectionRow(
                     item = section,
+                    countryTollOverrides = state.countryTollOverrides,
+                    defaultTollHandling = state.tollHandling,
                     onClick = { controller.focusOnCorridorItem(section, openedFromOverview = true) },
                 )
             }
@@ -3811,8 +4225,11 @@ private fun RouteAlternativesRow(
         }
     }
 
-    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        items(routeSlots, key = { it.id }) { candidate ->
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        routeSlots.forEach { candidate ->
             val isSelected = candidate.id == selectedRoute.id
             val altIdx = altIndexByRouteId[candidate.id] ?: 0
             val accent = if (isSelected) selectedDotBlue else altColors.getOrElse(altIdx) { Color(0xFF14B8A6) }
@@ -3836,16 +4253,6 @@ private fun RouteAlternativesRow(
                     else -> ""
                 }
             }
-            val diffKm = (candidate.totalDistanceMeters - selectedRoute.totalDistanceMeters) / 1_000.0
-            val distDelta = if (isSelected) {
-                ""
-            } else {
-                when {
-                    diffKm >= 0.5 -> String.format(Locale.US, " (+%.1f km)", diffKm)
-                    diffKm <= -0.5 -> String.format(Locale.US, " (%.1f km)", diffKm)
-                    else -> ""
-                }
-            }
             val slotLabel = if (isSelected) "Selected" else "Alt ${altIdx + 1}"
 
             Surface(
@@ -3855,33 +4262,50 @@ private fun RouteAlternativesRow(
                 border = BorderStroke(if (isSelected) 2.dp else 1.5.dp, borderColor),
                 shadowElevation = if (isSelected) 4.dp else 0.dp,
                 modifier = Modifier
+                    .weight(1f)
                     .clip(RoundedCornerShape(12.dp))
                     .clickable { onSelectRoute(candidate) },
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 6.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(1.dp),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(10.dp)
-                            .clip(CircleShape)
-                            .background(if (isSelected) Color.White else accent),
-                    )
-                    Column {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(if (isSelected) Color.White else accent),
+                        )
                         Text(
-                            text = "$slotLabel • ${formatDuration(candidate.estimatedDurationSeconds)}$timeDelta",
-                            style = MaterialTheme.typography.labelMedium,
+                            text = if (timeDelta.isNotBlank()) "$slotLabel$timeDelta" else slotLabel,
+                            style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Bold,
                             color = titleColor,
-                        )
-                        Text(
-                            text = "${formatDistance(candidate.totalDistanceMeters)}$distDelta",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = subtitleColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
+                    Text(
+                        text = formatDuration(candidate.estimatedDurationSeconds),
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = titleColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = formatDistance(candidate.totalDistanceMeters),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = subtitleColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }
@@ -3891,21 +4315,50 @@ private fun RouteAlternativesRow(
 @Composable
 private fun RouteDecisionSectionRow(
     item: CorridorTimelineItem,
+    countryTollOverrides: Map<String, TollHandling> = emptyMap(),
+    defaultTollHandling: TollHandling = TollHandling.WARN,
     onClick: () -> Unit,
 ) {
+    val countryCode = item.toCountryCode?.uppercase()
+    val isVignette = item.type == CorridorItemType.TOLL &&
+        EuropeanJurisdictions.isGeneralVignetteCountry(countryCode)
+    val explicitOverride = countryCode?.let { countryTollOverrides[it] }
+    val effectiveHandling = explicitOverride ?: defaultTollHandling
+    val hasVehicleVignette = isVignette && explicitOverride == TollHandling.ALLOW
+    val isAvoidedToll = item.type == CorridorItemType.TOLL && effectiveHandling == TollHandling.AVOID
+    val isUnownedVignette = isVignette && !hasVehicleVignette && !isAvoidedToll
+
     val (icon, badgeColor, typeTag) = when (item.type) {
-        CorridorItemType.TOLL -> Triple(Icons.Default.EuroSymbol, Color(0xFFD97706), "Toll")
+        CorridorItemType.TOLL -> when {
+            hasVehicleVignette ->
+                Triple(Icons.Default.Check, Color(0xFF059669), "Vignette ✓")
+            isAvoidedToll ->
+                Triple(Icons.Default.EuroSymbol, Color(0xFFDC2626), "Avoid")
+            isUnownedVignette ->
+                Triple(Icons.Default.EuroSymbol, Color(0xFFD97706), "Vignette")
+            else ->
+                Triple(Icons.Default.EuroSymbol, Color(0xFFD97706), "Toll")
+        }
         CorridorItemType.CAR_TRAIN -> Triple(Icons.Default.Train, Color(0xFF4F46E5), "Car Train")
         CorridorItemType.FERRY -> Triple(Icons.Default.DirectionsBoat, Color(0xFF0284C7), "Ferry")
         CorridorItemType.TUNNEL -> Triple(Icons.Default.Subway, Color(0xFF0EA5E9), "Tunnel")
         else -> Triple(Icons.Default.Public, Color(0xFF0EA5E9), item.type.name)
     }
 
+    val vignettePillText = when {
+        hasVehicleVignette -> "Vignette ✓"
+        isUnownedVignette -> "Vignette"
+        isAvoidedToll && isVignette -> "Avoid"
+        else -> null
+    }
+
+    val emphasizeBorder = hasVehicleVignette || isUnownedVignette || isAvoidedToll
+
     Surface(
         shape = RoundedCornerShape(12.dp),
         color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
         contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-        border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.4f)),
+        border = BorderStroke(if (emphasizeBorder) 1.5.dp else 1.dp, badgeColor.copy(alpha = if (emphasizeBorder) 0.7f else 0.4f)),
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick),
@@ -3941,16 +4394,38 @@ private fun RouteDecisionSectionRow(
                 }
             }
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = item.label,
-                    style = MaterialTheme.typography.bodySmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = item.label,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (vignettePillText != null) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = badgeColor.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.65f)),
+                        ) {
+                            Text(
+                                text = vignettePillText,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = badgeColor,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                            )
+                        }
+                    }
+                }
+                val formattedLength = if (item.lengthMeters > 0.0) formatDistance(item.lengthMeters) else null
                 val meta = buildList {
                     add("at ${formatDistance(item.routeDistanceMeters)}")
-                    if (item.lengthMeters > 0.0) add("Length ${formatDistance(item.lengthMeters)}")
-                    item.details?.let { add(it) }
+                    if (formattedLength != null) add("Length $formattedLength")
+                    item.details?.takeIf { it.isNotBlank() && it != formattedLength }?.let { add(it) }
                 }.joinToString(" • ")
                 Text(
                     text = meta,
@@ -4183,11 +4658,11 @@ private fun CorridorRailOverlay(
     wideMode: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
-    val railWidth = if (wideMode) 78.dp else 56.dp
+    val railWidth = if (wideMode) 86.dp else 64.dp
     val spineWidth = if (wideMode) 8.dp else 6.dp
     val stretchWidth = if (wideMode) 11.dp else 8.dp
-    val badgeRadius = if (wideMode) 18f else 15f
-    val flagHalfH = if (wideMode) 10f else 8f
+    val badgeRadius = if (wideMode) 21f else 18f
+    val flagHalfH = if (wideMode) 12f else 10f
     val bgColor = Color(0xFF1F242D)
 
     val density = LocalDensity.current
@@ -4226,17 +4701,19 @@ private fun CorridorRailOverlay(
                 .fillMaxSize()
                 .padding(vertical = 8.dp),
         ) {
-            val topCapHeightDp = 22f
-            val bottomCapHeightDp = if (wideMode) 40f else 36f
+            val topCapHeightDp = 26f
+            val bottomCapHeightDp = if (wideMode) 46f else 42f
             val trackAreaHeightDp = (maxHeight.value - topCapHeightDp - bottomCapHeightDp).coerceAtLeast(60f)
             val topPad = if (wideMode) 22f else 18f
             val bottomPad = if (wideMode) 22f else 18f
             val visibleSpanDp = (trackAreaHeightDp - topPad - bottomPad).coerceAtLeast(48f)
             val rawTotalDp = track.totalTrackDp.toFloat().coerceAtLeast(1f)
-            val stretchScale = if (rawTotalDp < visibleSpanDp) visibleSpanDp / rawTotalDp else 1f
+            val remainingRawDp = (rawTotalDp - vehicleTrackDp).coerceAtLeast(1f)
+            val stretchScale = if (remainingRawDp < visibleSpanDp) visibleSpanDp / remainingRawDp else 1f
             val displayTotalTrackDp = rawTotalDp * stretchScale
             val displayVehicleTrackDp = vehicleTrackDp * stretchScale
             val maxScrollDp = (displayTotalTrackDp - displayVehicleTrackDp - visibleSpanDp).coerceAtLeast(0f)
+            val latestMaxScrollDp by rememberUpdatedState(maxScrollDp)
 
             LaunchedEffect(maxScrollDp) {
                 scrollOffsetDp.updateBounds(lowerBound = 0f, upperBound = maxScrollDp)
@@ -4251,34 +4728,56 @@ private fun CorridorRailOverlay(
             val topRealMeters = track.trackDpToDistanceMeters((viewTopTrackDp / stretchScale).toDouble())
             val aheadAtTopMeters = (topRealMeters - currentRouteDistanceMeters).coerceAtLeast(0.0)
             val atFinishTop = displayTotalTrackDp > 0f && viewTopTrackDp >= (displayTotalTrackDp - 2f)
+            val remainingTotalMeters = (totalRouteLengthMeters - currentRouteDistanceMeters).coerceAtLeast(0.0)
+            val topLabel = when {
+                atFinishTop && remainingTotalMeters < 25.0 -> "Finish"
+                atFinishTop -> formatShortKm(remainingTotalMeters)
+                else -> formatShortKm(aheadAtTopMeters)
+            }
 
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput(routeId, maxScrollDp) {
+                    .pointerInput(routeId) {
                         val velocityTracker = VelocityTracker()
+                        var flingJob: Job? = null
                         detectVerticalDragGestures(
                             onDragStart = {
-                                coroutineScope.launch { scrollOffsetDp.stop() }
+                                flingJob?.cancel()
+                                flingJob = null
+                                coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                    scrollOffsetDp.stop()
+                                }
                                 velocityTracker.resetTracking()
                             },
                             onVerticalDrag = { change, dragAmount ->
                                 change.consume()
-                                velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                velocityTracker.addPointerInputChange(change)
                                 val dragDp = dragAmount / density.density
-                                coroutineScope.launch {
+                                flingJob?.cancel()
+                                flingJob = null
+                                coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
                                     scrollOffsetDp.snapTo(
-                                        (scrollOffsetDp.value + dragDp).coerceIn(0f, maxScrollDp),
+                                        (scrollOffsetDp.value + dragDp).coerceIn(0f, latestMaxScrollDp),
                                     )
                                 }
                             },
                             onDragEnd = {
-                                val velDpPerSec = velocityTracker.calculateVelocity().y / density.density
-                                coroutineScope.launch {
-                                    scrollOffsetDp.animateDecay(
-                                        initialVelocity = velDpPerSec,
-                                        animationSpec = exponentialDecay(frictionMultiplier = 1.6f),
-                                    )
+                                val rawVelDpPerSec = velocityTracker.calculateVelocity().y / density.density
+                                val speed = kotlin.math.abs(rawVelDpPerSec)
+                                if (latestMaxScrollDp > 0f && speed > 30f) {
+                                    val accelBoost = 1f + ((speed - 350f).coerceAtLeast(0f) / 650f).coerceAtMost(2.8f)
+                                    val boostedVel = (rawVelDpPerSec * accelBoost).coerceIn(-14_000f, 14_000f)
+                                    flingJob?.cancel()
+                                    flingJob = coroutineScope.launch {
+                                        scrollOffsetDp.animateDecay(
+                                            initialVelocity = boostedVel,
+                                            animationSpec = exponentialDecay(
+                                                frictionMultiplier = 0.65f,
+                                                absVelocityThreshold = 15f,
+                                            ),
+                                        )
+                                    }
                                 }
                             },
                             onDragCancel = {
@@ -4296,8 +4795,8 @@ private fun CorridorRailOverlay(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = if (atFinishTop) "Finish" else formatShortKm(aheadAtTopMeters),
-                        fontSize = if (wideMode) 11.sp else 9.5.sp,
+                        text = topLabel,
+                        fontSize = if (wideMode) 15.5.sp else 13.5.sp,
                         fontWeight = FontWeight.Bold,
                         color = Color(0xFFCBD5E1),
                     )
@@ -4492,7 +4991,7 @@ private fun CorridorRailOverlay(
                         } else {
                             nearestUpcomingMeters?.let { formatShortKm(it) } ?: "—"
                         },
-                        fontSize = if (wideMode) 11.5.sp else 10.5.sp,
+                        fontSize = if (wideMode) 15.5.sp else 13.5.sp,
                         fontWeight = FontWeight.Bold,
                         color = if (isScrolled) Color(0xFF38BDF8) else Color.White,
                     )
@@ -4837,7 +5336,7 @@ private fun countryFlagEmoji(iso2: String): String {
 }
 
 private fun formatShortKm(meters: Double): String =
-    if (meters >= 10_000.0) {
+    if (meters >= 100_000.0) {
         String.format(Locale.US, "%.0fkm", meters / 1_000.0)
     } else if (meters >= 1_000.0) {
         String.format(Locale.US, "%.1fkm", meters / 1_000.0)

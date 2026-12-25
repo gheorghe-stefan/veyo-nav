@@ -1,6 +1,7 @@
 package com.veyo.nav.state
 
 import com.veyo.nav.data.corridor.EuropeanCorridorCatalog
+import com.veyo.nav.data.map.DefaultMapStyleProvider
 import com.veyo.nav.data.packs.InMemoryRoutingPackManager
 import com.veyo.nav.data.positioning.SimulatedPositioningEngine
 import com.veyo.nav.domain.model.AvoidedRouteSection
@@ -26,7 +27,9 @@ import com.veyo.nav.domain.model.MapStyleSpec
 import com.veyo.nav.domain.model.MapThemeMode
 import com.veyo.nav.domain.model.NavigationSessionSnapshot
 import com.veyo.nav.domain.model.OfflineRoutingUnavailableException
+import com.veyo.nav.domain.model.OnlineRoutingServerException
 import com.veyo.nav.domain.model.OffRouteDetector
+import com.veyo.nav.domain.model.PackDownloadState
 import com.veyo.nav.domain.model.Poi
 import com.veyo.nav.domain.model.PoiCategory
 import com.veyo.nav.domain.model.PositionSource
@@ -65,7 +68,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -257,6 +264,7 @@ data class NavigationUiState(
     val routingPacks: List<RegionPackStatus> = emptyList(),
     val isOriginCoveredOffline: Boolean = false,
     val isOriginRoutingCoveredOffline: Boolean = false,
+    val isNetworkOffline: Boolean = false,
     val preferredPacksTab: Int = 0,
 ) {
     val isActivelyNavigating: Boolean
@@ -381,6 +389,8 @@ class NavigationController(
                 theme = MapThemeMode.AUTO,
                 preferredProvider = MapProviderId.MAPTILER,
                 apiKey = defaultMapTilerApiKey.trim(),
+                isOffline = false,
+                hasOfflineMapTiles = false,
             ).first(),
         ),
     )
@@ -390,6 +400,11 @@ class NavigationController(
     private var lastRequestedDestination: GeoPoint? = null
     private var lastRequestedIntermediateWaypoints: List<GeoPoint> = emptyList()
     private var lastRequestedLabel: String? = null
+    private val autoAvoidedClosureIds = LinkedHashSet<String>()
+    private var autoClosureRerouteAttempts: Int = 0
+    private val autoAvoidedCrossingKeys = LinkedHashSet<String>()
+    private var autoCrossingRerouteAttempts: Int = 0
+    private var lastViewportZoom: Double = 13.0
     private var smoothTickerJob: Job? = null
     private var searchJob: Job? = null
     private var routingJob: Job? = null
@@ -416,6 +431,7 @@ class NavigationController(
 
     private fun observeSimulator() {
         scope.launch {
+            var lastDemoCorridorDist = -1_000.0
             simulator.playbackState.collect { playback ->
                 if (playback == null) return@collect
                 if (playback.isFinished) {
@@ -426,6 +442,7 @@ class NavigationController(
                         guidanceArbiter.reset()
                         offRouteDetector.reset()
                         lastPersistedProgressMeters = 0.0
+                        lastDemoCorridorDist = -1_000.0
                         val startBearing = RouteGeometry.sampleAlongRoute(finishedRoute, 0.0).bearingDegrees
                         _uiState.update { state ->
                             state.copy(
@@ -443,25 +460,35 @@ class NavigationController(
                         return@collect
                     }
                 }
+                if (playback.distanceMeters < lastDemoCorridorDist) {
+                    lastDemoCorridorDist = -1_000.0
+                }
                 _uiState.update { state ->
-                    val routeLen = state.activeRoute?.totalDistanceMeters ?: 0.0
-                    val window = corridorBuilder.buildAdaptiveWindow(
-                        currentRouteDistanceMeters = playback.distanceMeters,
-                        scrollOffsetMeters = state.corridorScrollOffsetMeters,
-                        totalRouteLengthMeters = routeLen,
-                        items = state.allCorridorItems,
-                        enabledTypes = effectiveCorridorTypes(state),
-                        maxHorizonMeters = state.corridorLookaheadMeters,
-                    )
+                    val needsCorridorRebuild = kotlin.math.abs(playback.distanceMeters - lastDemoCorridorDist) >= 20.0 ||
+                        state.visibleCorridorItems.isEmpty()
+                    val window = if (needsCorridorRebuild) {
+                        lastDemoCorridorDist = playback.distanceMeters
+                        val routeLen = state.activeRoute?.totalDistanceMeters ?: 0.0
+                        corridorBuilder.buildAdaptiveWindow(
+                            currentRouteDistanceMeters = playback.distanceMeters,
+                            scrollOffsetMeters = state.corridorScrollOffsetMeters,
+                            totalRouteLengthMeters = routeLen,
+                            items = state.allCorridorItems,
+                            enabledTypes = effectiveCorridorTypes(state),
+                            maxHorizonMeters = state.corridorLookaheadMeters,
+                        )
+                    } else {
+                        null
+                    }
                     val activelyMovingDemo = simulator.isPlaying.value && !playback.isFinished
                     state.copy(
                         currentSpeedKmh = if (activelyMovingDemo) playback.speedKmh.toInt() else 0,
                         currentSpeedLimitKmh = playback.speedLimitKmh,
                         demoProgressMeters = playback.distanceMeters,
-                        corridorWindowStartMeters = window.windowStartMeters,
-                        corridorAdaptiveHorizonMeters = window.horizonMeters,
-                        corridorReachesDestination = window.reachesDestination,
-                        visibleCorridorItems = window.items,
+                        corridorWindowStartMeters = window?.windowStartMeters ?: state.corridorWindowStartMeters,
+                        corridorAdaptiveHorizonMeters = window?.horizonMeters ?: state.corridorAdaptiveHorizonMeters,
+                        corridorReachesDestination = window?.reachesDestination ?: state.corridorReachesDestination,
+                        visibleCorridorItems = window?.items ?: state.visibleCorridorItems,
                         isDemoDriving = activelyMovingDemo,
                     )
                 }
@@ -675,10 +702,43 @@ class NavigationController(
         scope.launch {
             offlinePackManager.packs.collect { packs ->
                 val origin = _uiState.value.origin
+                val hasTiles = hasLocalOfflineMapTiles(packs)
+                var switchedToOffline = false
                 _uiState.update { state ->
+                    val shouldUseOffline = state.isNetworkOffline &&
+                        hasTiles &&
+                        state.activeStyle.providerId != MapProviderId.OFFLINE_PACK
+                    val nextStyle = if (shouldUseOffline) {
+                        switchedToOffline = true
+                        resolveChain(
+                            theme = state.mapTheme,
+                            preferredProvider = state.preferredProvider,
+                            apiKey = state.mapTilerApiKey,
+                            isOffline = true,
+                            hasOfflineMapTiles = true,
+                        ).first()
+                    } else {
+                        state.activeStyle
+                    }
                     state.copy(
                         offlinePacks = packs,
                         isOriginCoveredOffline = offlinePackManager.isPointCoveredOffline(origin),
+                        activeStyle = nextStyle,
+                        styleFallbackIndex = if (shouldUseOffline) 0 else state.styleFallbackIndex,
+                        statusBanner = if (shouldUseOffline) {
+                            "Offline mode — using installed offline map"
+                        } else {
+                            state.statusBanner
+                        },
+                    )
+                }
+                if (switchedToOffline) {
+                    val installedIds = packs
+                        .filter { it.state is PackDownloadState.Installed }
+                        .map { it.pack.id }
+                    onLogEvent(
+                        "MAP_STYLE_OFFLINE_SWITCH",
+                        mapOf("reason" to "PACKS_DISCOVERED", "packs" to installedIds.joinToString(",")),
                     )
                 }
             }
@@ -696,23 +756,80 @@ class NavigationController(
         }
     }
 
+    fun setNetworkOffline(offline: Boolean) {
+        val current = _uiState.value
+        val hasTiles = hasLocalOfflineMapTiles(current.offlinePacks)
+        val chain = resolveChain(
+            theme = current.mapTheme,
+            preferredProvider = current.preferredProvider,
+            apiKey = current.mapTilerApiKey,
+            isOffline = offline,
+            hasOfflineMapTiles = hasTiles,
+        )
+        val nextStyle = chain.first()
+        val styleChanged = nextStyle.styleUri != current.activeStyle.styleUri ||
+            nextStyle.providerId != current.activeStyle.providerId ||
+            nextStyle.effectiveTheme != current.activeStyle.effectiveTheme
+        if (current.isNetworkOffline == offline && !styleChanged) return
+
+        val switchedToOffline = nextStyle.providerId == MapProviderId.OFFLINE_PACK &&
+            current.activeStyle.providerId != MapProviderId.OFFLINE_PACK
+        val restoredOnline = !offline &&
+            current.activeStyle.providerId == MapProviderId.OFFLINE_PACK &&
+            nextStyle.providerId != MapProviderId.OFFLINE_PACK
+
+        _uiState.update { state ->
+            state.copy(
+                isNetworkOffline = offline,
+                activeStyle = if (styleChanged) nextStyle else state.activeStyle,
+                styleFallbackIndex = if (styleChanged) 0 else state.styleFallbackIndex,
+                statusBanner = when {
+                    switchedToOffline -> "Offline mode — using installed offline map"
+                    else -> state.statusBanner
+                },
+            )
+        }
+
+        if (switchedToOffline) {
+            val installedIds = current.offlinePacks
+                .filter { it.state is PackDownloadState.Installed }
+                .map { it.pack.id }
+            onLogEvent(
+                "MAP_STYLE_OFFLINE_SWITCH",
+                mapOf("reason" to "NETWORK_OFFLINE", "packs" to installedIds.joinToString(",")),
+            )
+        } else if (restoredOnline) {
+            onLogEvent(
+                "MAP_STYLE_ONLINE_RESTORE",
+                mapOf("style" to nextStyle.displayName),
+            )
+        }
+    }
+
     private fun hydrateSession() {
         scope.launch {
             val saved = runCatching { sessionRepository.load() }.getOrNull() ?: return@launch
             val apiKey = saved.mapTilerApiKey?.takeIf { it.isNotBlank() } ?: defaultMapTilerApiKey.trim()
             val ttKey = saved.tomTomApiKey?.takeIf { it.isNotBlank() } ?: defaultTomTomApiKey.trim()
-            val chain = resolveChain(saved.mapTheme, saved.preferredProvider, apiKey)
+            val chain = resolveChain(
+                theme = saved.mapTheme,
+                preferredProvider = saved.preferredProvider,
+                apiKey = apiKey,
+                isOffline = _uiState.value.isNetworkOffline,
+                hasOfflineMapTiles = hasLocalOfflineMapTiles(_uiState.value.offlinePacks),
+            )
             val route = saved.activeRoute
 
             val sampled = route?.let { RouteGeometry.sampleAlongRoute(it, saved.demoProgressMeters) }
             val projected = route?.let {
+                val lm = landmarksForRoute(it)
                 corridorProjector.projectOntoRoute(
                     route = it,
-                    landmarks = corridorLandmarks,
+                    landmarks = lm,
                     proximityPreset = saved.corridorProximity,
                 )
             }.orEmpty()
-            val summary = route?.let { corridorProjector.summarizeJurisdictions(it, corridorLandmarks) }
+            val summary = route?.let { corridorProjector.summarizeJurisdictions(it, landmarksForRoute(it)) }
             val window = corridorBuilder.buildAdaptiveWindow(
                 currentRouteDistanceMeters = saved.demoProgressMeters,
                 scrollOffsetMeters = 0.0,
@@ -926,6 +1043,10 @@ class NavigationController(
         val state = _uiState.value
         val point = state.pendingMapTap ?: return
         val label = state.pendingMapTapLabel
+        autoAvoidedClosureIds.clear()
+        autoClosureRerouteAttempts = 0
+        autoAvoidedCrossingKeys.clear()
+        autoCrossingRerouteAttempts = 0
         _uiState.update {
             it.copy(
                 pendingMapTap = null,
@@ -1192,10 +1313,10 @@ class NavigationController(
 
         val projected = corridorProjector.projectOntoRoute(
             route = detour,
-            landmarks = corridorLandmarks,
+            landmarks = landmarksForRoute(detour),
             proximityPreset = state.corridorProximity,
         )
-        val summary = corridorProjector.summarizeJurisdictions(detour, corridorLandmarks)
+        val summary = corridorProjector.summarizeJurisdictions(detour, landmarksForRoute(detour))
         val window = corridorBuilder.buildAdaptiveWindow(
             currentRouteDistanceMeters = 0.0,
             scrollOffsetMeters = 0.0,
@@ -1262,9 +1383,17 @@ class NavigationController(
         excludedLocations: List<GeoPoint> = emptyList(),
         autoStartDemo: Boolean = false,
         autoStartLiveNavi: Boolean = false,
+        postRouteStatusBanner: String? = null,
+        rollbackAvoidedOnError: List<AvoidedRouteSection>? = null,
     ) {
         routingJob?.cancel()
         detourCountdownJob?.cancel()
+        if (lastRequestedDestination != null && lastRequestedDestination != destination) {
+            autoAvoidedClosureIds.clear()
+            autoClosureRerouteAttempts = 0
+            autoAvoidedCrossingKeys.clear()
+            autoCrossingRerouteAttempts = 0
+        }
         lastRequestedDestination = destination
         lastRequestedIntermediateWaypoints = intermediateWaypoints
         lastRequestedLabel = label
@@ -1290,9 +1419,14 @@ class NavigationController(
                 add(Waypoint(destination, label ?: "Destination"))
             }
 
+            val avoidCarTrains = state.avoidedRouteSections.any { it.type == CorridorItemType.CAR_TRAIN }
+            val avoidFerries = state.avoidedRouteSections.any { it.type == CorridorItemType.FERRY }
+            val baseAllowFerries = state.vehicleProfile.ferryPreference != FerryPreference.AVOID
             val combinedExclusions = (
-                state.avoidedRouteSections.flatMap { it.excludePoints } + excludedLocations
-            ).distinct()
+                state.avoidedRouteSections
+                    .filter { it.type != CorridorItemType.CAR_TRAIN }
+                    .flatMap { it.excludePoints } + excludedLocations
+                ).distinct()
 
             val result = try {
                 routingEngine.calculateRoutes(
@@ -1303,10 +1437,30 @@ class NavigationController(
                             defaultHandling = state.tollHandling,
                             countryOverrides = state.countryTollOverrides,
                         ),
+                        allowFerries = baseAllowFerries && !avoidFerries,
+                        allowRailFerries = baseAllowFerries && !avoidCarTrains,
                         excludedLocations = combinedExclusions,
                         optimization = state.routeOptimization,
                     ),
                 )
+            } catch (err: OnlineRoutingServerException) {
+                onLogEvent(
+                    "ROUTE_CALC_FAILED",
+                    mapOf("reason" to "ONLINE_TIMEOUT", "detail" to (err.cause?.message ?: err.message ?: "")),
+                )
+                _uiState.update {
+                    it.copy(
+                        isRouting = false,
+                        offlineRoutingMissingPackHint = null,
+                        avoidedRouteSections = rollbackAvoidedOnError ?: it.avoidedRouteSections,
+                        statusBanner = if (rollbackAvoidedOnError != null) {
+                            "Closure / crossing avoided — no open detour found"
+                        } else {
+                            "Routing server timed out — tap Retry or try again"
+                        },
+                    )
+                }
+                return@launch
             } catch (err: OfflineRoutingUnavailableException) {
                 val hint = err.missingRegionHint ?: "this region"
                 onLogEvent(
@@ -1317,6 +1471,7 @@ class NavigationController(
                     it.copy(
                         isRouting = false,
                         offlineRoutingMissingPackHint = hint,
+                        avoidedRouteSections = rollbackAvoidedOnError ?: it.avoidedRouteSections,
                         statusBanner = null,
                     )
                 }
@@ -1327,27 +1482,39 @@ class NavigationController(
                     mapOf("reason" to (err.message ?: err::class.java.simpleName)),
                 )
                 _uiState.update {
-                    it.copy(isRouting = false, statusBanner = "Route calculation failed")
+                    it.copy(
+                        isRouting = false,
+                        avoidedRouteSections = rollbackAvoidedOnError ?: it.avoidedRouteSections,
+                        statusBanner = if (rollbackAvoidedOnError != null) {
+                            "Closure / crossing avoided — no open detour found"
+                        } else {
+                            "Route calculation failed"
+                        },
+                    )
                 }
                 return@launch
             }
 
             val route = result.primary
-            val projected = corridorProjector.projectOntoRoute(
-                route = route,
-                landmarks = corridorLandmarks,
-                trafficIncidents = state.activeTrafficIncidents,
-                proximityPreset = state.corridorProximity,
-            )
-            val summary = corridorProjector.summarizeJurisdictions(route, corridorLandmarks)
-            val window = corridorBuilder.buildAdaptiveWindow(
-                currentRouteDistanceMeters = 0.0,
-                scrollOffsetMeters = 0.0,
-                totalRouteLengthMeters = route.totalDistanceMeters,
-                items = projected,
-                enabledTypes = effectiveCorridorTypes(state),
-                maxHorizonMeters = state.corridorLookaheadMeters,
-            )
+            val (projected, summary, window) = kotlinx.coroutines.withContext(Dispatchers.Default) {
+                val lm = landmarksForRoute(route)
+                val p = corridorProjector.projectOntoRoute(
+                    route = route,
+                    landmarks = lm,
+                    trafficIncidents = state.activeTrafficIncidents,
+                    proximityPreset = state.corridorProximity,
+                )
+                val s = corridorProjector.summarizeJurisdictions(route, lm)
+                val w = corridorBuilder.buildAdaptiveWindow(
+                    currentRouteDistanceMeters = 0.0,
+                    scrollOffsetMeters = 0.0,
+                    totalRouteLengthMeters = route.totalDistanceMeters,
+                    items = p,
+                    enabledTypes = effectiveCorridorTypes(state),
+                    maxHorizonMeters = state.corridorLookaheadMeters,
+                )
+                Triple(p, s, w)
+            }
             guidanceArbiter.reset()
             offRouteDetector.reset()
             stopSmoothMotionTicker()
@@ -1367,11 +1534,20 @@ class NavigationController(
                     "engine" to engineTag,
                     "distM" to route.totalDistanceMeters.toInt(),
                     "alternatives" to result.alternatives.size,
+                    "dynBorders" to route.dynamicCorridorItems.count { it.type == CorridorItemType.BORDER },
+                    "dynTunnels" to route.dynamicCorridorItems.count { it.type == CorridorItemType.TUNNEL },
+                    "dynTolls" to route.dynamicCorridorItems.count { it.type == CorridorItemType.TOLL },
+                    "dynFerries" to route.dynamicCorridorItems.count { it.type == CorridorItemType.FERRY },
+                    "dynCarTrains" to route.dynamicCorridorItems.count { it.type == CorridorItemType.CAR_TRAIN },
+                    "dynSpeedLimits" to route.speedLimits.size,
+                    "corridorTotal" to projected.size,
                 ),
             )
 
             val fallbackNotice = if (result.source == RoutingEngineSource.OFFLINE_VALHALLA) {
                 null // Dedicated amber warning banner shown instead of generic pill
+            } else if (postRouteStatusBanner != null) {
+                postRouteStatusBanner
             } else if (autoStartDemo) {
                 "Rerouted — resuming navigation"
             } else {
@@ -1380,8 +1556,18 @@ class NavigationController(
 
             val isNavigatingNow = autoStartDemo || autoStartLiveNavi
             val overviewBounds = buildList {
-                addAll(route.geometry)
-                result.alternatives.forEach { addAll(it.geometry) }
+                fun addSampled(pts: List<GeoPoint>) {
+                    if (pts.isEmpty()) return
+                    val step = (pts.size / 60).coerceAtLeast(1)
+                    var i = 0
+                    while (i < pts.size) {
+                        add(pts[i])
+                        i += step
+                    }
+                    if (last() != pts.last()) add(pts.last())
+                }
+                addSampled(route.geometry)
+                result.alternatives.forEach { addSampled(it.geometry) }
             }
             val overviewMidpoint = RouteGeometry.sampleAlongRoute(
                 route,
@@ -1432,7 +1618,7 @@ class NavigationController(
             }
             persistCurrentState()
             fetchElevationAndWeather(route, start, destination)
-            enrichCrossingDepartures(projected)
+            enrichCrossingDepartures(route, projected)
             startLiveTrafficObservation(route)
             refreshPanPois()
         }
@@ -1460,6 +1646,7 @@ class NavigationController(
     }
 
     fun onMapViewportIdle(bounds: BoundingBox, zoom: Double) {
+        lastViewportZoom = zoom
         val centerLat = (bounds.southWest.latitude + bounds.northEast.latitude) * 0.5
         val centerLon = (bounds.southWest.longitude + bounds.northEast.longitude) * 0.5
         val center = GeoPoint(centerLat, centerLon)
@@ -1675,6 +1862,60 @@ class NavigationController(
                     }
                     _uiState.update { it.copy(isRefreshingTraffic = false, liveTrafficSummary = summary) }
                     rebuildCorridorForCurrentState(incidents = incidents)
+
+                    val state = _uiState.value
+                    val dest = state.destination
+                    if (dest != null && autoClosureRerouteAttempts < 2 && !state.isRouting) {
+                        val blocking = blockingRoadClosuresOnRoute(
+                            route = route,
+                            incidents = incidents,
+                            origin = state.origin,
+                            destination = dest,
+                            currentProgressMeters = state.demoProgressMeters,
+                        )
+                        if (blocking.isNotEmpty()) {
+                            blocking.forEach { autoAvoidedClosureIds += it.id }
+                            autoClosureRerouteAttempts++
+                            val previousAvoided = state.avoidedRouteSections
+                            val newSections = blocking.map { inc ->
+                                AvoidedRouteSection(
+                                    id = inc.id,
+                                    label = inc.description.takeIf { it.isNotBlank() }?.take(36) ?: "Road Closed",
+                                    type = CorridorItemType.CLOSED_LANE,
+                                    excludePoints = interiorSamplePoints(inc),
+                                )
+                            }
+                            val updatedAvoided = (
+                                previousAvoided.filterNot { prev -> newSections.any { it.id == prev.id } } +
+                                    newSections
+                                )
+                            onLogEvent(
+                                "AUTO_AVOID_ROAD_CLOSURE",
+                                mapOf(
+                                    "count" to blocking.size,
+                                    "attempt" to autoClosureRerouteAttempts,
+                                    "labels" to blocking.joinToString(" | ") { it.description.take(40) },
+                                ),
+                            )
+                            _uiState.update { cur ->
+                                cur.copy(
+                                    avoidedRouteSections = updatedAvoided,
+                                    statusBanner = "Road closed ahead — rerouting...",
+                                )
+                            }
+                            val firstLabel = newSections.first().label
+                            calculateRouteTo(
+                                destination = dest,
+                                intermediateWaypoints = state.intermediateWaypoints,
+                                label = state.destinationLabel,
+                                autoStartDemo = state.isDemoDriving,
+                                autoStartLiveNavi = state.isLiveDrivingActive,
+                                postRouteStatusBanner = "Rerouted around closure: $firstLabel",
+                                rollbackAvoidedOnError = previousAvoided,
+                            )
+                            return@collect
+                        }
+                    }
                 }
             }.onFailure { err ->
                 onLogEvent(
@@ -1696,7 +1937,66 @@ class NavigationController(
         }
     }
 
-    private fun enrichCrossingDepartures(items: List<CorridorTimelineItem>) {
+    private fun interiorSamplePoints(incident: TrafficIncident): List<GeoPoint> {
+        val g = incident.geometry
+        return when {
+            g.size >= 5 -> listOf(
+                g[g.size / 4],
+                g[g.size / 2],
+                g[(g.size * 3) / 4],
+            ).distinct()
+            g.size >= 3 -> listOf(g[g.size / 2])
+            g.size == 2 -> listOf(
+                GeoPoint(
+                    latitude = (g[0].latitude + g[1].latitude) * 0.5,
+                    longitude = (g[0].longitude + g[1].longitude) * 0.5,
+                ),
+            )
+            else -> listOf(incident.location)
+        }
+    }
+
+    private fun blockingRoadClosuresOnRoute(
+        route: Route,
+        incidents: List<TrafficIncident>,
+        origin: GeoPoint,
+        destination: GeoPoint,
+        currentProgressMeters: Double,
+    ): List<TrafficIncident> {
+        if (route.geometry.size < 2 || incidents.isEmpty()) return emptyList()
+        return incidents
+            .asSequence()
+            .filter { inc ->
+                inc.severity == TrafficSeverity.CLOSED &&
+                    inc.categoryLabel.equals("Road Closed", ignoreCase = true) &&
+                    inc.id !in autoAvoidedClosureIds
+            }
+            .mapNotNull { inc ->
+                val pts = interiorSamplePoints(inc)
+                val nearTerminal = pts.any { pt ->
+                    RouteGeometry.distanceMeters(pt, origin) <= 250.0 ||
+                        RouteGeometry.distanceMeters(pt, destination) <= 250.0
+                }
+                if (nearTerminal) return@mapNotNull null
+
+                val matchingAheadAlongTrack = pts.mapNotNull { pt ->
+                    val proj = RouteGeometry.projectOntoRoute(route, pt)
+                    if (proj.crossTrackMeters <= 60.0 && proj.alongTrackMeters >= (currentProgressMeters - 50.0)) {
+                        proj.alongTrackMeters
+                    } else {
+                        null
+                    }
+                }.minOrNull() ?: return@mapNotNull null
+
+                inc to matchingAheadAlongTrack
+            }
+            .sortedBy { it.second }
+            .take(4)
+            .map { it.first }
+            .toList()
+    }
+
+    private fun enrichCrossingDepartures(route: Route, items: List<CorridorTimelineItem>) {
         val provider = crossingScheduleProvider ?: return
         val crossings = items.filter {
             it.type == CorridorItemType.FERRY || it.type == CorridorItemType.CAR_TRAIN
@@ -1705,11 +2005,40 @@ class NavigationController(
 
         scope.launch {
             for (item in crossings) {
-                val (fromTerminal, toTerminal) = parseTerminalsFromLabel(item.label) ?: continue
+                if (_uiState.value.activeRoute?.id != route.id) return@launch
+                val terminals = parseTerminalsFromLabel(item.label)
+                if (terminals == null && item.type != CorridorItemType.CAR_TRAIN) continue
+                val fromTerminal = terminals?.first ?: item.label
+                val toTerminal = terminals?.second
+
+                val fraction = (item.routeDistanceMeters / route.totalDistanceMeters.coerceAtLeast(1.0)).coerceIn(0.0, 1.0)
+                val etaSec = (route.estimatedDurationSeconds * fraction).toLong()
+                val arrivalEpochSec = (System.currentTimeMillis() / 1000L) + etaSec
+
                 val next = runCatching {
-                    provider.fetchNextDeparture(item.type, fromTerminal, toTerminal)
+                    provider.fetchNextDeparture(
+                        type = item.type,
+                        fromTerminal = fromTerminal,
+                        toTerminal = toTerminal,
+                        arrivalEpochSeconds = arrivalEpochSec,
+                        crossingName = item.label,
+                    )
                 }.getOrNull() ?: continue
-                val depText = "Next dep: ${next.departureTimeLocal}"
+
+                if (_uiState.value.activeRoute?.id != route.id) return@launch
+
+                val depText = if (next.isClosedAtArrival) {
+                    val waitPart = next.waitMinutes?.let { w ->
+                        val waitStr = if (w >= 60) "${w / 60}h ${w % 60}m" else "${w}m"
+                        ", ~$waitStr wait"
+                    }.orEmpty()
+                    "Closed at ETA (next ${next.departureTimeLocal}$waitPart)"
+                } else {
+                    val waitPart = next.waitMinutes?.let { " (~${it}m wait)" }.orEmpty()
+                    val notePart = next.scheduleNote?.let { " • $it" }.orEmpty()
+                    "Next dep: ${next.departureTimeLocal}$waitPart$notePart"
+                }
+
                 _uiState.update { state ->
                     val updatedAll = state.allCorridorItems.map { cur ->
                         if (cur.id == item.id) {
@@ -1730,6 +2059,59 @@ class NavigationController(
                         visibleCorridorItems = updatedVisible,
                         selectedCorridorItem = updatedSelected,
                     )
+                }
+
+                val crossingKey = "${item.type.name}:${item.label.lowercase().trim()}"
+                if (next.isClosedAtArrival &&
+                    crossingKey !in autoAvoidedCrossingKeys &&
+                    autoCrossingRerouteAttempts < 2
+                ) {
+                    val cur = _uiState.value
+                    val dest = cur.destination
+                    if (cur.activeRoute?.id == route.id && dest != null && !cur.isRouting) {
+                        autoAvoidedCrossingKeys += crossingKey
+                        autoCrossingRerouteAttempts++
+                        val previousAvoided = cur.avoidedRouteSections
+                        val cleanName = item.label
+                            .removePrefix("Car Train: ")
+                            .removePrefix("Car Ferry: ")
+                            .trim()
+                        val avoided = AvoidedRouteSection(
+                            id = "closed-crossing-${item.id}",
+                            label = "${cleanName.take(24)} (closed til ${next.departureTimeLocal})",
+                            type = item.type,
+                            excludePoints = if (item.type == CorridorItemType.CAR_TRAIN) {
+                                emptyList()
+                            } else {
+                                listOfNotNull(item.location)
+                            },
+                        )
+                        onLogEvent(
+                            "AUTO_AVOID_CLOSED_CROSSING",
+                            mapOf(
+                                "label" to cleanName,
+                                "type" to item.type.name,
+                                "nextDep" to next.departureTimeLocal,
+                                "waitMin" to (next.waitMinutes ?: -1),
+                            ),
+                        )
+                        _uiState.update { state ->
+                            state.copy(
+                                avoidedRouteSections = previousAvoided + avoided,
+                                statusBanner = "$cleanName closed until ${next.departureTimeLocal} — rerouting...",
+                            )
+                        }
+                        calculateRouteTo(
+                            destination = dest,
+                            intermediateWaypoints = cur.intermediateWaypoints,
+                            label = cur.destinationLabel,
+                            autoStartDemo = cur.isDemoDriving,
+                            autoStartLiveNavi = cur.isLiveDrivingActive,
+                            postRouteStatusBanner = "$cleanName closed until ${next.departureTimeLocal} — rerouted",
+                            rollbackAvoidedOnError = previousAvoided,
+                        )
+                        return@launch
+                    }
                 }
             }
         }
@@ -1824,10 +2206,10 @@ class NavigationController(
             .take(RouteRequest.MAX_ALTERNATIVES)
         val projected = corridorProjector.projectOntoRoute(
             route = route,
-            landmarks = corridorLandmarks,
+            landmarks = landmarksForRoute(route),
             proximityPreset = state.corridorProximity,
         )
-        val summary = corridorProjector.summarizeJurisdictions(route, corridorLandmarks)
+        val summary = corridorProjector.summarizeJurisdictions(route, landmarksForRoute(route))
         val window = corridorBuilder.buildAdaptiveWindow(
             currentRouteDistanceMeters = 0.0,
             scrollOffsetMeters = 0.0,
@@ -1869,7 +2251,7 @@ class NavigationController(
         }
         persistCurrentState()
         fetchElevationAndWeather(route, state.origin, state.destination)
-        enrichCrossingDepartures(projected)
+        enrichCrossingDepartures(route, projected)
         startLiveTrafficObservation(route)
         refreshPanPois()
     }
@@ -2041,13 +2423,17 @@ class NavigationController(
                 .getOrElse { emptyList() }
             broadLocal.forEach { collected[it.id] = it }
 
-            if (state.tomTomApiKey.isNotBlank()) {
-                // Query TomTom categorySearch for EVERY enabled POI category inside the active viewport
-                for (cat in enabledCats) {
-                    val catHits = runCatching { poiRepository.search("", activeBounds, setOf(cat)) }
-                        .getOrElse { emptyList() }
-                    catHits.forEach { collected.putIfAbsent(it.id, it) }
+            if (state.tomTomApiKey.isNotBlank() && lastViewportZoom >= 9.5) {
+                // Query TomTom categorySearch in parallel for enabled POI categories inside the active viewport
+                val catResults = coroutineScope {
+                    enabledCats.map { cat ->
+                        async(Dispatchers.IO) {
+                            runCatching { poiRepository.search("", activeBounds, setOf(cat)) }
+                                .getOrElse { emptyList() }
+                        }
+                    }.awaitAll()
                 }
+                catResults.forEach { hits -> hits.forEach { collected.putIfAbsent(it.id, it) } }
             }
 
             // 2. When a route is active (planning or navigating), also include POIs along the route corridor
@@ -2072,30 +2458,42 @@ class NavigationController(
                     }
                 }
 
-                if (state.tomTomApiKey.isNotBlank() && route.totalDistanceMeters >= 30_000.0) {
-                    val mid = RouteGeometry.sampleAlongRoute(route, route.totalDistanceMeters * 0.5).location
-                    val midBounds = BoundingBox(
-                        southWest = GeoPoint((mid.latitude - 0.18).coerceIn(-89.0, 89.0), (mid.longitude - 0.25).coerceIn(-179.0, 179.0)),
-                        northEast = GeoPoint((mid.latitude + 0.18).coerceIn(-89.0, 89.0), (mid.longitude + 0.25).coerceIn(-179.0, 179.0)),
+                if (state.tomTomApiKey.isNotBlank() &&
+                    route.totalDistanceMeters >= 30_000.0 &&
+                    lastViewportZoom >= 9.5
+                ) {
+                    // Horizon-aware corridor probe ahead of the car (not halfway to Oslo!)
+                    val probeDistance = (state.demoProgressMeters + 45_000.0)
+                        .coerceAtMost(route.totalDistanceMeters * 0.85)
+                    val ahead = RouteGeometry.sampleAlongRoute(route, probeDistance).location
+                    val aheadBounds = BoundingBox(
+                        southWest = GeoPoint((ahead.latitude - 0.18).coerceIn(-89.0, 89.0), (ahead.longitude - 0.25).coerceIn(-179.0, 179.0)),
+                        northEast = GeoPoint((ahead.latitude + 0.18).coerceIn(-89.0, 89.0), (ahead.longitude + 0.25).coerceIn(-179.0, 179.0)),
                     )
-                    for (cat in enabledCats.take(4)) {
-                        val midHits = runCatching { poiRepository.search("", midBounds, setOf(cat)) }
-                            .getOrElse { emptyList() }
-                        midHits.forEach { collected.putIfAbsent(it.id, it) }
+                    val aheadResults = coroutineScope {
+                        enabledCats.take(4).map { cat ->
+                            async(Dispatchers.IO) {
+                                runCatching { poiRepository.search("", aheadBounds, setOf(cat)) }
+                                    .getOrElse { emptyList() }
+                            }
+                        }.awaitAll()
                     }
+                    aheadResults.forEach { hits -> hits.forEach { collected.putIfAbsent(it.id, it) } }
                 }
             }
 
-            // 3. Filter strictly to circle radius around position/viewport OR along active route corridor
-            val filtered = collected.values.filter { poi ->
-                if (poi.category !in enabledCats) return@filter false
-                val pt = poi.accessPoints.firstOrNull()?.location ?: poi.centroid
-                val inPosCircle = RouteGeometry.distanceMeters(vehiclePos, pt) <= circleRadiusMeters ||
-                    RouteGeometry.distanceMeters(queryCenter, pt) <= circleRadiusMeters
-                val onCorridor = route != null &&
-                    route.geometry.size >= 2 &&
-                    RouteGeometry.projectOntoRoute(route, pt).crossTrackMeters <= corridorLateralMeters
-                inPosCircle || onCorridor
+            // 3. Filter strictly to circle radius around position/viewport OR along active route corridor (off Main Thread)
+            val filtered = withContext(Dispatchers.Default) {
+                collected.values.filter { poi ->
+                    if (poi.category !in enabledCats) return@filter false
+                    val pt = poi.accessPoints.firstOrNull()?.location ?: poi.centroid
+                    val inPosCircle = RouteGeometry.distanceMeters(vehiclePos, pt) <= circleRadiusMeters ||
+                        RouteGeometry.distanceMeters(queryCenter, pt) <= circleRadiusMeters
+                    val onCorridor = route != null &&
+                        route.geometry.size >= 2 &&
+                        RouteGeometry.projectOntoRoute(route, pt).crossTrackMeters <= corridorLateralMeters
+                    inPosCircle || onCorridor
+                }
             }
 
             onLogEvent(
@@ -2116,7 +2514,7 @@ class NavigationController(
             val route = state.activeRoute ?: return@update state.copy(activeTrafficIncidents = activeIncidents)
             val projected = corridorProjector.projectOntoRoute(
                 route = route,
-                landmarks = corridorLandmarks,
+                landmarks = landmarksForRoute(route),
                 trafficIncidents = activeIncidents,
                 proximityPreset = state.corridorProximity,
             )
@@ -2138,6 +2536,18 @@ class NavigationController(
             )
         }
     }
+
+    private fun landmarksForRoute(route: Route): List<CorridorLandmark> =
+        if (route.id.startsWith("valhalla-")) {
+            // Real Valhalla routes supply borders, tunnels, tolls, ferries, and car trains dynamically
+            // from the OSM road graph. Keep only local fuel/parking landmarks so fake parallel borders
+            // (e.g. CH↔LI next to the Swiss A13) never appear on the Route Bar.
+            corridorLandmarks.filter {
+                it.type == CorridorItemType.FUEL || it.type == CorridorItemType.PARKING
+            }
+        } else {
+            corridorLandmarks
+        }
 
     private fun effectiveCorridorTypes(state: NavigationUiState): Set<CorridorItemType> {
         val types = state.enabledCorridorTypes.toMutableSet()
@@ -2337,6 +2747,10 @@ class NavigationController(
         simulator.clear()
         guidanceArbiter.reset()
         offRouteDetector.reset()
+        autoAvoidedClosureIds.clear()
+        autoClosureRerouteAttempts = 0
+        autoAvoidedCrossingKeys.clear()
+        autoCrossingRerouteAttempts = 0
         lastPersistedProgressMeters = 0.0
         _uiState.update { state ->
             state.copy(
@@ -3077,16 +3491,37 @@ class NavigationController(
         persistCurrentState()
     }
 
+    private fun hasLocalOfflineMapTiles(packs: List<RegionPackStatus>): Boolean =
+        packs.any { status ->
+            when (val s = status.state) {
+                is PackDownloadState.Installed -> true
+                is PackDownloadState.Paused -> s.progressPercent > 0
+                else -> false
+            }
+        }
+
     private fun resolveChain(
         theme: MapThemeMode,
         preferredProvider: MapProviderId,
         apiKey: String,
-    ): List<MapStyleSpec> = styleProvider.fallbackChain(
-        theme = theme,
-        isNightNow = isLocalNightHour(),
-        preferredProvider = preferredProvider,
-        mapTilerApiKey = apiKey.takeIf { it.isNotBlank() },
-    )
+        isOffline: Boolean = _uiState.value.isNetworkOffline,
+        hasOfflineMapTiles: Boolean = hasLocalOfflineMapTiles(_uiState.value.offlinePacks),
+    ): List<MapStyleSpec> = if (isOffline && hasOfflineMapTiles) {
+        styleProvider.fallbackChain(
+            theme = theme,
+            isNightNow = isLocalNightHour(),
+            preferredProvider = MapProviderId.OFFLINE_PACK,
+            mapTilerApiKey = apiKey.takeIf { it.isNotBlank() },
+            offlineStyleUri = DefaultMapStyleProvider.OPEN_FREE_MAP_DAY_STYLE,
+        )
+    } else {
+        styleProvider.fallbackChain(
+            theme = theme,
+            isNightNow = isLocalNightHour(),
+            preferredProvider = preferredProvider,
+            mapTilerApiKey = apiKey.takeIf { it.isNotBlank() },
+        )
+    }
 
     private fun isLocalNightHour(): Boolean {
         val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)

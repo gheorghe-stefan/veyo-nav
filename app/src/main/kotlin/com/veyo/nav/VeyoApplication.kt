@@ -112,6 +112,7 @@ class VeyoApplication : Application() {
         val poiRepo = TomTomSearchPoiRepository(
             apiKeyProvider = tomTomKeyProvider,
             fallback = HybridPoiRepository(enableOnlineNominatim = true),
+            cacheFile = File(filesDir, "offline_poi_cache.json"),
         )
 
         controller = NavigationController(
@@ -136,6 +137,16 @@ class VeyoApplication : Application() {
 
         telemetryLogger.start { controller.telemetrySnapshot() }
         nativeCoreStatus = NativeCoreBridge.healthCheck()
+
+        // Automatically switch map tiles to installed offline OpenFreeMap pack when offline
+        appScope.launch {
+            telemetryLogger.powerSnapshot
+                .map { it.networkStatus.equals("OFFLINE", ignoreCase = true) }
+                .distinctUntilChanged()
+                .collect { isOffline ->
+                    controller.setNetworkOffline(isOffline)
+                }
+        }
 
         // Automatically start/stop the Foreground Service as routes become active or cleared
         appScope.launch {

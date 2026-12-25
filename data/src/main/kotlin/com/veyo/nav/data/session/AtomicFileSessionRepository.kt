@@ -2,6 +2,7 @@ package com.veyo.nav.data.session
 
 import com.veyo.nav.domain.model.CorridorItemType
 import com.veyo.nav.domain.model.CorridorProximityPreset
+import com.veyo.nav.domain.model.CorridorTimelineItem
 import com.veyo.nav.domain.model.FerryPreference
 import com.veyo.nav.domain.model.GeoPoint
 import com.veyo.nav.domain.model.ManeuverType
@@ -9,10 +10,12 @@ import com.veyo.nav.domain.model.MapProviderId
 import com.veyo.nav.domain.model.MapThemeMode
 import com.veyo.nav.domain.model.NavigationSessionSnapshot
 import com.veyo.nav.domain.model.PoiCategory
+import com.veyo.nav.domain.model.PolylineDecoder
 import com.veyo.nav.domain.model.Route
 import com.veyo.nav.domain.model.RouteOptimization
 import com.veyo.nav.domain.model.RouteStep
 import com.veyo.nav.domain.model.SavedPlace
+import com.veyo.nav.domain.model.SpeedLimitSegment
 import com.veyo.nav.domain.model.TollHandling
 import com.veyo.nav.domain.model.VehicleProfile
 import com.veyo.nav.domain.model.VehicleType
@@ -151,11 +154,7 @@ class AtomicFileSessionRepository(
             setProperty("route.distance", r.totalDistanceMeters.toString())
             setProperty("route.duration", r.estimatedDurationSeconds.toString())
             setProperty("route.summary", r.summary)
-            setProperty("route.geom.count", r.geometry.size.toString())
-            r.geometry.forEachIndexed { i, pt ->
-                setProperty("route.geom.$i.lat", pt.latitude.toString())
-                setProperty("route.geom.$i.lon", pt.longitude.toString())
-            }
+            setProperty("route.geom.polyline6", PolylineDecoder.encode(r.geometry, precision = 6))
             setProperty("route.steps.count", r.steps.size.toString())
             r.steps.forEachIndexed { i, step ->
                 setProperty("route.step.$i.dist", step.distanceFromStartMeters.toString())
@@ -164,6 +163,27 @@ class AtomicFileSessionRepository(
                 step.roadName?.let { setProperty("route.step.$i.road", it) }
                 step.instructionHint?.let { setProperty("route.step.$i.hint", it) }
                 step.speedLimitKmh?.let { setProperty("route.step.$i.limit", it.toString()) }
+            }
+            setProperty("route.dynCorridor.count", r.dynamicCorridorItems.size.toString())
+            r.dynamicCorridorItems.forEachIndexed { i, item ->
+                setProperty("route.dynCorridor.$i.id", item.id)
+                setProperty("route.dynCorridor.$i.type", item.type.name)
+                setProperty("route.dynCorridor.$i.dist", item.routeDistanceMeters.toString())
+                setProperty("route.dynCorridor.$i.label", item.label)
+                item.details?.let { setProperty("route.dynCorridor.$i.details", it) }
+                item.location?.let {
+                    setProperty("route.dynCorridor.$i.lat", it.latitude.toString())
+                    setProperty("route.dynCorridor.$i.lon", it.longitude.toString())
+                }
+                setProperty("route.dynCorridor.$i.len", item.lengthMeters.toString())
+                item.fromCountryCode?.let { setProperty("route.dynCorridor.$i.from", it) }
+                item.toCountryCode?.let { setProperty("route.dynCorridor.$i.to", it) }
+            }
+            setProperty("route.speedLimit.count", r.speedLimits.size.toString())
+            r.speedLimits.forEachIndexed { i, seg ->
+                setProperty("route.speedLimit.$i.start", seg.startDistanceMeters.toString())
+                setProperty("route.speedLimit.$i.end", seg.endDistanceMeters.toString())
+                setProperty("route.speedLimit.$i.limit", seg.speedLimitKmh.toString())
             }
         }
     }
@@ -228,12 +248,17 @@ class AtomicFileSessionRepository(
         val effectiveCountryOverrides = vehicle.countryTollOverrides.ifEmpty { legacyCountryOverrides }
 
         val route = if (p.containsKey("route.id")) {
-            val geomCount = p.getProperty("route.geom.count", "0").toInt()
-            val geometry = (0 until geomCount).map { i ->
-                GeoPoint(
-                    latitude = p.getProperty("route.geom.$i.lat").toDouble(),
-                    longitude = p.getProperty("route.geom.$i.lon").toDouble(),
-                )
+            val encodedPolyline = p.getProperty("route.geom.polyline6")
+            val geometry = if (!encodedPolyline.isNullOrEmpty()) {
+                PolylineDecoder.decode(encodedPolyline, precision = 6)
+            } else {
+                val geomCount = p.getProperty("route.geom.count", "0").toInt()
+                (0 until geomCount).map { i ->
+                    GeoPoint(
+                        latitude = p.getProperty("route.geom.$i.lat").toDouble(),
+                        longitude = p.getProperty("route.geom.$i.lon").toDouble(),
+                    )
+                }
             }
             val stepCount = p.getProperty("route.steps.count", "0").toInt()
             val steps = (0 until stepCount).map { i ->
@@ -246,6 +271,41 @@ class AtomicFileSessionRepository(
                     speedLimitKmh = p.getProperty("route.step.$i.limit")?.toIntOrNull(),
                 )
             }
+            val dynCorridorCount = p.getProperty("route.dynCorridor.count", "0").toIntOrNull() ?: 0
+            val dynamicCorridorItems = (0 until dynCorridorCount).mapNotNull { i ->
+                val id = p.getProperty("route.dynCorridor.$i.id")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                val type = runCatching {
+                    CorridorItemType.valueOf(p.getProperty("route.dynCorridor.$i.type"))
+                }.getOrNull() ?: return@mapNotNull null
+                val dist = p.getProperty("route.dynCorridor.$i.dist")?.toDoubleOrNull() ?: return@mapNotNull null
+                val label = p.getProperty("route.dynCorridor.$i.label")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                val lat = p.getProperty("route.dynCorridor.$i.lat")?.toDoubleOrNull()
+                val lon = p.getProperty("route.dynCorridor.$i.lon")?.toDoubleOrNull()
+                val len = p.getProperty("route.dynCorridor.$i.len")?.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
+                CorridorTimelineItem(
+                    id = id,
+                    type = type,
+                    routeDistanceMeters = dist.coerceAtLeast(0.0),
+                    label = label,
+                    details = p.getProperty("route.dynCorridor.$i.details"),
+                    location = if (lat != null && lon != null) GeoPoint(lat, lon) else null,
+                    lengthMeters = len,
+                    fromCountryCode = p.getProperty("route.dynCorridor.$i.from"),
+                    toCountryCode = p.getProperty("route.dynCorridor.$i.to"),
+                )
+            }
+            val speedLimitCount = p.getProperty("route.speedLimit.count", "0").toIntOrNull() ?: 0
+            val speedLimits = (0 until speedLimitCount).mapNotNull { i ->
+                val start = p.getProperty("route.speedLimit.$i.start")?.toDoubleOrNull() ?: return@mapNotNull null
+                val end = p.getProperty("route.speedLimit.$i.end")?.toDoubleOrNull() ?: return@mapNotNull null
+                val limit = p.getProperty("route.speedLimit.$i.limit")?.toIntOrNull() ?: return@mapNotNull null
+                if (end < start) return@mapNotNull null
+                SpeedLimitSegment(
+                    startDistanceMeters = start.coerceAtLeast(0.0),
+                    endDistanceMeters = end.coerceAtLeast(start.coerceAtLeast(0.0)),
+                    speedLimitKmh = limit,
+                )
+            }
             Route(
                 id = p.getProperty("route.id"),
                 geometry = geometry,
@@ -253,6 +313,8 @@ class AtomicFileSessionRepository(
                 estimatedDurationSeconds = p.getProperty("route.duration").toLong(),
                 steps = steps,
                 summary = p.getProperty("route.summary", ""),
+                dynamicCorridorItems = dynamicCorridorItems,
+                speedLimits = speedLimits,
             )
         } else {
             null

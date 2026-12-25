@@ -22,8 +22,8 @@ data class CameraTargetState(
 object NavigationCameraPolicy {
 
     private val SPEED_KNOTS_KMH = doubleArrayOf(30.0, 50.0, 80.0, 100.0, 120.0)
-    private val ZOOM_3D_KNOTS = doubleArrayOf(17.2, 16.6, 15.8, 15.2, 14.5)
-    private val ZOOM_2D_KNOTS = doubleArrayOf(16.4, 15.8, 14.9, 14.3, 13.6)
+    private val ZOOM_3D_KNOTS = doubleArrayOf(17.7, 17.1, 16.4, 15.8, 15.2)
+    private val ZOOM_2D_KNOTS = doubleArrayOf(16.8, 16.2, 15.4, 14.8, 14.2)
     private val TILT_3D_KNOTS = doubleArrayOf(54.0, 58.0, 60.0, 61.0, 62.0)
 
     fun isImportantManeuver(maneuver: ManeuverType?): Boolean = when (maneuver) {
@@ -41,7 +41,7 @@ object NavigationCameraPolicy {
         val is3d = cameraMode == CameraMode.THREE_D
         if (!autoZoomEnabled) {
             return CameraTargetState(
-                zoom = if (is3d) 16.5 else 15.5,
+                zoom = if (is3d) 16.9 else 15.9,
                 tiltDegrees = if (is3d) 60.0 else 0.0,
             )
         }
@@ -69,11 +69,11 @@ object NavigationCameraPolicy {
             ManeuverType.SHARP_RIGHT,
             ManeuverType.UTURN,
             ManeuverType.ARRIVE,
-            -> ManeuverZoomSpec(260.0, 35.0, 17.4, 16.8, 48.0)
+            -> ManeuverZoomSpec(260.0, 35.0, 17.9, 17.2, 48.0)
 
             ManeuverType.LEFT,
             ManeuverType.RIGHT,
-            -> ManeuverZoomSpec(260.0, 40.0, 17.0, 16.3, 52.0)
+            -> ManeuverZoomSpec(260.0, 40.0, 17.5, 16.8, 52.0)
 
             ManeuverType.SLIGHT_LEFT,
             ManeuverType.SLIGHT_RIGHT,

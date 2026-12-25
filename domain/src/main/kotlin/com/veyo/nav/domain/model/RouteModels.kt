@@ -21,6 +21,7 @@ data class RouteRequest(
     val waypoints: List<Waypoint>,
     val jurisdictionPolicy: JurisdictionPolicy = JurisdictionPolicy(),
     val allowFerries: Boolean = vehicleProfile.ferryPreference != FerryPreference.AVOID,
+    val allowRailFerries: Boolean = allowFerries,
     val maxAlternatives: Int = MAX_ALTERNATIVES,
     val excludedLocations: List<GeoPoint> = emptyList(),
     val optimization: RouteOptimization = RouteOptimization.FASTEST,
@@ -143,6 +144,11 @@ class OfflineRoutingUnavailableException(
     },
     cause,
 )
+
+class OnlineRoutingServerException(
+    message: String,
+    cause: Throwable? = null,
+) : RuntimeException(message, cause)
 
 /**
  * Primary route plus up to 2 alternatives.

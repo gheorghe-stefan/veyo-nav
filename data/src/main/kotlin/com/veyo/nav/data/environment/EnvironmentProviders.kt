@@ -21,6 +21,11 @@ import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.time.DayOfWeek
+import java.time.Instant
+import java.time.ZoneId
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 
 /**
  * Queries Valhalla's `/height` endpoint (Skadi DEM) for route elevation & steep grade (%) sampling.
@@ -204,13 +209,23 @@ class SwissOpenDataCrossingScheduleProvider : ICrossingScheduleProvider {
         type: CorridorItemType,
         fromTerminal: String,
         toTerminal: String?,
+        arrivalEpochSeconds: Long,
+        crossingName: String,
     ): NextCrossingDeparture? = withContext(Dispatchers.IO) {
+        val arrivalZoned = Instant.ofEpochSecond(arrivalEpochSeconds).atZone(ZURICH_ZONE)
+
+        if (type == CorridorItemType.CAR_TRAIN) {
+            val combinedName = "$crossingName $fromTerminal ${toTerminal.orEmpty()}"
+            evaluateCarTrainSchedule(combinedName, arrivalZoned)?.let { return@withContext it }
+        }
+
         val stationName = stationAliases[fromTerminal.trim().lowercase()] ?: fromTerminal.trim()
         if (stationName.isBlank()) return@withContext null
 
         runCatching {
             val encoded = URLEncoder.encode(stationName, "UTF-8")
-            val url = URL("https://transport.opendata.ch/v1/stationboard?station=$encoded&limit=10")
+            val dtParam = URLEncoder.encode(arrivalZoned.format(OPENDATA_DT_FORMAT), "UTF-8")
+            val url = URL("https://transport.opendata.ch/v1/stationboard?station=$encoded&datetime=$dtParam&limit=10")
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 3_500
@@ -228,17 +243,140 @@ class SwissOpenDataCrossingScheduleProvider : ICrossingScheduleProvider {
                     urlString = url.toString(),
                     responseBodyBytes = body.toByteArray(Charsets.UTF_8).size.toLong(),
                 )
-                parseStationboard(body, type, toTerminal)
+                parseStationboard(body, type, toTerminal, arrivalEpochSeconds)
             } finally {
                 conn.disconnect()
             }
         }.getOrNull()
     }
 
+    /**
+     * Evaluates ETA-aware timetable operating windows for major European Alpine/Channel car trains.
+     * Official live HRDF car-shuttle feeds are not served by `transport.opendata.ch`, so this runs
+     * deterministically both online and offline.
+     */
+    internal fun evaluateCarTrainSchedule(
+        crossingName: String,
+        arrivalZoned: ZonedDateTime,
+    ): NextCrossingDeparture? {
+        val lower = crossingName.lowercase()
+        val dow = arrivalZoned.dayOfWeek
+        val isWeekend = dow == DayOfWeek.FRIDAY || dow == DayOfWeek.SATURDAY || dow == DayOfWeek.SUNDAY
+        val arrMin = arrivalZoned.hour * 60 + arrivalZoned.minute
+
+        data class ShuttleSpec(
+            val dest: String,
+            val firstMin: Int,
+            val lastMin: Int,
+            val intervalMin: Int,
+            val alwaysOpen24h: Boolean = false,
+        )
+
+        val spec = when {
+            "vereina" in lower || "klosters" in lower || "sagliains" in lower -> {
+                val month = arrivalZoned.monthValue
+                val isWinter = month == 12 || month in 1..4
+                ShuttleSpec(
+                    dest = "Vereina Tunnel",
+                    firstMin = 5 * 60 + 20,
+                    lastMin = if (isWinter) 23 * 60 + 50 else 20 * 60 + 50,
+                    intervalMin = 30,
+                )
+            }
+            "lötschberg" in lower || "loetschberg" in lower || "kandersteg" in lower || "goppenstein" in lower -> {
+                ShuttleSpec(
+                    dest = "Lötschberg Tunnel",
+                    firstMin = 5 * 60 + 50,
+                    lastMin = if (isWeekend) 23 * 60 + 50 else 23 * 60 + 20,
+                    intervalMin = 30,
+                )
+            }
+            "furka" in lower || "realp" in lower || "oberwald" in lower -> {
+                ShuttleSpec(
+                    dest = "Furka Tunnel",
+                    firstMin = 5 * 60 + 35,
+                    lastMin = if (isWeekend) 22 * 60 + 5 else 21 * 60 + 5,
+                    intervalMin = 30,
+                )
+            }
+            "simplon" in lower || "brig-iselle" in lower || "iselle" in lower -> {
+                ShuttleSpec(
+                    dest = "Simplon Tunnel",
+                    firstMin = 6 * 60,
+                    lastMin = 21 * 60 + 30,
+                    intervalMin = 90,
+                )
+            }
+            "tauern" in lower || "mallnitz" in lower || "böckstein" in lower || "bockstein" in lower -> {
+                ShuttleSpec(
+                    dest = "Tauern Tunnel",
+                    firstMin = 5 * 60 + 50,
+                    lastMin = 23 * 60 + 20,
+                    intervalMin = 60,
+                )
+            }
+            "eurotunnel" in lower || "le shuttle" in lower || "channel tunnel" in lower -> {
+                ShuttleSpec(
+                    dest = "Channel Tunnel",
+                    firstMin = 0,
+                    lastMin = 23 * 60 + 59,
+                    intervalMin = 30,
+                    alwaysOpen24h = true,
+                )
+            }
+            else -> return null
+        }
+
+        if (spec.alwaysOpen24h) {
+            val rem = arrMin % spec.intervalMin
+            val wait = if (rem == 0) 0 else spec.intervalMin - rem
+            val nextMin = (arrMin + wait) % (24 * 60)
+            return NextCrossingDeparture(
+                departureTimeLocal = formatHHmm(nextMin),
+                destinationName = spec.dest,
+                lineLabel = "ATZ",
+                waitMinutes = wait,
+                isClosedAtArrival = false,
+                scheduleNote = "24/7 Shuttle",
+            )
+        }
+
+        return if (arrMin in spec.firstMin..spec.lastMin) {
+            val slotsSinceFirst = (arrMin - spec.firstMin + spec.intervalMin - 1) / spec.intervalMin
+            val nextMin = (spec.firstMin + slotsSinceFirst * spec.intervalMin).coerceAtMost(spec.lastMin)
+            val waitMin = (nextMin - arrMin).coerceAtLeast(0)
+            NextCrossingDeparture(
+                departureTimeLocal = formatHHmm(nextMin),
+                destinationName = spec.dest,
+                lineLabel = "ATZ",
+                waitMinutes = waitMin,
+                isClosedAtArrival = false,
+                scheduleNote = "Timetable ${formatHHmm(spec.firstMin)}–${formatHHmm(spec.lastMin)}",
+            )
+        } else {
+            val waitMin = if (arrMin < spec.firstMin) {
+                spec.firstMin - arrMin
+            } else {
+                (24 * 60 - arrMin) + spec.firstMin
+            }
+            val closed = waitMin > 60
+            val firstStr = formatHHmm(spec.firstMin)
+            NextCrossingDeparture(
+                departureTimeLocal = firstStr,
+                destinationName = spec.dest,
+                lineLabel = "ATZ",
+                waitMinutes = waitMin,
+                isClosedAtArrival = closed,
+                scheduleNote = if (closed) "Closed at ETA • next $firstStr" else "First train $firstStr",
+            )
+        }
+    }
+
     internal fun parseStationboard(
         json: String,
         type: CorridorItemType,
         toTerminal: String?,
+        arrivalEpochSeconds: Long = System.currentTimeMillis() / 1000L,
     ): NextCrossingDeparture? {
         val board = JsonParser.parseString(json).asJsonObject.getAsJsonArray("stationboard")
             ?: return null
@@ -249,7 +387,11 @@ class SwissOpenDataCrossingScheduleProvider : ICrossingScheduleProvider {
             val to = entry.get("to")?.asString.orEmpty()
             val category = entry.get("category")?.asString.orEmpty().uppercase()
             val number = entry.get("number")?.asString.orEmpty()
-            val depIso = entry.getAsJsonObject("stop")?.get("departure")?.asString ?: continue
+            val stopObj = entry.getAsJsonObject("stop") ?: continue
+            val depIso = stopObj.get("departure")?.asString ?: continue
+            val depTs = stopObj.get("departureTimestamp")
+                ?.takeIf { !it.isJsonNull && it.isJsonPrimitive }
+                ?.asLong
 
             val matchesDest = targetLower == null || to.lowercase().contains(targetLower)
             val matchesMode = when (type) {
@@ -262,13 +404,28 @@ class SwissOpenDataCrossingScheduleProvider : ICrossingScheduleProvider {
             // Extract HH:mm from ISO-8601 timestamp like "2026-12-26T09:22:00+0100"
             val hhmm = depIso.substringAfter("T", "").take(5)
             if (hhmm.length == 5) {
+                val waitMin = depTs?.let { ((it - arrivalEpochSeconds) / 60L).toInt().coerceAtLeast(0) }
+                val closed = waitMin != null && waitMin > 120
                 return NextCrossingDeparture(
                     departureTimeLocal = hhmm,
                     destinationName = to,
                     lineLabel = "$category$number".takeIf { it.isNotBlank() },
+                    waitMinutes = waitMin,
+                    isClosedAtArrival = closed,
+                    scheduleNote = if (closed) "Closed at ETA • next $hhmm" else "Live",
                 )
             }
         }
         return null
+    }
+
+    private fun formatHHmm(totalMinutes: Int): String {
+        val norm = ((totalMinutes % (24 * 60)) + (24 * 60)) % (24 * 60)
+        return "%02d:%02d".format(java.util.Locale.US, norm / 60, norm % 60)
+    }
+
+    companion object {
+        private val ZURICH_ZONE: ZoneId = ZoneId.of("Europe/Zurich")
+        private val OPENDATA_DT_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
     }
 }

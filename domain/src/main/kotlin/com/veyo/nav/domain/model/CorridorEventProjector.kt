@@ -41,6 +41,8 @@ data class RouteJurisdictionSummary(
     val tollOrVignetteCount: Int,
     val tunnelCount: Int,
     val countries: List<String>,
+    val ferryCount: Int = 0,
+    val carTrainCount: Int = 0,
 ) {
     val hasTaxOrTollWarning: Boolean
         get() = tollOrVignetteCount > 0 || countries.any {
@@ -172,6 +174,8 @@ class CorridorEventProjector(
         var borders = 0
         var tolls = 0
         var tunnels = 0
+        var ferries = 0
+        var carTrains = 0
         val countries = LinkedHashSet<String>()
 
         for (item in items) {
@@ -179,6 +183,8 @@ class CorridorEventProjector(
                 CorridorItemType.BORDER -> borders++
                 CorridorItemType.TOLL -> tolls++
                 CorridorItemType.TUNNEL -> tunnels++
+                CorridorItemType.FERRY -> ferries++
+                CorridorItemType.CAR_TRAIN -> carTrains++
                 else -> Unit
             }
             item.toCountryCode?.uppercase()?.let { countries += it }
@@ -188,6 +194,8 @@ class CorridorEventProjector(
             tollOrVignetteCount = tolls,
             tunnelCount = tunnels,
             countries = countries.toList(),
+            ferryCount = ferries,
+            carTrainCount = carTrains,
         )
     }
 }

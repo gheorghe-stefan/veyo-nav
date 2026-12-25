@@ -1,5 +1,7 @@
 package com.veyo.nav.data.poi
 
+import com.google.gson.JsonArray
+import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.veyo.nav.data.network.NetworkTrafficCategory
 import com.veyo.nav.data.network.NetworkTrafficTracker
@@ -15,9 +17,12 @@ import com.veyo.nav.domain.model.VehicleProfile
 import com.veyo.nav.domain.port.IPoiRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.Locale
 
 /**
@@ -84,7 +89,138 @@ class TomTomReverseGeocoder(
 class TomTomSearchPoiRepository(
     private val apiKeyProvider: () -> String?,
     private val fallback: IPoiRepository,
+    private val cacheFile: File? = null,
 ) : IPoiRepository {
+
+    private val cacheLock = Any()
+    private var cacheLoaded = false
+    private val poiCache = LinkedHashMap<String, Poi>()
+    private val maxCacheEntries = 1_500
+
+    private fun ensureCacheLoaded() {
+        synchronized(cacheLock) {
+            if (cacheLoaded) return
+            cacheLoaded = true
+            val file = cacheFile ?: return
+            if (!file.exists()) return
+            runCatching {
+                val array = JsonParser.parseString(file.readText(Charsets.UTF_8)).asJsonArray
+                for (elem in array) {
+                    val obj = elem.asJsonObject
+                    val id = obj.get("id")?.asString ?: continue
+                    val name = obj.get("name")?.asString ?: continue
+                    val cat = runCatching { PoiCategory.valueOf(obj.get("category")?.asString.orEmpty()) }
+                        .getOrNull() ?: continue
+                    val lat = obj.get("lat")?.asDouble ?: continue
+                    val lon = obj.get("lon")?.asDouble ?: continue
+                    val address = obj.get("address")?.takeIf { !it.isJsonNull }?.asString
+                    val desc = obj.get("description")?.takeIf { !it.isJsonNull }?.asString
+                    poiCache[id] = Poi(
+                        id = id,
+                        name = name,
+                        category = cat,
+                        centroid = GeoPoint(lat, lon),
+                        address = address,
+                        description = desc,
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun recordInCache(pois: List<Poi>) {
+        if (pois.isEmpty() || cacheFile == null) return
+        val snapshotJson = synchronized(cacheLock) {
+            ensureCacheLoaded()
+            var changed = false
+            for (poi in pois) {
+                if (poi.id.startsWith("coord-")) continue
+                val prev = poiCache.put(poi.id, poi)
+                if (prev != poi) changed = true
+            }
+            if (!changed) return@synchronized null
+            while (poiCache.size > maxCacheEntries) {
+                val firstKey = poiCache.keys.firstOrNull() ?: break
+                poiCache.remove(firstKey)
+            }
+            val arr = JsonArray()
+            for (poi in poiCache.values) {
+                arr.add(
+                    JsonObject().apply {
+                        addProperty("id", poi.id)
+                        addProperty("name", poi.name)
+                        addProperty("category", poi.category.name)
+                        addProperty("lat", poi.centroid.latitude)
+                        addProperty("lon", poi.centroid.longitude)
+                        poi.address?.let { addProperty("address", it) }
+                        poi.description?.let { addProperty("description", it) }
+                    },
+                )
+            }
+            arr.toString()
+        } ?: return
+
+        withContext(Dispatchers.IO) {
+            runCatching {
+                cacheFile.parentFile?.mkdirs()
+                val tmp = File(cacheFile.parentFile, "${cacheFile.name}.tmp")
+                tmp.writeText(snapshotJson, Charsets.UTF_8)
+                try {
+                    Files.move(
+                        tmp.toPath(),
+                        cacheFile.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE,
+                    )
+                } catch (_: Exception) {
+                    Files.move(
+                        tmp.toPath(),
+                        cacheFile.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun queryCache(
+        query: String,
+        bounds: BoundingBox,
+        categories: Set<PoiCategory>,
+    ): List<Poi> {
+        if (cacheFile == null) return emptyList()
+        ensureCacheLoaded()
+        val normalized = query.trim()
+        val hits = synchronized(cacheLock) {
+            poiCache.values.filter { poi ->
+                val inBounds = poi.centroid.latitude in bounds.southWest.latitude..bounds.northEast.latitude &&
+                    poi.centroid.longitude in bounds.southWest.longitude..bounds.northEast.longitude
+                val matchesCat = categories.isEmpty() || poi.category in categories
+                val matchesQuery = normalized.length < 2 ||
+                    poi.name.contains(normalized, ignoreCase = true) ||
+                    (poi.address?.contains(normalized, ignoreCase = true) == true)
+                inBounds && matchesCat && matchesQuery
+            }
+        }
+        val center = GeoPoint(
+            (bounds.southWest.latitude + bounds.northEast.latitude) * 0.5,
+            (bounds.southWest.longitude + bounds.northEast.longitude) * 0.5,
+        )
+        return hits.sortedBy { RouteGeometry.distanceMeters(center, it.centroid) }
+    }
+
+    private fun mergePois(primary: List<Poi>, secondary: List<Poi>): List<Poi> {
+        val merged = LinkedHashMap<String, Poi>()
+        primary.forEach { merged[it.id] = it }
+        secondary.forEach { poi ->
+            val dup = merged.values.any { existing ->
+                existing.id == poi.id ||
+                    RouteGeometry.distanceMeters(existing.centroid, poi.centroid) < 120.0
+            }
+            if (!dup) merged[poi.id] = poi
+        }
+        return merged.values.toList()
+    }
 
     override suspend fun search(
         query: String,
@@ -118,7 +254,9 @@ class TomTomSearchPoiRepository(
         }
 
         if (key.isBlank()) {
-            return fallback.search(query, bounds, categories)
+            val localHits = fallback.search(query, bounds, categories)
+            val cachedHits = queryCache(query, bounds, categories)
+            return if (cachedHits.isEmpty()) localHits else mergePois(cachedHits, localHits)
         }
 
         // Empty query + selected POI category => TomTom nearby categorySearch within bounds radius!
@@ -127,23 +265,25 @@ class TomTomSearchPoiRepository(
                 val cat = categories.first()
                 val tomTomNearby = queryTomTomCategorySearch(key, cat, bounds)
                 val localHits = fallback.search(query, bounds, categories)
-                if (tomTomNearby.isEmpty()) return localHits
-                val merged = LinkedHashMap<String, Poi>()
-                tomTomNearby.forEach { merged[it.id] = it }
-                localHits.forEach { poi ->
-                    val dup = merged.values.any { existing ->
-                        RouteGeometry.distanceMeters(existing.centroid, poi.centroid) < 120.0
-                    }
-                    if (!dup) merged[poi.id] = poi
+                if (tomTomNearby.isEmpty()) {
+                    val cachedHits = queryCache(query, bounds, categories)
+                    return if (cachedHits.isEmpty()) localHits else mergePois(cachedHits, localHits)
                 }
-                return merged.values.toList()
+                recordInCache(tomTomNearby)
+                return mergePois(tomTomNearby, localHits)
             }
-            return fallback.search(query, bounds, categories)
+            val localHits = fallback.search(query, bounds, categories)
+            val cachedHits = queryCache(query, bounds, categories)
+            return if (cachedHits.isEmpty()) localHits else mergePois(cachedHits, localHits)
         }
 
         val tomTomHits = queryTomTomSearch(key, trimmed, bounds, categories)
         val openHits = fallback.search(query, bounds, categories)
-        if (tomTomHits.isEmpty()) return openHits
+        if (tomTomHits.isEmpty()) {
+            val cachedHits = queryCache(query, bounds, categories)
+            return if (cachedHits.isEmpty()) openHits else mergePois(cachedHits, openHits)
+        }
+        recordInCache(tomTomHits)
 
         val merged = LinkedHashMap<String, Poi>()
         tomTomHits.forEach { merged[it.id] = it }

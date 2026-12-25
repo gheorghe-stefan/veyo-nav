@@ -35,7 +35,7 @@ class SimulatedPositioningEngine(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
     private val stepper: RoutePlaybackStepper = RoutePlaybackStepper(),
     kinematics: DeadReckoningKinematics = DefaultDeadReckoningKinematics,
-    private val tickIntervalMs: Long = 200L,
+    private val tickIntervalMs: Long = 33L,
 ) : IPositioningEngine {
 
     private val deadReckoningEngine = TunnelDeadReckoningEngine(kinematics = kinematics)
@@ -52,12 +52,14 @@ class SimulatedPositioningEngine(
     private var speedMultiplier: Double = 1.0
     private var tunnelDropoutActive: Boolean = false
     private var offRouteDriftActive: Boolean = false
+    private var smoothedBearingDegrees: Double? = null
     private var tickerJob: Job? = null
 
     fun loadRoute(route: Route, startDistanceMeters: Double = 0.0) {
         deadReckoningEngine.reset()
         tunnelDropoutActive = false
         offRouteDriftActive = false
+        smoothedBearingDegrees = null
         val initial = stepper.initialState(route, startDistanceMeters)
         _playbackState.value = initial
         emitGnss(initial)
@@ -80,9 +82,23 @@ class SimulatedPositioningEngine(
 
     fun seekTo(distanceMeters: Double) {
         val current = _playbackState.value ?: return
+        smoothedBearingDegrees = null
         val updated = stepper.initialState(current.route, distanceMeters)
         _playbackState.value = updated
         emitGnss(updated)
+    }
+
+    private fun smoothBearing(targetDeg: Double, alpha: Double = 0.24): Double {
+        val prev = smoothedBearingDegrees
+        if (prev == null) {
+            val norm = ((targetDeg % 360.0) + 360.0) % 360.0
+            smoothedBearingDegrees = norm
+            return norm
+        }
+        val delta = ((targetDeg - prev + 540.0) % 360.0) - 180.0
+        val next = ((prev + delta * alpha) % 360.0 + 360.0) % 360.0
+        smoothedBearingDegrees = next
+        return next
     }
 
     override fun start() {
@@ -93,10 +109,13 @@ class SimulatedPositioningEngine(
         if (tickerJob?.isActive == true) return
         _isPlaying.value = true
         tickerJob = scope.launch {
+            var lastTickNanos = System.nanoTime()
             while (isActive) {
                 delay(tickIntervalMs)
+                val nowNanos = System.nanoTime()
+                val deltaSec = ((nowNanos - lastTickNanos) / 1_000_000_000.0).coerceIn(0.005, 0.25)
+                lastTickNanos = nowNanos
                 val state = _playbackState.value ?: break
-                val deltaSec = tickIntervalMs / 1000.0
 
                 if (tunnelDropoutActive) {
                     val drPos = deadReckoningEngine.onTunnelTick(
@@ -110,15 +129,16 @@ class SimulatedPositioningEngine(
                         val total = RouteGeometry.polylineLengthMeters(state.route.geometry)
                         val finished = proj.alongTrackMeters >= total
                         val step = RouteGeometry.activeStepAt(state.route, proj.alongTrackMeters)
+                        val smoothDrBearing = smoothBearing(drPos.bearingDegrees)
                         _playbackState.value = state.copy(
                             distanceMeters = proj.alongTrackMeters,
                             speedKmh = if (finished) 0.0 else drPos.speedMps * 3.6,
                             speedLimitKmh = state.route.speedLimitAt(proj.alongTrackMeters) ?: step?.speedLimitKmh,
                             location = drPos.location,
-                            bearingDegrees = drPos.bearingDegrees,
+                            bearingDegrees = smoothDrBearing,
                             isFinished = finished,
                         )
-                        _positions.tryEmit(drPos)
+                        _positions.tryEmit(drPos.copy(bearingDegrees = smoothDrBearing))
                         if (finished) {
                             _isPlaying.value = false
                             break
@@ -130,9 +150,10 @@ class SimulatedPositioningEngine(
                         deltaSeconds = deltaSec,
                         speedMultiplier = speedMultiplier,
                     )
-                    _playbackState.value = next
-                    emitGnss(next)
-                    if (next.isFinished) {
+                    val smoothedNext = next.copy(bearingDegrees = smoothBearing(next.bearingDegrees))
+                    _playbackState.value = smoothedNext
+                    emitGnss(smoothedNext)
+                    if (smoothedNext.isFinished) {
                         _isPlaying.value = false
                         break
                     }
@@ -152,6 +173,7 @@ class SimulatedPositioningEngine(
         deadReckoningEngine.reset()
         tunnelDropoutActive = false
         offRouteDriftActive = false
+        smoothedBearingDegrees = null
         _playbackState.value = null
     }
 

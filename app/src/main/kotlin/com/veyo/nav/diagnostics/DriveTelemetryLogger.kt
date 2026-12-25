@@ -113,6 +113,7 @@ class DriveTelemetryLogger(
         if (samplerJob?.isActive == true) return
         val netDesc = currentNetworkDescriptor()
         lastLoggedNetworkState = netDesc.label
+        _powerSnapshot.value = _powerSnapshot.value.copy(networkStatus = netDesc.label)
         logEvent(
             "SESSION_START",
             mapOf(

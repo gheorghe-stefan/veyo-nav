@@ -2,10 +2,12 @@ package com.veyo.nav.data.routing
 
 import com.veyo.nav.domain.model.GeoPoint
 import com.veyo.nav.domain.model.OfflineRoutingUnavailableException
+import com.veyo.nav.domain.model.OnlineRoutingServerException
 import com.veyo.nav.domain.model.RouteRequest
 import com.veyo.nav.domain.model.RouteResult
 import com.veyo.nav.domain.model.RoutingEngineSource
 import com.veyo.nav.domain.port.IRoutingEngine
+import java.net.SocketTimeoutException
 
 /**
  * Production online-first routing engine:
@@ -44,9 +46,28 @@ class HybridValhallaRoutingEngine(
             )
         }
 
+        if (isOnlineServerTimeoutOrHttpError(onlineError)) {
+            throw OnlineRoutingServerException(
+                message = "Online routing server timed out or returned an error — tap Retry",
+                cause = onlineError,
+            )
+        }
+
         throw OfflineRoutingUnavailableException(
             missingRegionHint = suggestPackName(points),
             cause = onlineError,
         )
+    }
+
+    private fun isOnlineServerTimeoutOrHttpError(err: Throwable): Boolean {
+        var cur: Throwable? = err
+        var depth = 0
+        while (cur != null && depth < 6) {
+            if (cur is SocketTimeoutException) return true
+            if (cur is IllegalStateException && cur.message?.startsWith("Valhalla HTTP ") == true) return true
+            cur = cur.cause
+            depth++
+        }
+        return false
     }
 }

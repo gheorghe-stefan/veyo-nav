@@ -15,9 +15,12 @@ interface IWeatherProvider {
 }
 
 data class NextCrossingDeparture(
-    val departureTimeLocal: String, // e.g. "09:22"
+    val departureTimeLocal: String, // e.g. "05:20"
     val destinationName: String,
     val lineLabel: String? = null,
+    val waitMinutes: Int? = null,
+    val isClosedAtArrival: Boolean = false,
+    val scheduleNote: String? = null,
 )
 
 /**
@@ -28,5 +31,7 @@ interface ICrossingScheduleProvider {
         type: CorridorItemType,
         fromTerminal: String,
         toTerminal: String?,
+        arrivalEpochSeconds: Long = System.currentTimeMillis() / 1000L,
+        crossingName: String = "",
     ): NextCrossingDeparture?
 }

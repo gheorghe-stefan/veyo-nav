@@ -25,9 +25,24 @@ object EuropeanJurisdictions {
         CountryTaxProfile("SI", "Slovenia", true, false, true, "e-Vignette + Karawanks tunnel"),
         CountryTaxProfile("HU", "Hungary", true, false, false, "e-Matrica motorway vignette"),
         CountryTaxProfile("RO", "Romania", true, false, false, "Rovinieta road tax"),
+        CountryTaxProfile("CZ", "Czechia", true, false, false, "e-Vignette (eDalnice)"),
+        CountryTaxProfile("SK", "Slovakia", true, false, false, "e-Vignette (eZnamka)"),
+        CountryTaxProfile("BG", "Bulgaria", true, false, false, "e-Vignette (BG Toll)"),
+        CountryTaxProfile("HR", "Croatia", false, true, false, "Distance motorway tolls"),
+        CountryTaxProfile("ES", "Spain", false, true, false, "Distance motorway tolls (selected autopistas)"),
+        CountryTaxProfile("PT", "Portugal", false, true, false, "Distance & electronic motorway tolls"),
+        CountryTaxProfile("PL", "Poland", false, true, false, "Distance motorway tolls (selected sections)"),
+        CountryTaxProfile("GR", "Greece", false, true, false, "Distance motorway tolls"),
+        CountryTaxProfile("DK", "Denmark", false, true, false, "Bridge tolls (Great Belt / Øresund)"),
         CountryTaxProfile("NO", "Norway", false, true, false, "AutoPASS road/bridge tolls & ferries"),
         CountryTaxProfile("SE", "Sweden", false, true, false, "Bridge & urban congestion charges"),
     ).associateBy { it.countryCode }
+
+    fun isGeneralVignetteCountry(countryCode: String?): Boolean {
+        val code = countryCode?.trim()?.uppercase() ?: return false
+        val profile = profiles[code] ?: return false
+        return profile.requiresVignette && !profile.hasDistanceTolls
+    }
 
     fun policyFor(
         defaultHandling: TollHandling = TollHandling.WARN,

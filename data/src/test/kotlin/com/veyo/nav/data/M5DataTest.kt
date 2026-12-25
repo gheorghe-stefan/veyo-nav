@@ -145,8 +145,8 @@ class M5DataTest {
         val ferries = items.filter { it.type == CorridorItemType.FERRY }
 
         assertEquals(2, tolls.size)
-        assertEquals("CH Toll / Vignette: A13", tolls[0].label)
-        assertEquals("AT Toll / Vignette: A14", tolls[1].label)
+        assertEquals("Switzerland Vignette", tolls[0].label)
+        assertEquals("Austria Vignette", tolls[1].label)
 
         assertEquals(1, ferries.size)
         assertEquals(11_500.0, ferries.single().lengthMeters, 1e-6)

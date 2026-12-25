@@ -13,12 +13,16 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.unit.isSpecified
 import androidx.core.content.ContextCompat
 import com.veyo.nav.domain.model.MapThemeMode
 import com.veyo.nav.service.NavigationForegroundService
@@ -101,7 +105,8 @@ class MainActivity : ComponentActivity() {
                     outlineVariant = Color(0xFFCBD5E1),
                 )
             }
-            MaterialTheme(colorScheme = colors) {
+            val typography = remember { veyoScaledTypography(1.22f) }
+            MaterialTheme(colorScheme = colors, typography = typography) {
                 VeyoNavigationScreen(
                     controller = controller,
                     appVersion = BuildConfig.VERSION_NAME,
@@ -114,6 +119,31 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    private fun veyoScaledTypography(scale: Float = 1.22f): Typography {
+        val base = Typography()
+        fun TextStyle.scaled(): TextStyle = copy(
+            fontSize = if (fontSize.isSpecified) fontSize * scale else fontSize,
+            lineHeight = if (lineHeight.isSpecified) lineHeight * scale else lineHeight,
+        )
+        return Typography(
+            displayLarge = base.displayLarge.scaled(),
+            displayMedium = base.displayMedium.scaled(),
+            displaySmall = base.displaySmall.scaled(),
+            headlineLarge = base.headlineLarge.scaled(),
+            headlineMedium = base.headlineMedium.scaled(),
+            headlineSmall = base.headlineSmall.scaled(),
+            titleLarge = base.titleLarge.scaled(),
+            titleMedium = base.titleMedium.scaled(),
+            titleSmall = base.titleSmall.scaled(),
+            bodyLarge = base.bodyLarge.scaled(),
+            bodyMedium = base.bodyMedium.scaled(),
+            bodySmall = base.bodySmall.scaled(),
+            labelLarge = base.labelLarge.scaled(),
+            labelMedium = base.labelMedium.scaled(),
+            labelSmall = base.labelSmall.scaled(),
+        )
     }
 
     override fun onStart() {

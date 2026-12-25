@@ -8,6 +8,8 @@ import com.veyo.nav.data.routing.ValhallaTransport
 import com.veyo.nav.domain.model.GeoPoint
 import com.veyo.nav.domain.model.PolylineDecoder
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -24,6 +26,7 @@ class ValhallaMobileTransport(
 
     private val appContext = context.applicationContext
     private val lock = Any()
+    private val actorMutex = Mutex()
     private var cachedTarPath: String? = null
     private var cachedTarModified: Long = 0L
     private var cachedActor: Valhalla? = null
@@ -32,23 +35,27 @@ class ValhallaMobileTransport(
 
     override suspend fun route(requestJson: String): String =
         withContext(Dispatchers.IO) {
-            val points = parseLocationPoints(requestJson)
-            val tarFile = resolveTarForWaypoints(points)
-                ?: throw IllegalStateException("No installed offline routing pack covers requested waypoints")
-            val actor = getOrOpenActor(tarFile)
-            actor.routeRaw(requestJson)
+            actorMutex.withLock {
+                val points = parseLocationPoints(requestJson)
+                val tarFile = resolveTarForWaypoints(points)
+                    ?: throw IllegalStateException("No installed offline routing pack covers requested waypoints")
+                val actor = getOrOpenActor(tarFile)
+                actor.routeRaw(requestJson)
+            }
         }
 
     override suspend fun traceAttributes(requestJson: String): String =
         withContext(Dispatchers.IO) {
-            val actor = synchronized(lock) { cachedActor } ?: run {
-                val points = parseTracePoints(requestJson)
-                val tarFile = resolveTarForWaypoints(points)
-                    ?: resolveAnyInstalledTar()
-                    ?: throw IllegalStateException("No installed offline routing pack available for trace_attributes")
-                getOrOpenActor(tarFile)
+            actorMutex.withLock {
+                val actor = synchronized(lock) { cachedActor } ?: run {
+                    val points = parseTracePoints(requestJson)
+                    val tarFile = resolveTarForWaypoints(points)
+                        ?: resolveAnyInstalledTar()
+                        ?: throw IllegalStateException("No installed offline routing pack available for trace_attributes")
+                    getOrOpenActor(tarFile)
+                }
+                actor.traceAttributesRaw(requestJson)
             }
-            actor.traceAttributesRaw(requestJson)
         }
 
     fun invalidateCache() {
@@ -91,6 +98,12 @@ class ValhallaMobileTransport(
         val root = JsonParser.parseString(defaultJsonText).asJsonObject
         val mjolnir = root.getAsJsonObject("mjolnir") ?: JsonObject().also { root.add("mjolnir", it) }
         mjolnir.addProperty("tile_extract", tileExtractTarPath)
+        val serviceLimits = root.getAsJsonObject("service_limits")
+            ?: JsonObject().also { root.add("service_limits", it) }
+        val traceLimits = serviceLimits.getAsJsonObject("trace")
+            ?: JsonObject().also { serviceLimits.add("trace", it) }
+        traceLimits.addProperty("max_distance", 5_000_000.0)
+        traceLimits.addProperty("max_shape", 200_000)
         val configFile = File(appContext.filesDir, "valhalla_active_config.json")
         configFile.writeText(root.toString(), Charsets.UTF_8)
         return configFile

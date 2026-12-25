@@ -28,7 +28,7 @@ class HttpValhallaTransport(
     private val endpointUrl: String = ValhallaOnlineRoutingEngine.DEFAULT_VALHALLA_ENDPOINT,
     private val traceEndpointUrl: String = ValhallaOnlineRoutingEngine.DEFAULT_VALHALLA_TRACE_ENDPOINT,
     private val connectTimeoutMs: Int = 6_000,
-    private val readTimeoutMs: Int = 10_000,
+    private val readTimeoutMs: Int = 25_000,
 ) : ValhallaTransport {
 
     override val isOffline: Boolean = false

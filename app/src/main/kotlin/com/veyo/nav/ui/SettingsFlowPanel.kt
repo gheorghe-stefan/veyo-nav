@@ -193,7 +193,7 @@ fun VeyoChoicePill(
         Row(
             modifier = Modifier.padding(
                 horizontal = if (compact) 10.dp else 12.dp,
-                vertical = if (compact) 7.dp else 9.dp,
+                vertical = if (compact) 8.dp else 10.dp,
             ),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
@@ -203,14 +203,14 @@ fun VeyoChoicePill(
                     imageVector = Icons.Default.Check,
                     contentDescription = null,
                     tint = Color.White,
-                    modifier = Modifier.size(if (compact) 14.dp else 16.dp),
+                    modifier = Modifier.size(if (compact) 17.dp else 19.dp),
                 )
             } else if (leadingIcon != null) {
                 Icon(
                     imageVector = leadingIcon,
                     contentDescription = null,
                     tint = contentColor,
-                    modifier = Modifier.size(if (compact) 14.dp else 16.dp),
+                    modifier = Modifier.size(if (compact) 17.dp else 19.dp),
                 )
             }
             Text(
@@ -602,12 +602,15 @@ fun SettingsFlowPanel(
                     onUpdate = { draft = it },
                 )
                 SettingsScreen.SERVICES_OTHER -> ServicesAndOtherScreen(
+                    state = state,
                     draft = draft,
                     appVersion = appVersion,
                     nativeCoreStatus = nativeCoreStatus,
                     powerSnapshot = powerSnapshot,
                     onDumpThreads = onDumpThreads,
                     onResetNetworkCounters = onResetNetworkCounters,
+                    onOpenRouting = { pushScreen(SettingsScreen.PLANNING) },
+                    onOpenMapDisplay = { pushScreen(SettingsScreen.MAP_DISPLAY) },
                     onOpenApiKeys = { pushScreen(SettingsScreen.SERVICES_KEYS) },
                 )
                 SettingsScreen.SERVICES_KEYS -> LiveApiKeysScreen(
@@ -765,8 +768,8 @@ private fun SettingsHubScreen(
     }.joinToString(" • ")
 
     val servicesSubtitle = buildList {
+        add("Live Status")
         add(if (draft.tomTomApiKey.isNotBlank()) "TomTom ✓" else "TomTom off")
-        add(if (draft.mapTilerApiKey.isNotBlank()) "MapTiler ✓" else "MapTiler default")
         add("Nerd Stats")
     }.joinToString(" • ")
 
@@ -1952,12 +1955,15 @@ private fun MapDisplayScreen(
 
 @Composable
 private fun ServicesAndOtherScreen(
+    state: NavigationUiState,
     draft: SettingsDraft,
     appVersion: String,
     nativeCoreStatus: String,
     powerSnapshot: PowerDiagnosticsSnapshot,
     onDumpThreads: () -> Unit,
     onResetNetworkCounters: () -> Unit,
+    onOpenRouting: () -> Unit,
+    onOpenMapDisplay: () -> Unit,
     onOpenApiKeys: () -> Unit,
 ) {
     var showNerdStats by remember { mutableStateOf(false) }
@@ -1974,6 +1980,15 @@ private fun ServicesAndOtherScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp),
         modifier = Modifier.fillMaxSize(),
     ) {
+        item {
+            LiveSystemStatusCard(
+                state = state,
+                powerSnapshot = powerSnapshot,
+                onOpenRouting = onOpenRouting,
+                onOpenMapDisplay = onOpenMapDisplay,
+                onOpenApiKeys = onOpenApiKeys,
+            )
+        }
         item {
             SettingsMenuCard(
                 icon = Icons.Default.Key,
@@ -2425,14 +2440,14 @@ private fun SettingsMenuCard(
             Surface(
                 shape = CircleShape,
                 color = accentColor,
-                modifier = Modifier.size(40.dp),
+                modifier = Modifier.size(46.dp),
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
                         imageVector = icon,
                         contentDescription = title,
                         tint = Color.White,
-                        modifier = Modifier.size(22.dp),
+                        modifier = Modifier.size(26.dp),
                     )
                 }
             }
