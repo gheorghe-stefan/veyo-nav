@@ -297,6 +297,19 @@ data class NavigationUiState(
             it.type == CorridorItemType.TRAFFIC || it.type == CorridorItemType.CLOSED_LANE
         }
 
+    val effectiveEnabledCorridorTypes: Set<CorridorItemType>
+        get() {
+            val types = enabledCorridorTypes.toMutableSet()
+            if (PoiCategory.FUEL !in panPoiCategories) types.remove(CorridorItemType.FUEL)
+            if (PoiCategory.PARKING !in panPoiCategories &&
+                PoiCategory.REST_AREA !in panPoiCategories &&
+                PoiCategory.CAMPING !in panPoiCategories
+            ) {
+                types.remove(CorridorItemType.PARKING)
+            }
+            return types
+        }
+
     val allDisplayTrafficIncidents: List<TrafficIncident>
         get() {
             if (viewportTrafficIncidents.isEmpty()) return activeTrafficIncidents

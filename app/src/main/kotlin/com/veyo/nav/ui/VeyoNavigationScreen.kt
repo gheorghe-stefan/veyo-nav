@@ -2,6 +2,10 @@ package com.veyo.nav.ui
 
 import android.content.res.Configuration
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.exponentialDecay
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -101,6 +105,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -110,12 +115,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -124,6 +132,7 @@ import com.veyo.nav.domain.model.AccessPointResolver
 import com.veyo.nav.domain.model.CameraMode
 import com.veyo.nav.domain.model.CorridorItemType
 import com.veyo.nav.domain.model.CorridorProximityPreset
+import com.veyo.nav.domain.model.CorridorTimelineBuilder
 import com.veyo.nav.domain.model.CorridorTimelineItem
 import com.veyo.nav.domain.model.DetourProposal
 import com.veyo.nav.domain.model.FerryPreference
@@ -148,6 +157,7 @@ import com.veyo.nav.domain.model.VoiceGuidanceMode
 import com.veyo.nav.state.NavPanel
 import com.veyo.nav.state.NavigationController
 import com.veyo.nav.state.NavigationUiState
+import kotlinx.coroutines.launch
 import java.util.Locale
 
 @Composable
@@ -618,16 +628,13 @@ private fun PortraitHudOverlay(
 
             if (state.activeRoute != null && state.activePanel == NavPanel.NONE) {
                 CorridorRailOverlay(
-                    items = state.visibleCorridorItems,
-                    windowStartMeters = state.corridorWindowStartMeters,
-                    scrollOffsetMeters = state.corridorScrollOffsetMeters,
-                    adaptiveHorizonMeters = state.corridorAdaptiveHorizonMeters,
+                    routeId = state.activeRoute.id,
+                    allItems = state.allCorridorItems,
+                    enabledTypes = state.effectiveEnabledCorridorTypes,
+                    currentRouteDistanceMeters = state.demoProgressMeters,
                     totalRouteLengthMeters = state.activeRoute.totalDistanceMeters,
-                    reachesDestination = state.corridorReachesDestination,
                     selectedItemId = state.selectedCorridorItem?.id,
                     onItemClick = { controller.focusOnCorridorItem(it, openedFromOverview = false) },
-                    onScrollDeltaMeters = controller::scrollCorridorBy,
-                    onResetScroll = controller::resetCorridorScroll,
                     modifier = Modifier.fillMaxHeight(),
                 )
             }
@@ -899,16 +906,13 @@ private fun LandscapeHudOverlay(
         // Column 3: Landscape Wide Route Bar stretched 100% top-to-bottom on the rightmost edge
         if (state.activeRoute != null) {
             CorridorRailOverlay(
-                items = state.visibleCorridorItems,
-                windowStartMeters = state.corridorWindowStartMeters,
-                scrollOffsetMeters = state.corridorScrollOffsetMeters,
-                adaptiveHorizonMeters = state.corridorAdaptiveHorizonMeters,
+                routeId = state.activeRoute.id,
+                allItems = state.allCorridorItems,
+                enabledTypes = state.effectiveEnabledCorridorTypes,
+                currentRouteDistanceMeters = state.demoProgressMeters,
                 totalRouteLengthMeters = state.activeRoute.totalDistanceMeters,
-                reachesDestination = state.corridorReachesDestination,
                 selectedItemId = state.selectedCorridorItem?.id,
                 onItemClick = { controller.focusOnCorridorItem(it, openedFromOverview = false) },
-                onScrollDeltaMeters = controller::scrollCorridorBy,
-                onResetScroll = controller::resetCorridorScroll,
                 wideMode = true,
                 modifier = Modifier.fillMaxHeight(),
             )
@@ -3255,190 +3259,325 @@ private fun TrafficPanel(
  */
 @Composable
 private fun CorridorRailOverlay(
-    items: List<CorridorTimelineItem>,
-    windowStartMeters: Double,
-    scrollOffsetMeters: Double,
-    adaptiveHorizonMeters: Double,
+    routeId: String,
+    allItems: List<CorridorTimelineItem>,
+    enabledTypes: Set<CorridorItemType>,
+    currentRouteDistanceMeters: Double,
     totalRouteLengthMeters: Double,
-    reachesDestination: Boolean,
     selectedItemId: String?,
     onItemClick: (CorridorTimelineItem) -> Unit,
-    onScrollDeltaMeters: (Double) -> Unit,
-    onResetScroll: () -> Unit,
     wideMode: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
-    val safeHorizon = adaptiveHorizonMeters.coerceAtLeast(1_000.0)
-    val visible = items.take(5)
-    val nearestMeters = visible.firstOrNull()?.let {
-        (it.routeDistanceMeters - windowStartMeters).coerceAtLeast(0.0)
-    }
     val railWidth = if (wideMode) 78.dp else 56.dp
     val spineWidth = if (wideMode) 8.dp else 6.dp
     val stretchWidth = if (wideMode) 11.dp else 8.dp
     val badgeRadius = if (wideMode) 18f else 15f
+    val flagHalfH = if (wideMode) 10f else 8f
+    val bgColor = Color(0xFF1F242D)
 
-    val latestSafeHorizon by rememberUpdatedState(safeHorizon)
-    val latestOnScrollDelta by rememberUpdatedState(onScrollDeltaMeters)
+    val density = LocalDensity.current
+    val coroutineScope = rememberCoroutineScope()
+    val scrollOffsetDp = remember(routeId) { Animatable(0f) }
+
+    val track = remember(allItems, enabledTypes, totalRouteLengthMeters, wideMode) {
+        CorridorTimelineBuilder().buildContinuousTrack(
+            totalRouteLengthMeters = totalRouteLengthMeters,
+            items = allItems,
+            enabledTypes = enabledTypes,
+            minEventSpacingDp = if (wideMode) 50.0 else 44.0,
+            logScaleDp = 28.0,
+            maxGapDp = if (wideMode) 140.0 else 128.0,
+            gapHintThresholdMeters = 15_000.0,
+        )
+    }
+
+    val vehicleTrackDp = track.distanceToTrackDp(currentRouteDistanceMeters).toFloat()
+    val nearestUpcomingMeters = track.nodes
+        .firstOrNull { it.item.routeDistanceMeters >= currentRouteDistanceMeters }
+        ?.let { (it.item.routeDistanceMeters - currentRouteDistanceMeters).coerceAtLeast(0.0) }
 
     Surface(
         shape = RoundedCornerShape(16.dp),
-        color = Color(0xFF1F242D).copy(alpha = 0.90f),
+        color = bgColor.copy(alpha = 0.90f),
         contentColor = Color.White,
         border = BorderStroke(1.dp, Color(0xFF475569).copy(alpha = 0.65f)),
         shadowElevation = 6.dp,
         modifier = modifier
             .width(railWidth)
-            .fillMaxHeight()
-            .pointerInput(Unit) {
-                detectVerticalDragGestures { _, dragAmount ->
-                    // Dragging down pulls future route events (and the finish flag) down into view;
-                    // dragging up returns back toward your live vehicle position (never < 0).
-                    val metersPerPx = (latestSafeHorizon / size.height.coerceAtLeast(1)).coerceAtLeast(22.0)
-                    latestOnScrollDelta(dragAmount * metersPerPx)
-                }
-            },
+            .fillMaxHeight(),
     ) {
-        Column(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(vertical = 8.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            // Top cap: show ONLY the checkered finish flag (no distance underneath) when end is in window
-            val showFinishFlag = reachesDestination &&
-                (scrollOffsetMeters > 0.0 || (totalRouteLengthMeters - windowStartMeters) <= 25_000.0)
-            if (showFinishFlag) {
-                CheckeredFinishFlagBadge(large = wideMode)
-            } else {
-                Text(
-                    text = formatShortKm(safeHorizon),
-                    fontSize = if (wideMode) 12.sp else 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = Color(0xFFCBD5E1),
-                )
+            val topCapHeightDp = 22f
+            val bottomCapHeightDp = if (wideMode) 40f else 36f
+            val trackAreaHeightDp = (maxHeight.value - topCapHeightDp - bottomCapHeightDp).coerceAtLeast(60f)
+            val topPad = if (wideMode) 22f else 18f
+            val bottomPad = if (wideMode) 22f else 18f
+            val visibleSpanDp = (trackAreaHeightDp - topPad - bottomPad).coerceAtLeast(48f)
+            val maxScrollDp = (track.totalTrackDp.toFloat() - vehicleTrackDp - visibleSpanDp).coerceAtLeast(0f)
+
+            LaunchedEffect(maxScrollDp) {
+                scrollOffsetDp.updateBounds(lowerBound = 0f, upperBound = maxScrollDp)
+                if (scrollOffsetDp.value > maxScrollDp) {
+                    scrollOffsetDp.snapTo(maxScrollDp)
+                }
             }
 
-            // Proportional vertical route track
-            BoxWithConstraints(
+            val clampedScrollDp = scrollOffsetDp.value.coerceIn(0f, maxScrollDp)
+            val viewBottomTrackDp = vehicleTrackDp + clampedScrollDp
+            val viewTopTrackDp = viewBottomTrackDp + visibleSpanDp
+            val topRealMeters = track.trackDpToDistanceMeters(viewTopTrackDp.toDouble())
+            val aheadAtTopMeters = (topRealMeters - currentRouteDistanceMeters).coerceAtLeast(0.0)
+            val atFinishTop = track.totalTrackDp > 0.0 && viewTopTrackDp >= (track.totalTrackDp.toFloat() - 2f)
+
+            Column(
                 modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .padding(vertical = 4.dp)
-                    .clipToBounds(),
-            ) {
-                val trackHeight = maxHeight
-                val topPad = if (wideMode) 22.dp else 18.dp
-                val bottomPad = if (wideMode) 24.dp else 22.dp
-                val usableHeight = (trackHeight - topPad - bottomPad).coerceAtLeast(36.dp)
-
-                // Draw vertical spine + proportional stretch bars (tunnels, tolls, traffic, hatched closed lanes)
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val cx = size.width / 2f
-                    val topY = topPad.toPx()
-                    val bottomY = size.height - bottomPad.toPx()
-                    val spanPx = (bottomY - topY).coerceAtLeast(1f)
-
-                    drawLine(
-                        color = Color(0xFF64748B).copy(alpha = 0.65f),
-                        start = Offset(cx, topY),
-                        end = Offset(cx, bottomY),
-                        strokeWidth = spineWidth.toPx(),
-                        cap = StrokeCap.Round,
-                    )
-
-                    visible.filter { it.lengthMeters > 0.0 }.forEach { item ->
-                        val startFrac = ((item.routeDistanceMeters - windowStartMeters) / safeHorizon)
-                            .coerceIn(0.0, 1.0)
-                        val endFrac = ((item.routeDistanceMeters + item.lengthMeters - windowStartMeters) / safeHorizon)
-                            .coerceIn(0.0, 1.0)
-                        val yStart = bottomY - (startFrac * spanPx).toFloat()
-                        val yEnd = (bottomY - (endFrac * spanPx).toFloat()).coerceAtMost(yStart - 10.dp.toPx())
-                        val barColor = when (item.type) {
-                            CorridorItemType.TRAFFIC -> Color(0xFFEF4444)
-                            CorridorItemType.CLOSED_LANE -> Color.White
-                            CorridorItemType.TOLL -> Color(0xFFF59E0B)
-                            CorridorItemType.TUNNEL -> Color(0xFF8B5CF6)
-                            CorridorItemType.CAR_TRAIN -> Color(0xFF4F46E5)
-                            CorridorItemType.FERRY -> Color(0xFF0284C7)
-                            else -> Color(0xFF38BDF8)
-                        }
-                        drawLine(
-                            color = barColor,
-                            start = Offset(cx, yStart),
-                            end = Offset(cx, yEnd),
-                            strokeWidth = stretchWidth.toPx(),
-                            cap = StrokeCap.Round,
+                    .fillMaxSize()
+                    .pointerInput(routeId, maxScrollDp) {
+                        val velocityTracker = VelocityTracker()
+                        detectVerticalDragGestures(
+                            onDragStart = {
+                                coroutineScope.launch { scrollOffsetDp.stop() }
+                                velocityTracker.resetTracking()
+                            },
+                            onVerticalDrag = { change, dragAmount ->
+                                change.consume()
+                                velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                val dragDp = dragAmount / density.density
+                                coroutineScope.launch {
+                                    scrollOffsetDp.snapTo(
+                                        (scrollOffsetDp.value + dragDp).coerceIn(0f, maxScrollDp),
+                                    )
+                                }
+                            },
+                            onDragEnd = {
+                                val velDpPerSec = velocityTracker.calculateVelocity().y / density.density
+                                coroutineScope.launch {
+                                    scrollOffsetDp.animateDecay(
+                                        initialVelocity = velDpPerSec,
+                                        animationSpec = exponentialDecay(frictionMultiplier = 1.6f),
+                                    )
+                                }
+                            },
+                            onDragCancel = {
+                                velocityTracker.resetTracking()
+                            },
                         )
-                        if (item.type == CorridorItemType.CLOSED_LANE) {
-                            var y = yEnd + 4.dp.toPx()
-                            while (y < yStart - 4.dp.toPx()) {
-                                drawLine(
-                                    color = Color.Black,
-                                    start = Offset(cx - 4.dp.toPx(), y),
-                                    end = Offset(cx + 4.dp.toPx(), y + 4.dp.toPx()),
-                                    strokeWidth = 2.dp.toPx(),
-                                )
-                                y += 7.dp.toPx()
+                    },
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                // Top cap: smooth real km readout corresponding to top of visible rail (or "Finish" at end)
+                Box(
+                    modifier = Modifier
+                        .height(topCapHeightDp.dp)
+                        .fillMaxWidth(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (atFinishTop) "Finish" else formatShortKm(aheadAtTopMeters),
+                        fontSize = if (wideMode) 11.sp else 9.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFFCBD5E1),
+                    )
+                }
+
+                // Continuous 1:1 scrollable virtual route track with soft top/bottom fades
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .clipToBounds(),
+                ) {
+                    val bottomAnchorY = trackAreaHeightDp - bottomPad
+                    fun screenY(trackDp: Float): Float = bottomAnchorY - (trackDp - viewBottomTrackDp)
+
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val cx = size.width / 2f
+                        val spineTopY = screenY(track.totalTrackDp.toFloat()).coerceIn(0f, size.height / density.density).dp.toPx()
+                        val spineBottomY = screenY(0f).coerceIn(0f, size.height / density.density).dp.toPx()
+
+                        if (spineBottomY > spineTopY) {
+                            drawLine(
+                                color = Color(0xFF64748B).copy(alpha = 0.65f),
+                                start = Offset(cx, spineTopY),
+                                end = Offset(cx, spineBottomY),
+                                strokeWidth = spineWidth.toPx(),
+                                cap = StrokeCap.Round,
+                            )
+                        }
+
+                        val cullMin = viewBottomTrackDp - 48f
+                        val cullMax = viewTopTrackDp + 48f
+                        track.nodes.forEach { node ->
+                            val item = node.item
+                            if (item.lengthMeters <= 0.0) return@forEach
+                            val nStart = node.startPositionDp.toFloat()
+                            val nEnd = node.endPositionDp.toFloat()
+                            if (nEnd < cullMin || nStart > cullMax) return@forEach
+
+                            val yStart = screenY(nStart).dp.toPx()
+                            val yEnd = screenY(nEnd).dp.toPx().coerceAtMost(yStart - 10.dp.toPx())
+                            val barColor = when (item.type) {
+                                CorridorItemType.TRAFFIC -> Color(0xFFEF4444)
+                                CorridorItemType.CLOSED_LANE -> Color.White
+                                CorridorItemType.TOLL -> Color(0xFFF59E0B)
+                                CorridorItemType.TUNNEL -> Color(0xFF8B5CF6)
+                                CorridorItemType.CAR_TRAIN -> Color(0xFF4F46E5)
+                                CorridorItemType.FERRY -> Color(0xFF0284C7)
+                                else -> Color(0xFF38BDF8)
+                            }
+                            drawLine(
+                                color = barColor,
+                                start = Offset(cx, yStart),
+                                end = Offset(cx, yEnd),
+                                strokeWidth = stretchWidth.toPx(),
+                                cap = StrokeCap.Round,
+                            )
+                            if (item.type == CorridorItemType.CLOSED_LANE) {
+                                var y = yEnd + 4.dp.toPx()
+                                while (y < yStart - 4.dp.toPx()) {
+                                    drawLine(
+                                        color = Color.Black,
+                                        start = Offset(cx - 4.dp.toPx(), y),
+                                        end = Offset(cx + 4.dp.toPx(), y + 4.dp.toPx()),
+                                        strokeWidth = 2.dp.toPx(),
+                                    )
+                                    y += 7.dp.toPx()
+                                }
                             }
                         }
                     }
-                }
 
-                // Place clickable TomTom circular event badges proportionally (avoiding overlaps & clipping)
-                val maxBadgeTop = (trackHeight.value - (badgeRadius * 2f + 6f)).coerceAtLeast(0f)
-                var lastPlacedY = Float.POSITIVE_INFINITY
-                val minGapDp = if (wideMode) 40f else 34f
-                visible.forEach { item ->
-                    val frac = ((item.routeDistanceMeters - windowStartMeters) / safeHorizon)
-                        .coerceIn(0.0, 1.0)
-                    val idealY = topPad.value + usableHeight.value * (1f - frac.toFloat())
-                    val placedY = if (lastPlacedY - idealY < minGapDp) {
-                        (lastPlacedY - minGapDp).coerceAtLeast(topPad.value)
-                    } else {
-                        idealY
+                    // Subtle km tags inside compressed long empty stretches (> 15 km)
+                    val gapMin = viewBottomTrackDp - 24f
+                    val gapMax = viewTopTrackDp + 24f
+                    track.gapHints.forEach { hint ->
+                        val pos = hint.centerPositionDp.toFloat()
+                        if (pos < gapMin || pos > gapMax) return@forEach
+                        val pillTop = screenY(pos) - 8f
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .offset(y = pillTop.dp),
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = bgColor.copy(alpha = 0.96f),
+                                border = BorderStroke(0.75.dp, Color(0xFF64748B).copy(alpha = 0.6f)),
+                            ) {
+                                Text(
+                                    text = formatShortKm(hint.distanceMeters),
+                                    fontSize = if (wideMode) 9.sp else 8.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color(0xFF94A3B8),
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                                )
+                            }
+                        }
                     }
-                    lastPlacedY = placedY
 
-                    val isSelected = item.id == selectedItemId
-                    val badgeTopDp = (placedY - badgeRadius).coerceIn(0f, maxBadgeTop)
+                    // Clickable TomTom circular event badges positioned smoothly on the continuous track
+                    val nodeMin = viewBottomTrackDp - 48f
+                    val nodeMax = viewTopTrackDp + 48f
+                    track.nodes.forEach { node ->
+                        val pos = node.startPositionDp.toFloat()
+                        if (pos < nodeMin || pos > nodeMax) return@forEach
+                        val isSelected = node.item.id == selectedItemId
+                        val badgeTopDp = screenY(pos) - badgeRadius
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .offset(y = badgeTopDp.dp)
+                                .clickable { onItemClick(node.item) },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            TomTomCorridorBadge(
+                                item = node.item,
+                                isSelected = isSelected,
+                                large = wideMode,
+                            )
+                        }
+                    }
+
+                    // Checkered Finish Flag glides naturally into view at the end of the track (no distance text)
+                    val endPos = track.totalTrackDp.toFloat()
+                    if (endPos in nodeMin..nodeMax) {
+                        val flagTopDp = screenY(endPos) - flagHalfH
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .offset(y = flagTopDp.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            CheckeredFinishFlagBadge(large = wideMode)
+                        }
+                    }
+
+                    // Soft top & bottom edge fades so icons glide gently in/out instead of clipping sharply
                     Box(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
-                            .offset(y = badgeTopDp.dp)
-                            .clickable { onItemClick(item) },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        TomTomCorridorBadge(
-                            item = item,
-                            isSelected = isSelected,
-                            large = wideMode,
-                        )
-                    }
+                            .fillMaxWidth()
+                            .height(14.dp)
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(bgColor.copy(alpha = 0.92f), Color.Transparent),
+                                ),
+                            ),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .height(14.dp)
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(Color.Transparent, bgColor.copy(alpha = 0.92f)),
+                                ),
+                            ),
+                    )
                 }
-            }
 
-            // Bottom TomTom arrow (or scrolled offset pill; tap to snap back to live vehicle position)
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier.clickable(enabled = scrollOffsetMeters > 0.0, onClick = onResetScroll),
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Navigation,
-                    contentDescription = "Vehicle position",
-                    tint = if (scrollOffsetMeters > 0.0) Color(0xFF38BDF8) else Color.White,
-                    modifier = Modifier.size(if (wideMode) 22.dp else 18.dp),
-                )
-                Text(
-                    text = if (scrollOffsetMeters > 0.0) {
-                        "+${formatShortKm(scrollOffsetMeters)}"
-                    } else {
-                        nearestMeters?.let { formatShortKm(it) } ?: "—"
-                    },
-                    fontSize = if (wideMode) 12.sp else 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = if (scrollOffsetMeters > 0.0) Color(0xFF38BDF8) else Color.White,
-                )
+                // Bottom TomTom arrow (or scrolled offset pill; tap to smoothly spring back to live position)
+                val isScrolled = clampedScrollDp > 2f
+                val scrolledAheadMeters = (track.trackDpToDistanceMeters(viewBottomTrackDp.toDouble()) - currentRouteDistanceMeters)
+                    .coerceAtLeast(0.0)
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                    modifier = Modifier
+                        .height(bottomCapHeightDp.dp)
+                        .fillMaxWidth()
+                        .clickable(enabled = isScrolled) {
+                            coroutineScope.launch {
+                                scrollOffsetDp.animateTo(
+                                    targetValue = 0f,
+                                    animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                                )
+                            }
+                        },
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Navigation,
+                        contentDescription = "Vehicle position",
+                        tint = if (isScrolled) Color(0xFF38BDF8) else Color.White,
+                        modifier = Modifier.size(if (wideMode) 22.dp else 18.dp),
+                    )
+                    Text(
+                        text = if (isScrolled) {
+                            "+${formatShortKm(scrolledAheadMeters)}"
+                        } else {
+                            nearestUpcomingMeters?.let { formatShortKm(it) } ?: "—"
+                        },
+                        fontSize = if (wideMode) 11.5.sp else 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isScrolled) Color(0xFF38BDF8) else Color.White,
+                    )
+                }
             }
         }
     }

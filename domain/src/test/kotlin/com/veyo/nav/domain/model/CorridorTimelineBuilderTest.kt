@@ -254,4 +254,47 @@ class CorridorTimelineBuilderTest {
         assertEquals(43_000.0, atEnd.windowStartMeters, 1e-6)
         assertEquals(25_000.0, atEnd.horizonMeters, 1e-6)
     }
+
+    @Test
+    fun `continuous track guarantees minimum spacing for dense cluster and compresses long empty gaps`() {
+        val items = listOf(
+            CorridorTimelineItem("c1", CorridorItemType.FUEL, 5_000.0, "Fuel 1"),
+            CorridorTimelineItem("c2", CorridorItemType.PARKING, 5_300.0, "Parking 1"),
+            CorridorTimelineItem("c3", CorridorItemType.BORDER, 5_600.0, "Border"),
+            CorridorTimelineItem("far", CorridorItemType.TUNNEL, 105_600.0, "Far Tunnel", lengthMeters = 6_000.0),
+        )
+
+        val track = builder.buildContinuousTrack(
+            totalRouteLengthMeters = 120_000.0,
+            items = items,
+            minEventSpacingDp = 44.0,
+            logScaleDp = 28.0,
+            maxGapDp = 130.0,
+            gapHintThresholdMeters = 15_000.0,
+        )
+
+        assertEquals(4, track.nodes.size)
+        // Dense 300 m cluster gets at least 44 dp spacing between consecutive icons
+        val gap12 = track.nodes[1].startPositionDp - track.nodes[0].startPositionDp
+        val gap23 = track.nodes[2].startPositionDp - track.nodes[1].startPositionDp
+        assertTrue(gap12 >= 44.0, "Expected gap12 >= 44dp, was $gap12")
+        assertTrue(gap23 >= 44.0, "Expected gap23 >= 44dp, was $gap23")
+
+        // 100 km empty stretch compresses to <= 130 dp and emits a gap hint
+        val longGap = track.nodes[3].startPositionDp - track.nodes[2].startPositionDp
+        assertTrue(longGap <= 130.0 && longGap >= 110.0, "Expected compressed gap in [110, 130], was $longGap")
+        assertEquals(1, track.gapHints.size)
+        assertEquals(100_000.0, track.gapHints.first().distanceMeters, 1e-6)
+
+        // Monotonic round-trip conversion across events and empty stretches
+        val testDistances = listOf(0.0, 2_500.0, 5_000.0, 5_300.0, 5_600.0, 50_000.0, 105_600.0, 120_000.0)
+        var prevDp = -1.0
+        for (d in testDistances) {
+            val dp = track.distanceToTrackDp(d)
+            assertTrue(dp >= prevDp, "Expected monotonic dp at $d m")
+            prevDp = dp
+            val roundTrip = track.trackDpToDistanceMeters(dp)
+            assertEquals(d, roundTrip, 1.0)
+        }
+    }
 }

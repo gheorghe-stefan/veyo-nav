@@ -97,6 +97,69 @@ data class AdaptiveCorridorWindow(
 )
 
 /**
+ * Single event node placed on the fixed continuous virtual Route Bar track (in `dp`).
+ */
+data class RouteBarNode(
+    val item: CorridorTimelineItem,
+    val startPositionDp: Double,
+    val endPositionDp: Double,
+)
+
+/**
+ * Subtle km indicator placed in the middle of a long empty stretch on the continuous Route Bar.
+ */
+data class RouteBarGapHint(
+    val distanceMeters: Double,
+    val centerPositionDp: Double,
+)
+
+/**
+ * Fixed log-compressed continuous virtual Route Bar layout mapping real route meters to `dp`
+ * so dragging scrolls 1:1 with zero rescaling, zero batch jumping, and guaranteed icon spacing.
+ */
+data class RouteBarTrack(
+    val totalRouteLengthMeters: Double,
+    val totalTrackDp: Double,
+    val nodes: List<RouteBarNode>,
+    val gapHints: List<RouteBarGapHint>,
+    val anchors: List<Pair<Double, Double>>,
+) {
+    fun distanceToTrackDp(routeDistanceMeters: Double): Double {
+        if (totalRouteLengthMeters <= 0.0 || anchors.isEmpty()) return 0.0
+        val target = routeDistanceMeters.coerceIn(0.0, totalRouteLengthMeters)
+        if (anchors.size == 1) return anchors.first().second
+        for (i in 0 until anchors.lastIndex) {
+            val (d0, y0) = anchors[i]
+            val (d1, y1) = anchors[i + 1]
+            if (target <= d1) {
+                val span = d1 - d0
+                if (span <= 1e-9) return y1
+                val frac = ((target - d0) / span).coerceIn(0.0, 1.0)
+                return y0 + frac * (y1 - y0)
+            }
+        }
+        return anchors.last().second
+    }
+
+    fun trackDpToDistanceMeters(trackDp: Double): Double {
+        if (totalTrackDp <= 0.0 || anchors.isEmpty()) return 0.0
+        val target = trackDp.coerceIn(0.0, totalTrackDp)
+        if (anchors.size == 1) return anchors.first().first
+        for (i in 0 until anchors.lastIndex) {
+            val (d0, y0) = anchors[i]
+            val (d1, y1) = anchors[i + 1]
+            if (target <= y1) {
+                val span = y1 - y0
+                if (span <= 1e-9) return d1
+                val frac = ((target - y0) / span).coerceIn(0.0, 1.0)
+                return d0 + frac * (d1 - d0)
+            }
+        }
+        return anchors.last().first
+    }
+}
+
+/**
  * Projects upcoming borders, tolls, tunnels, parkings, and traffic onto the active route distance
  * `s` (in meters), filtering by lookahead threshold and enabled item types, and sorting ascending
  * by route distance.
@@ -261,5 +324,118 @@ class CorridorTimelineBuilder {
             return (currentScrollOffsetMeters + deltaMeters * multiplier).coerceIn(0.0, maxOffset)
         }
         return currentScrollOffsetMeters.coerceIn(0.0, maxOffset)
+    }
+
+    /**
+     * Lays out the entire route onto a single fixed continuous virtual track (in `dp`) using
+     * monotonic log-compressed spacing:
+     * - Clustered events always get at least [minEventSpacingDp] (zero overlap).
+     * - Long empty stretches compress smoothly toward [maxGapDp] with a [RouteBarGapHint].
+     */
+    fun buildContinuousTrack(
+        totalRouteLengthMeters: Double,
+        items: Iterable<CorridorTimelineItem>,
+        enabledTypes: Set<CorridorItemType> = CorridorItemType.entries.toSet(),
+        minEventSpacingDp: Double = 44.0,
+        logScaleDp: Double = 28.0,
+        maxGapDp: Double = 130.0,
+        gapHintThresholdMeters: Double = 15_000.0,
+    ): RouteBarTrack {
+        val safeTotalMeters = totalRouteLengthMeters.coerceAtLeast(0.0)
+        val effectiveMaxGap = maxGapDp.coerceAtLeast(minEventSpacingDp)
+        val sorted = items
+            .asSequence()
+            .filter { it.type in enabledTypes }
+            .map { item ->
+                val clamped = item.routeDistanceMeters.coerceIn(0.0, safeTotalMeters)
+                if (clamped == item.routeDistanceMeters) item else item.copy(routeDistanceMeters = clamped)
+            }
+            .sortedWith(compareBy<CorridorTimelineItem> { it.routeDistanceMeters }.thenBy { it.id })
+            .toList()
+
+        fun computeGapDp(deltaMeters: Double, isEdge: Boolean): Double {
+            val km = deltaMeters.coerceAtLeast(0.0) / 1_000.0
+            return if (!isEdge) {
+                (minEventSpacingDp + logScaleDp * kotlin.math.ln(1.0 + km / 3.0))
+                    .coerceIn(minEventSpacingDp, effectiveMaxGap)
+            } else if (deltaMeters < 100.0) {
+                18.0
+            } else {
+                (24.0 + logScaleDp * kotlin.math.ln(1.0 + km / 3.0))
+                    .coerceIn(24.0, effectiveMaxGap)
+            }
+        }
+
+        val anchors = mutableListOf(0.0 to 0.0)
+        val gapHints = mutableListOf<RouteBarGapHint>()
+        val placedStarts = mutableListOf<Pair<CorridorTimelineItem, Double>>()
+
+        var currentDp = 0.0
+        var prevMeters = 0.0
+
+        sorted.forEachIndexed { idx, event ->
+            val delta = (event.routeDistanceMeters - prevMeters).coerceAtLeast(0.0)
+            val gap = computeGapDp(delta, isEdge = idx == 0)
+            if (delta >= gapHintThresholdMeters) {
+                gapHints += RouteBarGapHint(
+                    distanceMeters = delta,
+                    centerPositionDp = currentDp + gap * 0.5,
+                )
+            }
+            val nodeStartDp = currentDp + gap
+            placedStarts += event to nodeStartDp
+            anchors += event.routeDistanceMeters to nodeStartDp
+            currentDp = nodeStartDp
+            prevMeters = event.routeDistanceMeters
+        }
+
+        val totalTrackDp = if (sorted.isEmpty()) {
+            val km = safeTotalMeters / 1_000.0
+            val span = (64.0 + logScaleDp * kotlin.math.ln(1.0 + km / 3.0)).coerceIn(80.0, effectiveMaxGap)
+            if (safeTotalMeters >= gapHintThresholdMeters) {
+                gapHints += RouteBarGapHint(
+                    distanceMeters = safeTotalMeters,
+                    centerPositionDp = span * 0.5,
+                )
+            }
+            span
+        } else {
+            val tailDelta = (safeTotalMeters - prevMeters).coerceAtLeast(0.0)
+            val tailGap = computeGapDp(tailDelta, isEdge = true)
+            if (tailDelta >= gapHintThresholdMeters) {
+                gapHints += RouteBarGapHint(
+                    distanceMeters = tailDelta,
+                    centerPositionDp = currentDp + tailGap * 0.5,
+                )
+            }
+            currentDp + tailGap
+        }
+        anchors += safeTotalMeters to totalTrackDp
+
+        val tempTrack = RouteBarTrack(
+            totalRouteLengthMeters = safeTotalMeters,
+            totalTrackDp = totalTrackDp,
+            nodes = emptyList(),
+            gapHints = gapHints,
+            anchors = anchors,
+        )
+
+        val nodes = placedStarts.map { (item, startDp) ->
+            val endDp = if (item.lengthMeters > 0.0) {
+                val endMeters = (item.routeDistanceMeters + item.lengthMeters).coerceAtMost(safeTotalMeters)
+                tempTrack.distanceToTrackDp(endMeters)
+                    .coerceAtLeast(startDp + 12.0)
+                    .coerceAtMost(totalTrackDp)
+            } else {
+                startDp
+            }
+            RouteBarNode(
+                item = item,
+                startPositionDp = startDp,
+                endPositionDp = endDp,
+            )
+        }
+
+        return tempTrack.copy(nodes = nodes)
     }
 }
