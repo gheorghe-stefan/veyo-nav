@@ -45,6 +45,7 @@ import com.veyo.nav.domain.model.RouteGeometry
 import com.veyo.nav.domain.model.SavedPlace
 import com.veyo.nav.domain.model.TrafficIncident
 import com.veyo.nav.domain.model.TrafficSeverity
+import com.veyo.nav.domain.model.VehiclePrismGeometry
 import kotlinx.coroutines.delay
 import org.maplibre.android.MapLibre
 import org.maplibre.android.camera.CameraPosition
@@ -57,6 +58,7 @@ import org.maplibre.android.maps.Style
 import org.maplibre.android.style.expressions.Expression
 import org.maplibre.android.style.layers.CircleLayer
 import org.maplibre.android.style.layers.FillExtrusionLayer
+import org.maplibre.android.style.layers.FillLayer
 import org.maplibre.android.style.layers.HillshadeLayer
 import org.maplibre.android.style.layers.LineLayer
 import org.maplibre.android.style.layers.Property
@@ -70,6 +72,7 @@ import org.maplibre.geojson.Feature
 import org.maplibre.geojson.FeatureCollection
 import org.maplibre.geojson.LineString
 import org.maplibre.geojson.Point
+import org.maplibre.geojson.Polygon
 
 private const val DEM_SOURCE_ID = "veyo-dem-source"
 private const val HILLSHADE_LAYER_ID = "veyo-hillshade-layer"
@@ -109,17 +112,16 @@ private const val ORIGIN_LAYER_ID = "veyo-origin-layer"
 private const val WAYPOINT_LAYER_ID = "veyo-waypoint-layer"
 private const val DEST_LAYER_ID = "veyo-dest-layer"
 private const val TAPPED_LAYER_ID = "veyo-tapped-layer"
-private const val VEHICLE_SOURCE_ID = "veyo-vehicle-source"
-private const val VEHICLE_ARROW_LAYER_ID = "veyo-vehicle-arrow-layer"
+private const val VEHICLE_SHADOW_SOURCE_ID = "veyo-vehicle-shadow-source"
+private const val VEHICLE_SHADOW_LAYER_ID = "veyo-vehicle-shadow-layer"
+private const val VEHICLE_PRISM_SOURCE_ID = "veyo-vehicle-prism-source"
+private const val VEHICLE_PRISM_LAYER_ID = "veyo-vehicle-prism-layer"
 private const val MANEUVER_ARROW_LINE_SOURCE_ID = "veyo-maneuver-arrow-line-source"
 private const val MANEUVER_ARROW_CASING_LAYER_ID = "veyo-maneuver-arrow-casing-layer"
 private const val MANEUVER_ARROW_LINE_LAYER_ID = "veyo-maneuver-arrow-line-layer"
 private const val MANEUVER_ARROW_HEAD_SOURCE_ID = "veyo-maneuver-arrow-head-source"
 private const val MANEUVER_ARROW_HEAD_LAYER_ID = "veyo-maneuver-arrow-head-layer"
 private const val IMG_TURN_ARROW_HEAD = "veyo-turn-arrow-head"
-private const val IMG_ARROW_GNSS = "veyo-arrow-gnss"
-private const val IMG_ARROW_DR = "veyo-arrow-dr"
-private const val IMG_ARROW_LOST = "veyo-arrow-lost"
 private const val IMG_POI_PARKING = "veyo-poi-parking"
 private const val IMG_POI_FUEL = "veyo-poi-fuel"
 private const val IMG_POI_REST_AREA = "veyo-poi-rest-area"
@@ -217,6 +219,10 @@ fun MapLibreCanvas(
     val latestOnStyleLoadFailed by rememberUpdatedState(onStyleLoadFailed)
     val latestPanPois by rememberUpdatedState(panPois)
     val latestSavedPlaces by rememberUpdatedState(savedPlaces)
+    val latestVehiclePosition by rememberUpdatedState(vehiclePosition)
+    val latestVehicleBearing by rememberUpdatedState(vehicleBearingDegrees)
+    val latestPositionSource by rememberUpdatedState(positionSource)
+    val lastPrismZoom = remember { doubleArrayOf(-1.0) }
     val incidentHitRadiusPx = with(density) { 26.dp.toPx() }
     val poiSnapRadiusPx = with(density) { 42.dp.toPx() }
 
@@ -250,10 +256,11 @@ fun MapLibreCanvas(
         if (loadedStyleUri == styleUri) return@LaunchedEffect
         loadedStyleUri = styleUri
         map.setStyle(Style.Builder().fromUri(styleUri)) { style ->
-            ensureTomTomArrowImages(style)
             ensurePoiBadgeImages(style)
             ensureTerrainAnd3dLayers(style, isNightTheme, terrainHillshadeEnabled)
             ensureOverlayLayers(style, isNightTheme)
+            val currentZoom = map.cameraPosition.zoom
+            lastPrismZoom[0] = currentZoom
             updateOverlays(
                 style = style,
                 origin = origin,
@@ -274,6 +281,7 @@ fun MapLibreCanvas(
                 positionSource = positionSource,
                 showPanPois = panPois.isNotEmpty(),
                 showAlternativeRoutes = !isActivelyNavigating,
+                mapZoom = currentZoom,
             )
         }
     }
@@ -306,11 +314,13 @@ fun MapLibreCanvas(
         isActivelyNavigating,
         isCameraFollowing,
     ) {
-        val style = mapLibreMap?.style ?: return@LaunchedEffect
+        val map = mapLibreMap ?: return@LaunchedEffect
+        val style = map.style ?: return@LaunchedEffect
         if (!style.isFullyLoaded) return@LaunchedEffect
-        ensureTomTomArrowImages(style)
         ensurePoiBadgeImages(style)
         ensureOverlayLayers(style, isNightTheme)
+        val currentZoom = map.cameraPosition.zoom
+        lastPrismZoom[0] = currentZoom
         updateOverlays(
             style = style,
             origin = origin,
@@ -331,6 +341,7 @@ fun MapLibreCanvas(
             positionSource = positionSource,
             showPanPois = panPois.isNotEmpty(),
             showAlternativeRoutes = !isActivelyNavigating,
+            mapZoom = currentZoom,
         )
     }
 
@@ -528,6 +539,21 @@ fun MapLibreCanvas(
                         latestOnUserPannedMap()
                     }
                 }
+                map.addOnCameraMoveListener {
+                    val style = map.style ?: return@addOnCameraMoveListener
+                    if (!style.isFullyLoaded) return@addOnCameraMoveListener
+                    val z = map.cameraPosition.zoom
+                    if (kotlin.math.abs(z - lastPrismZoom[0]) >= 0.04) {
+                        lastPrismZoom[0] = z
+                        updateVehiclePrismOverlay(
+                            style = style,
+                            vehiclePosition = latestVehiclePosition,
+                            vehicleBearingDegrees = latestVehicleBearing,
+                            positionSource = latestPositionSource,
+                            zoom = z,
+                        )
+                    }
+                }
                 map.addOnCameraIdleListener {
                     runCatching {
                         val b = map.projection.visibleRegion.latLngBounds
@@ -646,121 +672,6 @@ fun MapLibreCanvas(
             mapView
         },
     )
-}
-
-/**
- * Generates crisp TomTom-style 3D faceted chevron arrow bitmaps (sky-blue GNSS, amber DR, red LOST).
- */
-private fun ensureTomTomArrowImages(style: Style) {
-    if (style.getImage(IMG_ARROW_GNSS) == null) {
-        style.addImage(
-            IMG_ARROW_GNSS,
-            createTomTomChevronBitmap(
-                leftFacetColor = Color.parseColor("#67E8F9"),
-                rightFacetColor = Color.parseColor("#0284C7"),
-                baseFacetColor = Color.parseColor("#0369A1"),
-            ),
-        )
-    }
-    if (style.getImage(IMG_ARROW_DR) == null) {
-        style.addImage(
-            IMG_ARROW_DR,
-            createTomTomChevronBitmap(
-                leftFacetColor = Color.parseColor("#FDE047"),
-                rightFacetColor = Color.parseColor("#D97706"),
-                baseFacetColor = Color.parseColor("#92400E"),
-            ),
-        )
-    }
-    if (style.getImage(IMG_ARROW_LOST) == null) {
-        style.addImage(
-            IMG_ARROW_LOST,
-            createTomTomChevronBitmap(
-                leftFacetColor = Color.parseColor("#FCA5A5"),
-                rightFacetColor = Color.parseColor("#DC2626"),
-                baseFacetColor = Color.parseColor("#7F1D1D"),
-            ),
-        )
-    }
-}
-
-private fun createTomTomChevronBitmap(
-    leftFacetColor: Int,
-    rightFacetColor: Int,
-    baseFacetColor: Int,
-): Bitmap {
-    val size = 160
-    val s = size / 112f
-    val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-    val canvas = AndroidCanvas(bmp)
-    val cx = size / 2f
-
-    // Subtle ground drop shadow
-    val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(105, 0, 0, 0)
-        style = Paint.Style.FILL
-    }
-    val shadowPath = Path().apply {
-        moveTo(cx, 16f * s)
-        lineTo(size - 16f * s, size - 16f * s)
-        lineTo(cx, size - 30f * s)
-        lineTo(16f * s, size - 16f * s)
-        close()
-    }
-    canvas.drawPath(shadowPath, shadowPaint)
-
-    // White crisp outer rim (TomTom signature border)
-    val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE
-        style = Paint.Style.FILL_AND_STROKE
-        strokeWidth = 7f * s
-        strokeJoin = Paint.Join.ROUND
-    }
-    val outerPath = Path().apply {
-        moveTo(cx, 12f * s)
-        lineTo(size - 18f * s, size - 22f * s)
-        lineTo(cx, size - 36f * s)
-        lineTo(18f * s, size - 22f * s)
-        close()
-    }
-    canvas.drawPath(outerPath, borderPaint)
-
-    // Left bright 3D facet
-    val leftPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = leftFacetColor
-        style = Paint.Style.FILL
-    }
-    val leftPath = Path().apply {
-        moveTo(cx, 17f * s)
-        lineTo(cx, size - 40f * s)
-        lineTo(23f * s, size - 26f * s)
-        close()
-    }
-    canvas.drawPath(leftPath, leftPaint)
-
-    // Right shaded 3D facet
-    val rightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = rightFacetColor
-        style = Paint.Style.FILL
-    }
-    val rightPath = Path().apply {
-        moveTo(cx, 17f * s)
-        lineTo(size - 23f * s, size - 26f * s)
-        lineTo(cx, size - 40f * s)
-        close()
-    }
-    canvas.drawPath(rightPath, rightPaint)
-
-    // Underside dark bevel for 3D lift
-    val basePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = baseFacetColor
-        style = Paint.Style.STROKE
-        strokeWidth = 3f * s
-    }
-    canvas.drawLine(23f * s, size - 26f * s, cx, size - 40f * s, basePaint)
-    canvas.drawLine(cx, size - 40f * s, size - 23f * s, size - 26f * s, basePaint)
-
-    return bmp
 }
 
 private fun ensureTerrainAnd3dLayers(
@@ -1290,20 +1201,29 @@ private fun ensureOverlayLayers(style: Style, isNightTheme: Boolean) {
         )
     }
 
-    // TomTom-style 3D directional arrow cursor
-    if (style.getSource(VEHICLE_SOURCE_ID) == null) {
-        style.addSource(GeoJsonSource(VEHICLE_SOURCE_ID))
+    // True 3D extruded TomTom chevron prism cursor + ground drop shadow
+    if (style.getSource(VEHICLE_SHADOW_SOURCE_ID) == null) {
+        style.addSource(GeoJsonSource(VEHICLE_SHADOW_SOURCE_ID))
     }
-    if (style.getLayer(VEHICLE_ARROW_LAYER_ID) == null) {
+    if (style.getLayer(VEHICLE_SHADOW_LAYER_ID) == null) {
         style.addLayer(
-            SymbolLayer(VEHICLE_ARROW_LAYER_ID, VEHICLE_SOURCE_ID).withProperties(
-                PropertyFactory.iconImage(Expression.get("icon")),
-                PropertyFactory.iconRotate(Expression.get("bearing")),
-                PropertyFactory.iconRotationAlignment(Property.ICON_ROTATION_ALIGNMENT_MAP),
-                PropertyFactory.iconPitchAlignment(Property.ICON_PITCH_ALIGNMENT_MAP),
-                PropertyFactory.iconSize(1.05f),
-                PropertyFactory.iconAllowOverlap(true),
-                PropertyFactory.iconIgnorePlacement(true),
+            FillLayer(VEHICLE_SHADOW_LAYER_ID, VEHICLE_SHADOW_SOURCE_ID).withProperties(
+                PropertyFactory.fillColor(Color.BLACK),
+                PropertyFactory.fillOpacity(0.30f),
+            ),
+        )
+    }
+    if (style.getSource(VEHICLE_PRISM_SOURCE_ID) == null) {
+        style.addSource(GeoJsonSource(VEHICLE_PRISM_SOURCE_ID))
+    }
+    if (style.getLayer(VEHICLE_PRISM_LAYER_ID) == null) {
+        style.addLayer(
+            FillExtrusionLayer(VEHICLE_PRISM_LAYER_ID, VEHICLE_PRISM_SOURCE_ID).withProperties(
+                PropertyFactory.fillExtrusionColor(Expression.get("color")),
+                PropertyFactory.fillExtrusionBase(Expression.get("base")),
+                PropertyFactory.fillExtrusionHeight(Expression.get("height")),
+                PropertyFactory.fillExtrusionOpacity(1.0f),
+                PropertyFactory.fillExtrusionVerticalGradient(true),
             ),
         )
     }
@@ -1368,6 +1288,7 @@ private fun updateOverlays(
     positionSource: PositionSource,
     showPanPois: Boolean,
     showAlternativeRoutes: Boolean,
+    mapZoom: Double,
 ) {
     // 1. Alternative routes in distinct secondary colors (visible during route planning/preview)
     val altSource = style.getSourceAs<GeoJsonSource>(ALT_ROUTE_SOURCE_ID)
@@ -1683,19 +1604,43 @@ private fun updateOverlays(
         maneuverHeadSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
     }
 
-    // 7. TomTom 3D directional arrow cursor
-    val arrowIcon = when (positionSource) {
-        PositionSource.GNSS -> IMG_ARROW_GNSS
-        PositionSource.DEAD_RECKONING -> IMG_ARROW_DR
-        PositionSource.LOST -> IMG_ARROW_LOST
+    // 7. True 3D extruded TomTom chevron prism ("hump") cursor
+    updateVehiclePrismOverlay(
+        style = style,
+        vehiclePosition = vehiclePosition,
+        vehicleBearingDegrees = vehicleBearingDegrees,
+        positionSource = positionSource,
+        zoom = mapZoom,
+    )
+}
+
+private fun updateVehiclePrismOverlay(
+    style: Style,
+    vehiclePosition: GeoPoint,
+    vehicleBearingDegrees: Double,
+    positionSource: PositionSource,
+    zoom: Double,
+) {
+    val mesh = VehiclePrismGeometry.buildMesh(
+        center = vehiclePosition,
+        bearingDegrees = vehicleBearingDegrees,
+        zoom = zoom,
+        positionSource = positionSource,
+    )
+    val shadowPts = mesh.shadowRing.map { Point.fromLngLat(it.longitude, it.latitude) }
+    val shadowFeature = Feature.fromGeometry(Polygon.fromLngLats(listOf(shadowPts)))
+    style.getSourceAs<GeoJsonSource>(VEHICLE_SHADOW_SOURCE_ID)?.setGeoJson(shadowFeature)
+
+    val prismFeatures = mesh.slices.map { slice ->
+        val pts = slice.ring.map { Point.fromLngLat(it.longitude, it.latitude) }
+        Feature.fromGeometry(Polygon.fromLngLats(listOf(pts))).apply {
+            addStringProperty("color", slice.colorHex)
+            addNumberProperty("base", slice.baseMeters)
+            addNumberProperty("height", slice.heightMeters)
+        }
     }
-    val vehicleFeature = Feature.fromGeometry(
-        Point.fromLngLat(vehiclePosition.longitude, vehiclePosition.latitude),
-    ).apply {
-        addStringProperty("icon", arrowIcon)
-        addNumberProperty("bearing", vehicleBearingDegrees)
-    }
-    style.getSourceAs<GeoJsonSource>(VEHICLE_SOURCE_ID)?.setGeoJson(vehicleFeature)
+    style.getSourceAs<GeoJsonSource>(VEHICLE_PRISM_SOURCE_ID)
+        ?.setGeoJson(FeatureCollection.fromFeatures(prismFeatures))
 }
 
 private fun formatMapRouteLabel(route: Route): String {
