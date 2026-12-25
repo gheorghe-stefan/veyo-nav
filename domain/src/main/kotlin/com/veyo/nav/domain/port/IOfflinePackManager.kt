@@ -12,6 +12,10 @@ interface IOfflinePackManager {
 
     suspend fun downloadPack(packId: String)
 
+    suspend fun pausePack(packId: String)
+
+    suspend fun resumeAllPaused()
+
     suspend fun deletePack(packId: String)
 
     fun isPointCoveredOffline(point: GeoPoint): Boolean

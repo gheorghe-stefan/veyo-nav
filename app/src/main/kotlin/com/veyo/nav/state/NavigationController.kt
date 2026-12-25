@@ -18,6 +18,7 @@ import com.veyo.nav.domain.model.FerryPreference
 import com.veyo.nav.domain.model.FusedPosition
 import com.veyo.nav.domain.model.GeoPoint
 import com.veyo.nav.domain.model.GuidancePriority
+import com.veyo.nav.domain.model.ManeuverArrowOverlay
 import com.veyo.nav.domain.model.ManeuverType
 import com.veyo.nav.domain.model.MapProviderId
 import com.veyo.nav.domain.model.MapStyleSpec
@@ -75,6 +76,54 @@ enum class NavPanel {
     SETTINGS,
     SEARCH,
     PACKS,
+}
+
+/**
+ * Editable snapshot of all user-configurable settings.
+ * Sub-screens edit a draft copy; nothing is applied or recalculated until the final Settings OK.
+ */
+data class SettingsDraft(
+    val vehicleProfile: VehicleProfile,
+    val routeOptimization: RouteOptimization,
+    val tollHandling: TollHandling,
+    val countryTollOverrides: Map<String, TollHandling>,
+    val panPoiCategories: Set<PoiCategory>,
+    val enabledCorridorTypes: Set<CorridorItemType>,
+    val corridorProximity: CorridorProximityPreset,
+    val corridorLookaheadMeters: Double,
+    val mapTheme: MapThemeMode,
+    val preferredProvider: MapProviderId,
+    val terrainHillshadeEnabled: Boolean,
+    val autoZoomEnabled: Boolean,
+    val voiceGuidanceMode: VoiceGuidanceMode,
+    val tomTomApiKey: String,
+    val mapTilerApiKey: String,
+) {
+    fun changeCountFrom(base: SettingsDraft): Int {
+        var count = 0
+        if (vehicleProfile != base.vehicleProfile) count++
+        if (routeOptimization != base.routeOptimization) count++
+        if (tollHandling != base.tollHandling) count++
+        if (countryTollOverrides != base.countryTollOverrides) count++
+        if (panPoiCategories != base.panPoiCategories) count++
+        if (enabledCorridorTypes != base.enabledCorridorTypes) count++
+        if (corridorProximity != base.corridorProximity) count++
+        if (corridorLookaheadMeters != base.corridorLookaheadMeters) count++
+        if (mapTheme != base.mapTheme) count++
+        if (preferredProvider != base.preferredProvider) count++
+        if (terrainHillshadeEnabled != base.terrainHillshadeEnabled) count++
+        if (autoZoomEnabled != base.autoZoomEnabled) count++
+        if (voiceGuidanceMode != base.voiceGuidanceMode) count++
+        if (tomTomApiKey.trim() != base.tomTomApiKey.trim()) count++
+        if (mapTilerApiKey.trim() != base.mapTilerApiKey.trim()) count++
+        return count
+    }
+
+    fun affectsRouting(base: SettingsDraft): Boolean =
+        vehicleProfile != base.vehicleProfile ||
+            routeOptimization != base.routeOptimization ||
+            tollHandling != base.tollHandling ||
+            countryTollOverrides != base.countryTollOverrides
 }
 
 data class NavigationUiState(
@@ -136,6 +185,7 @@ data class NavigationUiState(
     val routeJurisdictionSummary: RouteJurisdictionSummary? = null,
     val mapTheme: MapThemeMode = MapThemeMode.AUTO,
     val terrainHillshadeEnabled: Boolean = true,
+    val autoZoomEnabled: Boolean = true,
     val preferredProvider: MapProviderId = MapProviderId.MAPTILER,
     val mapTilerApiKey: String = "",
     val tomTomApiKey: String = "",
@@ -162,6 +212,35 @@ data class NavigationUiState(
 ) {
     val isActivelyNavigating: Boolean
         get() = isDemoDriving || (activeRoute != null && isLiveDrivingActive)
+
+    val upcomingManeuverArrow: ManeuverArrowOverlay?
+        get() {
+            val route = activeRoute ?: return null
+            if (!isActivelyNavigating) return null
+            return RouteGeometry.upcomingManeuverArrow(
+                route = route,
+                currentDistanceMeters = demoProgressMeters,
+                maxLookaheadMeters = 650.0,
+            )
+        }
+
+    fun toSettingsDraft(): SettingsDraft = SettingsDraft(
+        vehicleProfile = vehicleProfile,
+        routeOptimization = routeOptimization,
+        tollHandling = tollHandling,
+        countryTollOverrides = countryTollOverrides,
+        panPoiCategories = panPoiCategories,
+        enabledCorridorTypes = enabledCorridorTypes,
+        corridorProximity = corridorProximity,
+        corridorLookaheadMeters = corridorLookaheadMeters,
+        mapTheme = mapTheme,
+        preferredProvider = preferredProvider,
+        terrainHillshadeEnabled = terrainHillshadeEnabled,
+        autoZoomEnabled = autoZoomEnabled,
+        voiceGuidanceMode = voiceGuidanceMode,
+        tomTomApiKey = tomTomApiKey,
+        mapTilerApiKey = mapTilerApiKey,
+    )
 
     val remainingDistanceMeters: Double
         get() = activeRoute?.let { (it.totalDistanceMeters - demoProgressMeters).coerceAtLeast(0.0) } ?: 0.0
@@ -240,8 +319,12 @@ class NavigationController(
     private var detourCountdownJob: Job? = null
     private var trafficJob: Job? = null
     private var viewportTrafficJob: Job? = null
+    private var panPoiJob: Job? = null
     private var lastViewportTrafficCenter: GeoPoint? = null
     private var lastViewportTrafficFetchedAtMs: Long = 0L
+    private var lastPanPoiCenter: GeoPoint? = null
+    private var lastPanPoiZoom: Double = 0.0
+    private var lastPanPoiBounds: BoundingBox? = null
     private var reverseGeocodeJob: Job? = null
 
     init {
@@ -943,7 +1026,15 @@ class NavigationController(
             simulator.setSpeedMultiplier(state.demoSpeedMultiplier)
             simulator.loadRoute(route, 0.0)
             lastPersistedProgressMeters = 0.0
-            onLogEvent("ROUTE_CALC", mapOf("routeId" to route.id, "distM" to route.totalDistanceMeters.toInt()))
+            onLogEvent(
+                "ROUTE_CALC",
+                mapOf(
+                    "routeId" to route.id,
+                    "engine" to if (route.id.startsWith("stub")) "OFFLINE_STUB_FALLBACK" else "VALHALLA_ONLINE",
+                    "distM" to route.totalDistanceMeters.toInt(),
+                    "alternatives" to result.alternatives.size,
+                ),
+            )
 
             val fallbackNotice = if (route.id.startsWith("stub")) {
                 "Offline fallback route (no routing server)"
@@ -1004,17 +1095,48 @@ class NavigationController(
             fetchElevationAndWeather(route, start, destination)
             enrichCrossingDepartures(projected)
             startLiveTrafficObservation(route)
+            refreshPanPois()
+        }
+    }
+
+    fun onMapPoiClicked(name: String, point: GeoPoint) {
+        _uiState.update {
+            it.copy(
+                pendingMapTap = point,
+                pendingMapTapLabel = name,
+                selectedCorridorItem = null,
+                selectedMapIncident = null,
+                previewedSearchPoi = null,
+                statusBanner = null,
+            )
         }
     }
 
     fun onMapViewportIdle(bounds: BoundingBox, zoom: Double) {
+        val centerLat = (bounds.southWest.latitude + bounds.northEast.latitude) * 0.5
+        val centerLon = (bounds.southWest.longitude + bounds.northEast.longitude) * 0.5
+        val center = GeoPoint(centerLat, centerLon)
+
+        // 1. Viewport-aware POI refresh (works at street/city zoom as well as regional zoom!)
+        if (zoom >= 9.0 && _uiState.value.panPoiCategories.isNotEmpty()) {
+            val viewportRadiusM = RouteGeometry.distanceMeters(center, bounds.northEast).coerceIn(800.0, 25_000.0)
+            val prevPoiCenter = lastPanPoiCenter
+            val movedEnough = prevPoiCenter == null ||
+                RouteGeometry.distanceMeters(prevPoiCenter, center) >= (viewportRadiusM * 0.35).coerceAtLeast(350.0)
+            val zoomedEnough = kotlin.math.abs(zoom - lastPanPoiZoom) >= 1.1
+            if (movedEnough || zoomedEnough) {
+                lastPanPoiCenter = center
+                lastPanPoiZoom = zoom
+                lastPanPoiBounds = bounds
+                refreshPanPois(focusCenter = center, viewportBounds = bounds, debounceMs = 550L)
+            }
+        }
+
+        // 2. Live TomTom viewport traffic refresh (throttled to respect quota)
         val provider = trafficProvider ?: return
         if (_uiState.value.tomTomApiKey.isBlank()) return
         if (zoom < 8.0) return
 
-        val centerLat = (bounds.southWest.latitude + bounds.northEast.latitude) * 0.5
-        val centerLon = (bounds.southWest.longitude + bounds.northEast.longitude) * 0.5
-        val center = GeoPoint(centerLat, centerLon)
         val now = System.currentTimeMillis()
         val prevCenter = lastViewportTrafficCenter
         if (prevCenter != null &&
@@ -1035,8 +1157,25 @@ class NavigationController(
         viewportTrafficJob?.cancel()
         viewportTrafficJob = scope.launch {
             delay(750L)
-            val fetched = runCatching { provider.observeInBounds(safeBounds).first() }
-                .getOrElse { emptyList() }
+            val result = runCatching { provider.observeInBounds(safeBounds).first() }
+            val fetched = result.getOrElse { err ->
+                onLogEvent(
+                    "TRAFFIC_UNAVAILABLE",
+                    mapOf(
+                        "source" to "TOMTOM",
+                        "scope" to "VIEWPORT",
+                        "reason" to (err.message ?: "offline_or_timeout"),
+                        "fallback" to "NONE",
+                    ),
+                )
+                emptyList()
+            }
+            if (result.isSuccess) {
+                onLogEvent(
+                    "TRAFFIC_LOADED",
+                    mapOf("source" to "TOMTOM", "scope" to "VIEWPORT", "count" to fetched.size),
+                )
+            }
             lastViewportTrafficCenter = center
             lastViewportTrafficFetchedAtMs = System.currentTimeMillis()
             _uiState.update { it.copy(viewportTrafficIncidents = fetched) }
@@ -1132,6 +1271,10 @@ class NavigationController(
                     northEast = GeoPoint((center.latitude + 0.25).coerceIn(-89.0, 89.0), (center.longitude + 0.35).coerceIn(-179.0, 179.0)),
                 )
                 provider.observeInBounds(bounds).collect { incidents ->
+                    onLogEvent(
+                        "TRAFFIC_LOADED",
+                        mapOf("source" to "TOMTOM", "scope" to "AREA", "count" to incidents.size),
+                    )
                     _uiState.update { cur ->
                         cur.copy(
                             activeTrafficIncidents = incidents,
@@ -1151,19 +1294,57 @@ class NavigationController(
     private fun startLiveTrafficObservation(route: Route) {
         trafficJob?.cancel()
         val provider = trafficProvider ?: return
-        if (_uiState.value.tomTomApiKey.isBlank()) return
+        if (_uiState.value.tomTomApiKey.isBlank()) {
+            onLogEvent(
+                "TRAFFIC_UNAVAILABLE",
+                mapOf(
+                    "source" to "TOMTOM",
+                    "scope" to "ROUTE",
+                    "reason" to "NO_API_KEY",
+                    "fallback" to "LOCAL_CORRIDOR_ONLY",
+                ),
+            )
+            return
+        }
         trafficJob = scope.launch {
             _uiState.update { it.copy(isRefreshingTraffic = true) }
-            provider.observeAlongRoute(route).collect { incidents ->
-                if (_uiState.value.activeRoute?.id != route.id) return@collect
-                val persistentCount = incidents.count { it.isPersistentHazard }
-                val summary = when {
-                    incidents.isEmpty() -> "TomTom Live: Route clear"
-                    persistentCount > 0 -> "TomTom Live: ${incidents.size} incident(s) ($persistentCount hazard/closure)"
-                    else -> "TomTom Live: ${incidents.size} traffic incident(s)"
+            runCatching {
+                provider.observeAlongRoute(route).collect { incidents ->
+                    if (_uiState.value.activeRoute?.id != route.id) return@collect
+                    val persistentCount = incidents.count { it.isPersistentHazard }
+                    onLogEvent(
+                        "TRAFFIC_LOADED",
+                        mapOf(
+                            "source" to "TOMTOM",
+                            "scope" to "ROUTE",
+                            "count" to incidents.size,
+                            "persistentHazards" to persistentCount,
+                        ),
+                    )
+                    val summary = when {
+                        incidents.isEmpty() -> "TomTom Live: Route clear"
+                        persistentCount > 0 -> "TomTom Live: ${incidents.size} incident(s) ($persistentCount hazard/closure)"
+                        else -> "TomTom Live: ${incidents.size} traffic incident(s)"
+                    }
+                    _uiState.update { it.copy(isRefreshingTraffic = false, liveTrafficSummary = summary) }
+                    rebuildCorridorForCurrentState(incidents = incidents)
                 }
-                _uiState.update { it.copy(isRefreshingTraffic = false, liveTrafficSummary = summary) }
-                rebuildCorridorForCurrentState(incidents = incidents)
+            }.onFailure { err ->
+                onLogEvent(
+                    "TRAFFIC_UNAVAILABLE",
+                    mapOf(
+                        "source" to "TOMTOM",
+                        "scope" to "ROUTE",
+                        "reason" to (err.message ?: "network_error"),
+                        "fallback" to "LOCAL_CORRIDOR_ONLY",
+                    ),
+                )
+                _uiState.update {
+                    it.copy(
+                        isRefreshingTraffic = false,
+                        liveTrafficSummary = "TomTom unavailable — using local corridor only",
+                    )
+                }
             }
         }
     }
@@ -1225,7 +1406,13 @@ class NavigationController(
             scope.launch {
                 val profile = runCatching { provider.fetchProfile(route) }.getOrNull()
                 if (profile != null && _uiState.value.activeRoute?.id == route.id) {
+                    onLogEvent(
+                        "ENV_ELEVATION_LOADED",
+                        mapOf("samples" to profile.samples.size, "maxGradePct" to profile.maxGradePercent),
+                    )
                     _uiState.update { it.copy(elevationProfile = profile) }
+                } else {
+                    onLogEvent("ENV_ELEVATION_UNAVAILABLE", mapOf("source" to "VALHALLA_HEIGHT"))
                 }
             }
         }
@@ -1233,6 +1420,14 @@ class NavigationController(
             scope.launch {
                 val originW = runCatching { provider.fetchWeather(origin) }.getOrNull()
                 val destW = dest?.let { d -> runCatching { provider.fetchWeather(d) }.getOrNull() }
+                if (originW != null || destW != null) {
+                    onLogEvent(
+                        "ENV_WEATHER_LOADED",
+                        mapOf("originTempC" to originW?.temperatureCelsius, "destTempC" to destW?.temperatureCelsius),
+                    )
+                } else {
+                    onLogEvent("ENV_WEATHER_UNAVAILABLE", mapOf("source" to "OPEN_METEO"))
+                }
                 _uiState.update {
                     it.copy(
                         originWeather = originW ?: it.originWeather,
@@ -1296,6 +1491,7 @@ class NavigationController(
         fetchElevationAndWeather(route, state.origin, state.destination)
         enrichCrossingDepartures(projected)
         startLiveTrafficObservation(route)
+        refreshPanPois()
     }
 
     /**
@@ -1399,21 +1595,138 @@ class NavigationController(
         persistCurrentState()
     }
 
-    private fun refreshPanPois() {
-        scope.launch {
+    /**
+     * Populates map POIs for the user's selected [NavigationUiState.panPoiCategories] across ALL modes
+     * (free pan, route planning, active navigation):
+     * - Dense viewport-sized search around the visible map area (city-block zoom up to 25 km)
+     * - Circle radius (25 km) around current vehicle / panned position
+     * - Route corridor band (2.5 km lateral) along the active route when planning or navigating
+     */
+    private fun refreshPanPois(
+        focusCenter: GeoPoint? = null,
+        viewportBounds: BoundingBox? = lastPanPoiBounds,
+        debounceMs: Long = 0L,
+    ) {
+        panPoiJob?.cancel()
+        panPoiJob = scope.launch {
+            if (debounceMs > 0L) delay(debounceMs)
             val state = _uiState.value
-            if (state.panPoiCategories.isEmpty()) {
+            val enabledCats = state.panPoiCategories
+            if (enabledCats.isEmpty()) {
                 _uiState.update { it.copy(mapPanPois = emptyList()) }
                 return@launch
             }
-            val center = state.vehiclePosition
-            val bounds = BoundingBox(
-                southWest = GeoPoint((center.latitude - 1.5).coerceIn(-89.0, 89.0), (center.longitude - 2.0).coerceIn(-179.0, 179.0)),
-                northEast = GeoPoint((center.latitude + 1.5).coerceIn(-89.0, 89.0), (center.longitude + 2.0).coerceIn(-179.0, 179.0)),
+
+            val vehiclePos = state.vehiclePosition
+            val queryCenter = focusCenter ?: vehiclePos
+            val route = state.activeRoute
+            val circleRadiusMeters = 25_000.0
+            val corridorLateralMeters = 2_500.0
+
+            val latDelta = circleRadiusMeters / 111_320.0
+            val cosLat = kotlin.math.cos(Math.toRadians(queryCenter.latitude)).coerceAtLeast(0.2)
+            val lonDelta = circleRadiusMeters / (111_320.0 * cosLat)
+            val circleBounds = BoundingBox(
+                southWest = GeoPoint(
+                    (queryCenter.latitude - latDelta).coerceIn(-89.0, 89.0),
+                    (queryCenter.longitude - lonDelta).coerceIn(-179.0, 179.0),
+                ),
+                northEast = GeoPoint(
+                    (queryCenter.latitude + latDelta).coerceIn(-89.0, 89.0),
+                    (queryCenter.longitude + lonDelta).coerceIn(-179.0, 179.0),
+                ),
             )
-            val pois = runCatching { poiRepository.search("", bounds, state.panPoiCategories) }
+
+            // Use the actual visible viewport bounds (clamped to 1..25 km) so zooming into a town
+            // returns dense local POIs (restaurants, parking, fuel) right in view!
+            val activeBounds = if (viewportBounds != null) {
+                val halfLat = ((viewportBounds.northEast.latitude - viewportBounds.southWest.latitude) * 0.55)
+                    .coerceIn(0.01, latDelta)
+                val halfLon = ((viewportBounds.northEast.longitude - viewportBounds.southWest.longitude) * 0.55)
+                    .coerceIn(0.014, lonDelta)
+                val vcLat = (viewportBounds.southWest.latitude + viewportBounds.northEast.latitude) * 0.5
+                val vcLon = (viewportBounds.southWest.longitude + viewportBounds.northEast.longitude) * 0.5
+                BoundingBox(
+                    southWest = GeoPoint((vcLat - halfLat).coerceIn(-89.0, 89.0), (vcLon - halfLon).coerceIn(-179.0, 179.0)),
+                    northEast = GeoPoint((vcLat + halfLat).coerceIn(-89.0, 89.0), (vcLon + halfLon).coerceIn(-179.0, 179.0)),
+                )
+            } else {
+                circleBounds
+            }
+
+            val collected = LinkedHashMap<String, Poi>()
+
+            // 1. Offline + nearby POIs inside the 25 km circle radius around position
+            val broadLocal = runCatching { poiRepository.search("", circleBounds, enabledCats) }
                 .getOrElse { emptyList() }
-            _uiState.update { it.copy(mapPanPois = pois) }
+            broadLocal.forEach { collected[it.id] = it }
+
+            if (state.tomTomApiKey.isNotBlank()) {
+                // Query TomTom categorySearch for EVERY enabled POI category inside the active viewport
+                for (cat in enabledCats) {
+                    val catHits = runCatching { poiRepository.search("", activeBounds, setOf(cat)) }
+                        .getOrElse { emptyList() }
+                    catHits.forEach { collected.putIfAbsent(it.id, it) }
+                }
+            }
+
+            // 2. When a route is active (planning or navigating), also include POIs along the route corridor
+            if (route != null && route.geometry.size >= 2) {
+                state.allCorridorItems.forEach { item ->
+                    val loc = item.location ?: return@forEach
+                    val mappedCat = when (item.type) {
+                        CorridorItemType.FUEL -> PoiCategory.FUEL
+                        CorridorItemType.PARKING -> PoiCategory.PARKING
+                        else -> null
+                    }
+                    if (mappedCat != null && mappedCat in enabledCats) {
+                        collected.putIfAbsent(
+                            "corr-poi-${item.id}",
+                            Poi(
+                                id = "corr-poi-${item.id}",
+                                name = item.label,
+                                category = mappedCat,
+                                centroid = loc,
+                            ),
+                        )
+                    }
+                }
+
+                if (state.tomTomApiKey.isNotBlank() && route.totalDistanceMeters >= 30_000.0) {
+                    val mid = RouteGeometry.sampleAlongRoute(route, route.totalDistanceMeters * 0.5).location
+                    val midBounds = BoundingBox(
+                        southWest = GeoPoint((mid.latitude - 0.18).coerceIn(-89.0, 89.0), (mid.longitude - 0.25).coerceIn(-179.0, 179.0)),
+                        northEast = GeoPoint((mid.latitude + 0.18).coerceIn(-89.0, 89.0), (mid.longitude + 0.25).coerceIn(-179.0, 179.0)),
+                    )
+                    for (cat in enabledCats.take(4)) {
+                        val midHits = runCatching { poiRepository.search("", midBounds, setOf(cat)) }
+                            .getOrElse { emptyList() }
+                        midHits.forEach { collected.putIfAbsent(it.id, it) }
+                    }
+                }
+            }
+
+            // 3. Filter strictly to circle radius around position/viewport OR along active route corridor
+            val filtered = collected.values.filter { poi ->
+                if (poi.category !in enabledCats) return@filter false
+                val pt = poi.accessPoints.firstOrNull()?.location ?: poi.centroid
+                val inPosCircle = RouteGeometry.distanceMeters(vehiclePos, pt) <= circleRadiusMeters ||
+                    RouteGeometry.distanceMeters(queryCenter, pt) <= circleRadiusMeters
+                val onCorridor = route != null &&
+                    route.geometry.size >= 2 &&
+                    RouteGeometry.projectOntoRoute(route, pt).crossTrackMeters <= corridorLateralMeters
+                inPosCircle || onCorridor
+            }
+
+            onLogEvent(
+                "POIS_LOADED",
+                mapOf(
+                    "count" to filtered.size,
+                    "source" to if (state.tomTomApiKey.isNotBlank()) "TOMTOM+LOCAL" else "LOCAL_ONLY",
+                    "categories" to enabledCats.joinToString(",") { it.name },
+                ),
+            )
+            _uiState.update { it.copy(mapPanPois = filtered) }
         }
     }
 
@@ -1458,10 +1771,22 @@ class NavigationController(
     }
 
     fun downloadRegionPack(packId: String) {
+        onLogEvent("PACK_DOWNLOAD_START", mapOf("packId" to packId))
         scope.launch { offlinePackManager.downloadPack(packId) }
     }
 
+    fun pauseRegionPack(packId: String) {
+        onLogEvent("PACK_PAUSED", mapOf("packId" to packId))
+        scope.launch { offlinePackManager.pausePack(packId) }
+    }
+
+    fun resumeAllPausedPacks() {
+        onLogEvent("PACK_RESUME_ALL", emptyMap())
+        scope.launch { offlinePackManager.resumeAllPaused() }
+    }
+
     fun deleteRegionPack(packId: String) {
+        onLogEvent("PACK_DELETED", mapOf("packId" to packId))
         scope.launch { offlinePackManager.deletePack(packId) }
     }
 
@@ -1705,6 +2030,125 @@ class NavigationController(
         }
     }
 
+    /**
+     * Atomically applies all changes confirmed on the final Settings OK button.
+     * Triggers at most one persistence write, one POI/corridor refresh, and one route recalculation.
+     */
+    fun applySettingsDraft(draft: SettingsDraft) {
+        val before = _uiState.value
+        val baseDraft = before.toSettingsDraft()
+        val trimmedTomTom = draft.tomTomApiKey.trim()
+        val trimmedMapTiler = draft.mapTilerApiKey.trim()
+        val normalized = draft.copy(
+            tomTomApiKey = trimmedTomTom,
+            mapTilerApiKey = trimmedMapTiler,
+        )
+
+        val routingChanged = normalized.affectsRouting(baseDraft)
+        val styleChanged = normalized.mapTheme != before.mapTheme ||
+            normalized.preferredProvider != before.preferredProvider ||
+            trimmedMapTiler != before.mapTilerApiKey
+        val poisChanged = normalized.panPoiCategories != before.panPoiCategories ||
+            trimmedTomTom != before.tomTomApiKey
+        val corridorChanged = normalized.corridorProximity != before.corridorProximity ||
+            normalized.corridorLookaheadMeters != before.corridorLookaheadMeters ||
+            normalized.enabledCorridorTypes != before.enabledCorridorTypes ||
+            normalized.panPoiCategories != before.panPoiCategories
+        val tomTomKeyChanged = trimmedTomTom != before.tomTomApiKey
+
+        val nextChain = if (styleChanged) {
+            resolveChain(normalized.mapTheme, normalized.preferredProvider, trimmedMapTiler)
+        } else {
+            null
+        }
+
+        val banner = when {
+            tomTomKeyChanged && trimmedTomTom.isNotBlank() -> "Settings applied • TomTom Live active"
+            tomTomKeyChanged -> "Settings applied • TomTom key cleared"
+            routingChanged && before.destination != null -> "Settings applied — recalculating route..."
+            normalized.changeCountFrom(baseDraft) > 0 -> "Settings applied"
+            else -> before.statusBanner
+        }
+
+        _uiState.update { state ->
+            state.copy(
+                vehicleProfile = normalized.vehicleProfile,
+                routeOptimization = normalized.routeOptimization,
+                tollHandling = normalized.tollHandling,
+                countryTollOverrides = normalized.countryTollOverrides,
+                panPoiCategories = normalized.panPoiCategories,
+                enabledCorridorTypes = normalized.enabledCorridorTypes,
+                corridorProximity = normalized.corridorProximity,
+                corridorLookaheadMeters = normalized.corridorLookaheadMeters,
+                mapTheme = normalized.mapTheme,
+                preferredProvider = normalized.preferredProvider,
+                terrainHillshadeEnabled = normalized.terrainHillshadeEnabled,
+                autoZoomEnabled = normalized.autoZoomEnabled,
+                voiceGuidanceMode = normalized.voiceGuidanceMode,
+                tomTomApiKey = trimmedTomTom,
+                mapTilerApiKey = trimmedMapTiler,
+                activeStyle = nextChain?.first() ?: state.activeStyle,
+                styleFallbackIndex = if (nextChain != null) 0 else state.styleFallbackIndex,
+                hasPendingRouteSettings = false,
+                activePanel = NavPanel.NONE,
+                statusBanner = banner,
+            )
+        }
+
+        persistCurrentState()
+
+        if (corridorChanged && !routingChanged) {
+            rebuildCorridorForCurrentState()
+        }
+
+        if (poisChanged) {
+            refreshPanPois()
+        }
+
+        if (tomTomKeyChanged) {
+            lastViewportTrafficCenter = null
+            lastViewportTrafficFetchedAtMs = 0L
+            if (trimmedTomTom.isNotBlank()) {
+                val route = _uiState.value.activeRoute
+                if (route != null) {
+                    startLiveTrafficObservation(route)
+                } else {
+                    refreshLiveTraffic()
+                }
+                val c = _uiState.value.vehiclePosition
+                onMapViewportIdle(
+                    bounds = BoundingBox(
+                        southWest = GeoPoint((c.latitude - 0.25).coerceIn(-89.0, 89.0), (c.longitude - 0.35).coerceIn(-179.0, 179.0)),
+                        northEast = GeoPoint((c.latitude + 0.25).coerceIn(-89.0, 89.0), (c.longitude + 0.35).coerceIn(-179.0, 179.0)),
+                    ),
+                    zoom = 12.0,
+                )
+            } else {
+                trafficJob?.cancel()
+                viewportTrafficJob?.cancel()
+                _uiState.update {
+                    it.copy(
+                        viewportTrafficIncidents = emptyList(),
+                        selectedMapIncident = null,
+                        liveTrafficSummary = null,
+                        isRefreshingTraffic = false,
+                    )
+                }
+            }
+        }
+
+        val dest = before.destination
+        if (routingChanged && dest != null) {
+            calculateRouteTo(
+                destination = dest,
+                intermediateWaypoints = before.intermediateWaypoints,
+                label = before.destinationLabel,
+                autoStartDemo = before.isDemoDriving,
+                autoStartLiveNavi = before.isLiveDrivingActive,
+            )
+        }
+    }
+
     fun scrollCorridorBy(deltaMeters: Double) {
         _uiState.update { state ->
             val routeLen = state.activeRoute?.totalDistanceMeters ?: return@update state
@@ -1894,6 +2338,7 @@ class NavigationController(
             } else {
                 refreshLiveTraffic()
             }
+            refreshPanPois()
             val c = _uiState.value.vehiclePosition
             onMapViewportIdle(
                 bounds = BoundingBox(
@@ -1922,12 +2367,31 @@ class NavigationController(
         val nextIndex = state.styleFallbackIndex + 1
         if (nextIndex < chain.size) {
             val fallback = chain[nextIndex]
+            onLogEvent(
+                "MAP_STYLE_FAILED",
+                mapOf(
+                    "failedStyle" to state.activeStyle.displayName,
+                    "fallbackStyle" to fallback.displayName,
+                    "fallbackIndex" to nextIndex,
+                ),
+            )
             _uiState.update {
                 it.copy(
                     activeStyle = fallback,
                     styleFallbackIndex = nextIndex,
                     statusBanner = "Switched to fallback: ${fallback.displayName}",
                 )
+            }
+        } else {
+            onLogEvent(
+                "MAP_DATA_UNAVAILABLE",
+                mapOf(
+                    "failedStyle" to state.activeStyle.displayName,
+                    "fallback" to "NONE_EXHAUSTED",
+                ),
+            )
+            _uiState.update {
+                it.copy(statusBanner = "Map tiles unavailable (offline / no cached pack)")
             }
         }
     }
@@ -2124,6 +2588,7 @@ class NavigationController(
         detourCountdownJob?.cancel()
         trafficJob?.cancel()
         viewportTrafficJob?.cancel()
+        panPoiJob?.cancel()
         reverseGeocodeJob?.cancel()
         simulator.stop()
         persistCurrentState()

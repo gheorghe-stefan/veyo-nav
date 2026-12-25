@@ -3,6 +3,8 @@ package com.veyo.nav.data.environment
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.veyo.nav.data.network.NetworkTrafficCategory
+import com.veyo.nav.data.network.NetworkTrafficTracker
 import com.veyo.nav.domain.model.CorridorItemType
 import com.veyo.nav.domain.model.GeoPoint
 import com.veyo.nav.domain.model.Route
@@ -86,9 +88,19 @@ class ValhallaElevationProvider(
                     setRequestProperty("User-Agent", "VeyoNav/0.0.6")
                 }
                 try {
+                    val reqBytes = payload.toByteArray(Charsets.UTF_8).size.toLong()
                     OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(payload) }
-                    if (conn.responseCode !in 200..299) return@runCatching null
+                    if (conn.responseCode !in 200..299) {
+                        NetworkTrafficTracker.recordHttpExchange(NetworkTrafficCategory.OTHER, endpointUrl, reqBytes)
+                        return@runCatching null
+                    }
                     val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    NetworkTrafficTracker.recordHttpExchange(
+                        category = NetworkTrafficCategory.OTHER,
+                        urlString = endpointUrl,
+                        requestBodyBytes = reqBytes,
+                        responseBodyBytes = body.toByteArray(Charsets.UTF_8).size.toLong(),
+                    )
                     val heights = JsonParser.parseString(body).asJsonObject.getAsJsonArray("height")
                         ?: return@runCatching null
                     val altitudes = (0 until heights.size()).map { i ->
@@ -126,8 +138,16 @@ class OpenMeteoWeatherProvider : IWeatherProvider {
                     setRequestProperty("User-Agent", "VeyoNav/0.0.6")
                 }
                 try {
-                    if (conn.responseCode !in 200..299) return@runCatching null
+                    if (conn.responseCode !in 200..299) {
+                        NetworkTrafficTracker.recordHttpExchange(NetworkTrafficCategory.OTHER, url.toString())
+                        return@runCatching null
+                    }
                     val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    NetworkTrafficTracker.recordHttpExchange(
+                        category = NetworkTrafficCategory.OTHER,
+                        urlString = url.toString(),
+                        responseBodyBytes = body.toByteArray(Charsets.UTF_8).size.toLong(),
+                    )
                     parseResponse(body)
                 } finally {
                     conn.disconnect()
@@ -198,8 +218,16 @@ class SwissOpenDataCrossingScheduleProvider : ICrossingScheduleProvider {
                 setRequestProperty("User-Agent", "VeyoNav/0.0.6")
             }
             try {
-                if (conn.responseCode !in 200..299) return@runCatching null
+                if (conn.responseCode !in 200..299) {
+                    NetworkTrafficTracker.recordHttpExchange(NetworkTrafficCategory.OTHER, url.toString())
+                    return@runCatching null
+                }
                 val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                NetworkTrafficTracker.recordHttpExchange(
+                    category = NetworkTrafficCategory.OTHER,
+                    urlString = url.toString(),
+                    responseBodyBytes = body.toByteArray(Charsets.UTF_8).size.toLong(),
+                )
                 parseStationboard(body, type, toTerminal)
             } finally {
                 conn.disconnect()

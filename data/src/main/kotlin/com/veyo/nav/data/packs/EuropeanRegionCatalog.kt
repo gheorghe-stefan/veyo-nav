@@ -12,10 +12,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
 /**
- * Curated European touring regions for M2 regional offline pack downloads.
+ * Curated whole-Europe touring regions grouped geographically for offline map downloads.
+ * Preserves existing pack IDs (`rhine-valley-home`, `dach-core`, `northern-italy`,
+ * `nordics-south`, `balkans-corridor`) so previously downloaded packs stay matched.
  */
 object EuropeanRegionCatalog {
     val defaultPacks: List<RegionPack> = listOf(
+        // ── DACH & Alpine Core ──
         RegionPack(
             id = "rhine-valley-home",
             name = "Rhine Valley & Vorarlberg (Home)",
@@ -28,10 +31,11 @@ object EuropeanRegionCatalog {
             estimatedSizeMb = 18L,
             minZoom = 6.0,
             maxZoom = 13.0,
+            group = "DACH",
         ),
         RegionPack(
             id = "dach-core",
-            name = "DACH — CH, AT & Southern DE",
+            name = "Switzerland, Austria & Southern Germany",
             subtitle = "Alps, Gotthard, Zurich, Munich, Innsbruck",
             countryCodes = listOf("CH", "AT", "DE"),
             bounds = BoundingBox(
@@ -41,11 +45,116 @@ object EuropeanRegionCatalog {
             estimatedSizeMb = 420L,
             minZoom = 4.0,
             maxZoom = 12.0,
+            group = "DACH",
         ),
+        RegionPack(
+            id = "germany-north-central",
+            name = "Germany — Central & North",
+            subtitle = "Frankfurt, Berlin, Hamburg, Cologne, Baltic Coast",
+            countryCodes = listOf("DE"),
+            bounds = BoundingBox(
+                southWest = GeoPoint(48.80, 5.85),
+                northEast = GeoPoint(55.10, 15.10),
+            ),
+            estimatedSizeMb = 460L,
+            minZoom = 4.0,
+            maxZoom = 12.0,
+            group = "DACH",
+        ),
+
+        // ── Western Europe & British Isles ──
+        RegionPack(
+            id = "france-north-west",
+            name = "France — North, Paris & Atlantic",
+            subtitle = "Paris, Normandy, Brittany, Loire, Alsace",
+            countryCodes = listOf("FR"),
+            bounds = BoundingBox(
+                southWest = GeoPoint(46.20, -5.20),
+                northEast = GeoPoint(51.15, 8.30),
+            ),
+            estimatedSizeMb = 440L,
+            minZoom = 4.0,
+            maxZoom = 12.0,
+            group = "West",
+        ),
+        RegionPack(
+            id = "france-south-alps",
+            name = "France — South, Provence & Pyrenees",
+            subtitle = "Lyon, Marseille, Côte d'Azur, Chamonix, Corsica",
+            countryCodes = listOf("FR", "MC", "AD"),
+            bounds = BoundingBox(
+                southWest = GeoPoint(41.30, -1.90),
+                northEast = GeoPoint(46.50, 9.60),
+            ),
+            estimatedSizeMb = 390L,
+            minZoom = 4.0,
+            maxZoom = 12.0,
+            group = "West",
+        ),
+        RegionPack(
+            id = "benelux",
+            name = "Benelux (Netherlands, Belgium, Luxembourg)",
+            subtitle = "Amsterdam, Rotterdam, Brussels, Antwerp, Ardennes",
+            countryCodes = listOf("NL", "BE", "LU"),
+            bounds = BoundingBox(
+                southWest = GeoPoint(49.40, 2.50),
+                northEast = GeoPoint(53.60, 7.25),
+            ),
+            estimatedSizeMb = 220L,
+            minZoom = 4.0,
+            maxZoom = 12.0,
+            group = "West",
+        ),
+        RegionPack(
+            id = "uk-ireland",
+            name = "UK & Ireland",
+            subtitle = "London, Scotland NC500, Wales, Dublin, Wild Atlantic",
+            countryCodes = listOf("GB", "IE"),
+            bounds = BoundingBox(
+                southWest = GeoPoint(49.85, -10.60),
+                northEast = GeoPoint(58.90, 1.85),
+            ),
+            estimatedSizeMb = 480L,
+            minZoom = 4.0,
+            maxZoom = 11.0,
+            group = "West",
+        ),
+
+        // ── Iberia (Spain & Portugal) ──
+        RegionPack(
+            id = "iberia-spain-north-east",
+            name = "Spain — North, Catalonia & Madrid",
+            subtitle = "Barcelona, Basque Country, Pyrenees, Madrid, Valencia",
+            countryCodes = listOf("ES", "AD"),
+            bounds = BoundingBox(
+                southWest = GeoPoint(39.20, -9.35),
+                northEast = GeoPoint(43.85, 3.40),
+            ),
+            estimatedSizeMb = 410L,
+            minZoom = 4.0,
+            maxZoom = 12.0,
+            group = "Iberia",
+        ),
+        RegionPack(
+            id = "iberia-south-portugal",
+            name = "Portugal & Southern Spain",
+            subtitle = "Lisbon, Porto, Algarve, Seville, Andalusia",
+            countryCodes = listOf("PT", "ES"),
+            bounds = BoundingBox(
+                southWest = GeoPoint(35.95, -9.60),
+                northEast = GeoPoint(42.20, -0.50),
+            ),
+            estimatedSizeMb = 390L,
+            minZoom = 4.0,
+            maxZoom = 12.0,
+            group = "Iberia",
+        ),
+
+        // ── Italy ──
         RegionPack(
             id = "northern-italy",
             name = "Northern Italy & Dolomites",
-            subtitle = "Milan, Lake Garda, Bolzano, Brenner corridor",
+            subtitle = "Milan, Lake Garda, Venice, Bolzano, Brenner corridor",
             countryCodes = listOf("IT"),
             bounds = BoundingBox(
                 southWest = GeoPoint(44.20, 7.50),
@@ -54,24 +163,42 @@ object EuropeanRegionCatalog {
             estimatedSizeMb = 310L,
             minZoom = 4.0,
             maxZoom = 12.0,
+            group = "Italy",
         ),
         RegionPack(
-            id = "nordics-south",
-            name = "Southern Norway & Sweden",
-            subtitle = "Oslo, Bergen, fjords & ferry corridors",
-            countryCodes = listOf("NO", "SE"),
+            id = "central-south-italy",
+            name = "Central & Southern Italy + Islands",
+            subtitle = "Tuscany, Florence, Rome, Amalfi, Puglia, Sicily, Sardinia",
+            countryCodes = listOf("IT"),
             bounds = BoundingBox(
-                southWest = GeoPoint(57.50, 4.80),
-                northEast = GeoPoint(63.50, 18.50),
+                southWest = GeoPoint(36.60, 8.10),
+                northEast = GeoPoint(44.45, 18.60),
             ),
-            estimatedSizeMb = 380L,
+            estimatedSizeMb = 430L,
             minZoom = 4.0,
             maxZoom = 11.0,
+            group = "Italy",
+        ),
+
+        // ── Adriatic, Balkans & Greece ──
+        RegionPack(
+            id = "croatia-slovenia",
+            name = "Slovenia & Croatia (Adriatic Coast)",
+            subtitle = "Ljubljana, Istria, Plitvice, Split, Dubrovnik",
+            countryCodes = listOf("SI", "HR", "BA"),
+            bounds = BoundingBox(
+                southWest = GeoPoint(42.30, 13.30),
+                northEast = GeoPoint(46.90, 19.50),
+            ),
+            estimatedSizeMb = 280L,
+            minZoom = 4.0,
+            maxZoom = 12.0,
+            group = "Balkans & GR",
         ),
         RegionPack(
             id = "balkans-corridor",
-            name = "Romania & Transit Corridor",
-            subtitle = "Vienna, Budapest, Timisoara, Transylvania",
+            name = "Hungary & Romania Transit Corridor",
+            subtitle = "Vienna, Budapest, Timisoara, Transylvania, Carpathians",
             countryCodes = listOf("AT", "HU", "RO"),
             bounds = BoundingBox(
                 southWest = GeoPoint(43.60, 16.00),
@@ -80,6 +207,109 @@ object EuropeanRegionCatalog {
             estimatedSizeMb = 350L,
             minZoom = 4.0,
             maxZoom = 11.0,
+            group = "Balkans & GR",
+        ),
+        RegionPack(
+            id = "western-balkans-bulgaria",
+            name = "Western Balkans & Bulgaria",
+            subtitle = "Belgrade, Kotor, Albanian Riviera, Sofia, Black Sea",
+            countryCodes = listOf("RS", "ME", "AL", "MK", "BG"),
+            bounds = BoundingBox(
+                southWest = GeoPoint(40.00, 17.50),
+                northEast = GeoPoint(46.20, 28.65),
+            ),
+            estimatedSizeMb = 320L,
+            minZoom = 4.0,
+            maxZoom = 11.0,
+            group = "Balkans & GR",
+        ),
+        RegionPack(
+            id = "greece-aegean",
+            name = "Greece & Peloponnese",
+            subtitle = "Thessaloniki, Meteora, Athens, Peloponnese, Crete",
+            countryCodes = listOf("GR"),
+            bounds = BoundingBox(
+                southWest = GeoPoint(34.80, 19.30),
+                northEast = GeoPoint(41.80, 28.30),
+            ),
+            estimatedSizeMb = 340L,
+            minZoom = 4.0,
+            maxZoom = 11.0,
+            group = "Balkans & GR",
+        ),
+
+        // ── Central & Eastern Europe ──
+        RegionPack(
+            id = "poland-cz-sk",
+            name = "Poland, Czechia & Slovakia",
+            subtitle = "Prague, Kraków, Warsaw, Gdańsk, High Tatras",
+            countryCodes = listOf("PL", "CZ", "SK"),
+            bounds = BoundingBox(
+                southWest = GeoPoint(47.70, 12.05),
+                northEast = GeoPoint(54.90, 24.20),
+            ),
+            estimatedSizeMb = 440L,
+            minZoom = 4.0,
+            maxZoom = 11.0,
+            group = "Central & East",
+        ),
+        RegionPack(
+            id = "baltics",
+            name = "Baltic States (Lithuania, Latvia, Estonia)",
+            subtitle = "Vilnius, Riga, Tallinn, Curonian Spit",
+            countryCodes = listOf("LT", "LV", "EE"),
+            bounds = BoundingBox(
+                southWest = GeoPoint(53.85, 20.90),
+                northEast = GeoPoint(59.70, 28.25),
+            ),
+            estimatedSizeMb = 190L,
+            minZoom = 4.0,
+            maxZoom = 12.0,
+            group = "Central & East",
+        ),
+
+        // ── Scandinavia & Nordics ──
+        RegionPack(
+            id = "denmark-south-sweden",
+            name = "Denmark & Southern Sweden",
+            subtitle = "Copenhagen, Jutland, Malmö, Gothenburg, Øresund",
+            countryCodes = listOf("DK", "SE"),
+            bounds = BoundingBox(
+                southWest = GeoPoint(54.50, 8.00),
+                northEast = GeoPoint(58.20, 16.80),
+            ),
+            estimatedSizeMb = 210L,
+            minZoom = 4.0,
+            maxZoom = 12.0,
+            group = "Scandinavia",
+        ),
+        RegionPack(
+            id = "nordics-south",
+            name = "Southern Norway & Central Sweden",
+            subtitle = "Oslo, Bergen, Western Fjords, Stockholm",
+            countryCodes = listOf("NO", "SE"),
+            bounds = BoundingBox(
+                southWest = GeoPoint(57.50, 4.80),
+                northEast = GeoPoint(63.50, 18.50),
+            ),
+            estimatedSizeMb = 380L,
+            minZoom = 4.0,
+            maxZoom = 11.0,
+            group = "Scandinavia",
+        ),
+        RegionPack(
+            id = "nordics-north-finland",
+            name = "Northern Scandinavia, Lofoten & Finland",
+            subtitle = "Trondheim, Lofoten, Tromsø, Nordkapp, Lapland, Helsinki",
+            countryCodes = listOf("NO", "SE", "FI"),
+            bounds = BoundingBox(
+                southWest = GeoPoint(59.80, 10.50),
+                northEast = GeoPoint(71.20, 31.60),
+            ),
+            estimatedSizeMb = 420L,
+            minZoom = 4.0,
+            maxZoom = 10.0,
+            group = "Scandinavia",
         ),
     )
 }
@@ -111,6 +341,26 @@ class InMemoryOfflinePackManager(
                 }
             }
         }
+    }
+
+    override suspend fun pausePack(packId: String) {
+        _packs.update { list ->
+            list.map { status ->
+                val cur = status.state
+                if (status.pack.id == packId && cur is PackDownloadState.Downloading) {
+                    status.copy(state = PackDownloadState.Paused(cur.progressPercent))
+                } else {
+                    status
+                }
+            }
+        }
+    }
+
+    override suspend fun resumeAllPaused() {
+        val pausedIds = _packs.value
+            .filter { it.state is PackDownloadState.Paused || it.state is PackDownloadState.Failed }
+            .map { it.pack.id }
+        pausedIds.forEach { downloadPack(it) }
     }
 
     override suspend fun deletePack(packId: String) {

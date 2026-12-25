@@ -26,6 +26,18 @@ data class RouteProjection(
 )
 
 /**
+ * Road-hugging turn-by-turn arrow geometry rendered directly on top of the active route at the
+ * upcoming maneuver junction (crisp white curved path + directional arrowhead tip).
+ */
+data class ManeuverArrowOverlay(
+    val points: List<GeoPoint>,
+    val tipLocation: GeoPoint,
+    val tipBearingDegrees: Double,
+    val maneuver: ManeuverType,
+    val distanceAheadMeters: Double,
+)
+
+/**
  * Pure geodesic utilities for paved-road route polylines (WGS84 spherical approximation).
  */
 object RouteGeometry {
@@ -308,5 +320,50 @@ object RouteGeometry {
             )
         }
         return boxes
+    }
+
+    /**
+     * Builds a road-hugging white maneuver arrow overlay for the next upcoming important instruction
+     * within [maxLookaheadMeters] of [currentDistanceMeters].
+     */
+    fun upcomingManeuverArrow(
+        route: Route,
+        currentDistanceMeters: Double,
+        maxLookaheadMeters: Double = 650.0,
+    ): ManeuverArrowOverlay? {
+        if (route.geometry.size < 2 || route.steps.isEmpty()) return null
+        val totalLen = polylineLengthMeters(route.geometry)
+        if (totalLen < 25.0) return null
+
+        val nextStep = route.steps.firstOrNull { step ->
+            NavigationCameraPolicy.isImportantManeuver(step.maneuver) &&
+                step.distanceFromStartMeters >= (currentDistanceMeters - 12.0) &&
+                step.distanceFromStartMeters <= (currentDistanceMeters + maxLookaheadMeters)
+        } ?: return null
+
+        val isHighwayFork = nextStep.maneuver == ManeuverType.SLIGHT_LEFT ||
+            nextStep.maneuver == ManeuverType.SLIGHT_RIGHT ||
+            nextStep.maneuver == ManeuverType.KEEP_LEFT ||
+            nextStep.maneuver == ManeuverType.KEEP_RIGHT ||
+            nextStep.maneuver == ManeuverType.MERGE
+        val leadIn = if (isHighwayFork) 40.0 else 26.0
+        val leadOut = if (nextStep.maneuver == ManeuverType.ARRIVE) 0.0 else if (isHighwayFork) 42.0 else 28.0
+
+        val startD = (nextStep.distanceFromStartMeters - leadIn).coerceAtLeast(0.0)
+        val endD = (nextStep.distanceFromStartMeters + leadOut).coerceAtMost(totalLen)
+        val span = (endD - startD).coerceAtLeast(10.0)
+        val sliced = slicePolyline(route, startD, span)
+        if (sliced.size < 2) return null
+
+        val tip = sliced.last()
+        val prev = sliced[sliced.lastIndex - 1]
+        val tipBearing = bearingDegrees(prev, tip)
+        return ManeuverArrowOverlay(
+            points = sliced,
+            tipLocation = tip,
+            tipBearingDegrees = tipBearing,
+            maneuver = nextStep.maneuver,
+            distanceAheadMeters = (nextStep.distanceFromStartMeters - currentDistanceMeters).coerceAtLeast(0.0),
+        )
     }
 }

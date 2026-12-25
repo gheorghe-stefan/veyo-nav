@@ -1,6 +1,8 @@
 package com.veyo.nav.data.traffic
 
 import com.google.gson.JsonParser
+import com.veyo.nav.data.network.NetworkTrafficCategory
+import com.veyo.nav.data.network.NetworkTrafficTracker
 import com.veyo.nav.domain.model.BoundingBox
 import com.veyo.nav.domain.model.GeoPoint
 import com.veyo.nav.domain.model.Route
@@ -113,8 +115,16 @@ class TomTomTrafficProvider(
                 setRequestProperty("User-Agent", "VeyoNav/0.0.6")
             }
             try {
-                if (conn.responseCode !in 200..299) return@runCatching emptyList()
+                if (conn.responseCode !in 200..299) {
+                    NetworkTrafficTracker.recordHttpExchange(NetworkTrafficCategory.TRAFFIC, url.toString())
+                    return@runCatching emptyList()
+                }
                 val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                NetworkTrafficTracker.recordHttpExchange(
+                    category = NetworkTrafficCategory.TRAFFIC,
+                    urlString = url.toString(),
+                    responseBodyBytes = body.toByteArray(Charsets.UTF_8).size.toLong(),
+                )
                 parseIncidentsResponse(body)
             } finally {
                 conn.disconnect()

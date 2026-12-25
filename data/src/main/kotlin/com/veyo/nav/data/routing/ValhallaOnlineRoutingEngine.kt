@@ -3,6 +3,8 @@ package com.veyo.nav.data.routing
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.veyo.nav.data.network.NetworkTrafficCategory
+import com.veyo.nav.data.network.NetworkTrafficTracker
 import com.veyo.nav.domain.model.CorridorItemType
 import com.veyo.nav.domain.model.CorridorTimelineItem
 import com.veyo.nav.domain.model.GeoPoint
@@ -612,6 +614,7 @@ class ValhallaOnlineRoutingEngine(
         }
 
         return try {
+            val reqBytes = payload.toByteArray(Charsets.UTF_8).size.toLong()
             OutputStreamWriter(connection.outputStream, Charsets.UTF_8).use { writer ->
                 writer.write(payload)
                 writer.flush()
@@ -619,9 +622,22 @@ class ValhallaOnlineRoutingEngine(
             val code = connection.responseCode
             if (code !in 200..299) {
                 val err = connection.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                NetworkTrafficTracker.recordHttpExchange(
+                    category = NetworkTrafficCategory.OTHER,
+                    urlString = url,
+                    requestBodyBytes = reqBytes,
+                    responseBodyBytes = err.toByteArray(Charsets.UTF_8).size.toLong(),
+                )
                 throw IllegalStateException("Valhalla HTTP $code: ${err.take(200)}")
             }
-            connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val body = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            NetworkTrafficTracker.recordHttpExchange(
+                category = NetworkTrafficCategory.OTHER,
+                urlString = url,
+                requestBodyBytes = reqBytes,
+                responseBodyBytes = body.toByteArray(Charsets.UTF_8).size.toLong(),
+            )
+            body
         } finally {
             connection.disconnect()
         }

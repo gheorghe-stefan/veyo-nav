@@ -1,6 +1,8 @@
 package com.veyo.nav.data.poi
 
 import com.google.gson.JsonParser
+import com.veyo.nav.data.network.NetworkTrafficCategory
+import com.veyo.nav.data.network.NetworkTrafficTracker
 import com.veyo.nav.domain.model.AccessPoint
 import com.veyo.nav.domain.model.AccessPointType
 import com.veyo.nav.domain.model.BoundingBox
@@ -42,8 +44,16 @@ class TomTomReverseGeocoder(
                 setRequestProperty("User-Agent", "VeyoNav/0.0.6")
             }
             try {
-                if (conn.responseCode !in 200..299) return@runCatching null
+                if (conn.responseCode !in 200..299) {
+                    NetworkTrafficTracker.recordHttpExchange(NetworkTrafficCategory.OTHER, url.toString())
+                    return@runCatching null
+                }
                 val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                NetworkTrafficTracker.recordHttpExchange(
+                    category = NetworkTrafficCategory.OTHER,
+                    urlString = url.toString(),
+                    responseBodyBytes = body.toByteArray(Charsets.UTF_8).size.toLong(),
+                )
                 parseReverseGeocode(body)
             } finally {
                 conn.disconnect()
@@ -164,7 +174,7 @@ class TomTomSearchPoiRepository(
                 GeoPoint(centerLat, centerLon),
                 bounds.northEast,
             )
-            ).toInt().coerceIn(2_000, 100_000)
+            ).toInt().coerceIn(800, 50_000)
 
         val categoryQuery = when (category) {
             PoiCategory.FUEL -> "petrol station"
@@ -180,7 +190,7 @@ class TomTomSearchPoiRepository(
         val url = URL(
             String.format(
                 Locale.US,
-                "https://api.tomtom.com/search/2/categorySearch/%s.json?key=%s&lat=%.5f&lon=%.5f&radius=%d&limit=15&language=en-GB",
+                "https://api.tomtom.com/search/2/categorySearch/%s.json?key=%s&lat=%.5f&lon=%.5f&radius=%d&limit=40&language=en-GB",
                 encodedCat,
                 encodedKey,
                 centerLat,
@@ -198,8 +208,16 @@ class TomTomSearchPoiRepository(
                 setRequestProperty("User-Agent", "VeyoNav/0.0.6")
             }
             try {
-                if (conn.responseCode !in 200..299) return@runCatching emptyList()
+                if (conn.responseCode !in 200..299) {
+                    NetworkTrafficTracker.recordHttpExchange(NetworkTrafficCategory.OTHER, url.toString())
+                    return@runCatching emptyList()
+                }
                 val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                NetworkTrafficTracker.recordHttpExchange(
+                    category = NetworkTrafficCategory.OTHER,
+                    urlString = url.toString(),
+                    responseBodyBytes = body.toByteArray(Charsets.UTF_8).size.toLong(),
+                )
                 parseSearchResponse(body, setOf(category))
             } finally {
                 conn.disconnect()
@@ -237,8 +255,16 @@ class TomTomSearchPoiRepository(
                 setRequestProperty("User-Agent", "VeyoNav/0.0.6")
             }
             try {
-                if (conn.responseCode !in 200..299) return@runCatching emptyList()
+                if (conn.responseCode !in 200..299) {
+                    NetworkTrafficTracker.recordHttpExchange(NetworkTrafficCategory.OTHER, url.toString())
+                    return@runCatching emptyList()
+                }
                 val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                NetworkTrafficTracker.recordHttpExchange(
+                    category = NetworkTrafficCategory.OTHER,
+                    urlString = url.toString(),
+                    responseBodyBytes = body.toByteArray(Charsets.UTF_8).size.toLong(),
+                )
                 parseSearchResponse(body, categories)
             } finally {
                 conn.disconnect()

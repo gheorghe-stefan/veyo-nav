@@ -110,6 +110,7 @@ class MainActivity : ComponentActivity() {
                     powerSnapshot = powerState,
                     isInPipMode = pipActive,
                     onDumpThreads = { veyoApp.telemetryLogger.dumpThreadsNow("manual") },
+                    onResetNetworkCounters = { veyoApp.telemetryLogger.resetNetworkCounters() },
                 )
             }
         }

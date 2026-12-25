@@ -30,9 +30,13 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.veyo.nav.domain.model.BoundingBox
 import com.veyo.nav.domain.model.CameraMode
+import com.veyo.nav.domain.model.CameraTargetState
 import com.veyo.nav.domain.model.CorridorItemType
 import com.veyo.nav.domain.model.CorridorTimelineItem
 import com.veyo.nav.domain.model.GeoPoint
+import com.veyo.nav.domain.model.ManeuverArrowOverlay
+import com.veyo.nav.domain.model.ManeuverType
+import com.veyo.nav.domain.model.NavigationCameraPolicy
 import com.veyo.nav.domain.model.Poi
 import com.veyo.nav.domain.model.PoiCategory
 import com.veyo.nav.domain.model.PositionSource
@@ -40,6 +44,7 @@ import com.veyo.nav.domain.model.Route
 import com.veyo.nav.domain.model.RouteGeometry
 import com.veyo.nav.domain.model.TrafficIncident
 import com.veyo.nav.domain.model.TrafficSeverity
+import kotlinx.coroutines.delay
 import org.maplibre.android.MapLibre
 import org.maplibre.android.camera.CameraPosition
 import org.maplibre.android.camera.CameraUpdateFactory
@@ -81,6 +86,7 @@ private const val SELECTED_STRETCH_CASING_LAYER_ID = "veyo-selected-stretch-casi
 private const val SELECTED_STRETCH_LINE_LAYER_ID = "veyo-selected-stretch-line-layer"
 private const val TRAFFIC_SOURCE_ID = "veyo-traffic-source"
 private const val TRAFFIC_LINE_LAYER_ID = "veyo-traffic-line-layer"
+private const val TRAFFIC_FLOW_ARROWS_LAYER_ID = "veyo-traffic-flow-arrows-layer"
 private const val TRAFFIC_BADGE_SOURCE_ID = "veyo-traffic-badge-source"
 private const val TRAFFIC_BADGE_LAYER_ID = "veyo-traffic-badge-layer"
 private const val PAN_POI_SOURCE_ID = "veyo-pan-poi-source"
@@ -100,6 +106,12 @@ private const val DEST_LAYER_ID = "veyo-dest-layer"
 private const val TAPPED_LAYER_ID = "veyo-tapped-layer"
 private const val VEHICLE_SOURCE_ID = "veyo-vehicle-source"
 private const val VEHICLE_ARROW_LAYER_ID = "veyo-vehicle-arrow-layer"
+private const val MANEUVER_ARROW_LINE_SOURCE_ID = "veyo-maneuver-arrow-line-source"
+private const val MANEUVER_ARROW_CASING_LAYER_ID = "veyo-maneuver-arrow-casing-layer"
+private const val MANEUVER_ARROW_LINE_LAYER_ID = "veyo-maneuver-arrow-line-layer"
+private const val MANEUVER_ARROW_HEAD_SOURCE_ID = "veyo-maneuver-arrow-head-source"
+private const val MANEUVER_ARROW_HEAD_LAYER_ID = "veyo-maneuver-arrow-head-layer"
+private const val IMG_TURN_ARROW_HEAD = "veyo-turn-arrow-head"
 private const val IMG_ARROW_GNSS = "veyo-arrow-gnss"
 private const val IMG_ARROW_DR = "veyo-arrow-dr"
 private const val IMG_ARROW_LOST = "veyo-arrow-lost"
@@ -114,6 +126,9 @@ private const val IMG_TRAFFIC_CLOSED = "veyo-traffic-closed"
 private const val IMG_TRAFFIC_SEVERE = "veyo-traffic-severe"
 private const val IMG_TRAFFIC_MODERATE = "veyo-traffic-moderate"
 private const val IMG_TRAFFIC_LOW = "veyo-traffic-low"
+private const val IMG_FLOW_CHEVRON_0 = "veyo-flow-chevron-0"
+private const val IMG_FLOW_CHEVRON_1 = "veyo-flow-chevron-1"
+private const val IMG_FLOW_CHEVRON_2 = "veyo-flow-chevron-2"
 private const val AWS_TERRARIUM_DEM_URL =
     "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
 
@@ -142,6 +157,11 @@ fun MapLibreCanvas(
     previewedSearchPoi: Poi? = null,
     vehiclePosition: GeoPoint,
     vehicleBearingDegrees: Double,
+    currentSpeedKmh: Int = 0,
+    upcomingManeuver: ManeuverType? = null,
+    distanceToManeuverMeters: Double? = null,
+    autoZoomEnabled: Boolean = true,
+    maneuverArrow: ManeuverArrowOverlay? = null,
     positionSource: PositionSource,
     isActivelyNavigating: Boolean,
     isCameraFollowing: Boolean,
@@ -152,6 +172,7 @@ fun MapLibreCanvas(
     cameraFocusBounds: List<GeoPoint> = emptyList(),
     cameraFocusRequestId: Long = 0L,
     onMapClick: (GeoPoint) -> Unit,
+    onMapPoiClick: (String, GeoPoint) -> Unit = { _, _ -> },
     onSearchPoiPinClick: () -> Unit = {},
     onTrafficIncidentClick: (String) -> Unit = {},
     onViewportIdle: (BoundingBox, Double) -> Unit = { _, _ -> },
@@ -172,6 +193,7 @@ fun MapLibreCanvas(
     val naviRightPaddingPx = with(density) { (if (isLandscape) 295.dp else 0.dp).toPx().toDouble() }
 
     val latestOnMapClick by rememberUpdatedState(onMapClick)
+    val latestOnMapPoiClick by rememberUpdatedState(onMapPoiClick)
     val latestOnSearchPoiPinClick by rememberUpdatedState(onSearchPoiPinClick)
     val latestOnTrafficIncidentClick by rememberUpdatedState(onTrafficIncidentClick)
     val latestOnViewportIdle by rememberUpdatedState(onViewportIdle)
@@ -212,7 +234,7 @@ fun MapLibreCanvas(
             ensureTomTomArrowImages(style)
             ensurePoiBadgeImages(style)
             ensureTerrainAnd3dLayers(style, isNightTheme, terrainHillshadeEnabled)
-            ensureOverlayLayers(style)
+            ensureOverlayLayers(style, isNightTheme)
             updateOverlays(
                 style = style,
                 origin = origin,
@@ -228,8 +250,9 @@ fun MapLibreCanvas(
                 previewedSearchPoi = previewedSearchPoi,
                 vehiclePosition = vehiclePosition,
                 vehicleBearingDegrees = vehicleBearingDegrees,
+                maneuverArrow = maneuverArrow,
                 positionSource = positionSource,
-                showPanPois = !isActivelyNavigating || !isCameraFollowing,
+                showPanPois = panPois.isNotEmpty(),
                 showAlternativeRoutes = !isActivelyNavigating,
             )
         }
@@ -239,6 +262,7 @@ fun MapLibreCanvas(
         val style = mapLibreMap?.style ?: return@LaunchedEffect
         if (!style.isFullyLoaded) return@LaunchedEffect
         ensureTerrainAnd3dLayers(style, isNightTheme, terrainHillshadeEnabled)
+        updatePoiLabelTheme(style, isNightTheme)
     }
 
     LaunchedEffect(
@@ -256,6 +280,7 @@ fun MapLibreCanvas(
         previewedSearchPoi,
         vehiclePosition,
         vehicleBearingDegrees,
+        maneuverArrow,
         positionSource,
         isActivelyNavigating,
         isCameraFollowing,
@@ -264,7 +289,7 @@ fun MapLibreCanvas(
         if (!style.isFullyLoaded) return@LaunchedEffect
         ensureTomTomArrowImages(style)
         ensurePoiBadgeImages(style)
-        ensureOverlayLayers(style)
+        ensureOverlayLayers(style, isNightTheme)
         updateOverlays(
             style = style,
             origin = origin,
@@ -280,10 +305,29 @@ fun MapLibreCanvas(
             previewedSearchPoi = previewedSearchPoi,
             vehiclePosition = vehiclePosition,
             vehicleBearingDegrees = vehicleBearingDegrees,
+            maneuverArrow = maneuverArrow,
             positionSource = positionSource,
-            showPanPois = !isActivelyNavigating || !isCameraFollowing,
+            showPanPois = panPois.isNotEmpty(),
             showAlternativeRoutes = !isActivelyNavigating,
         )
+    }
+
+    // Lightweight TomTom-style pulsating forward directional chevrons along live traffic jams
+    // (pure GPU texture swap every 320ms, runs ONLY while traffic incidents are on screen)
+    LaunchedEffect(mapLibreMap, trafficIncidents.isNotEmpty()) {
+        if (!trafficIncidents.isNotEmpty()) return@LaunchedEffect
+        val frames = listOf(IMG_FLOW_CHEVRON_0, IMG_FLOW_CHEVRON_1, IMG_FLOW_CHEVRON_2)
+        var idx = 0
+        while (true) {
+            val style = mapLibreMap?.style
+            if (style != null && style.isFullyLoaded) {
+                style.getLayer(TRAFFIC_FLOW_ARROWS_LAYER_ID)?.setProperties(
+                    PropertyFactory.iconImage(frames[idx]),
+                )
+            }
+            idx = (idx + 1) % frames.size
+            delay(320L)
+        }
     }
 
     // Keep MapLibre compass & logo margins synced on rotation
@@ -297,11 +341,18 @@ fun MapLibreCanvas(
         }
     }
 
-    // Smooth lower-third 3D (or flat 2D) heading-up navigation camera while moving & following
+    // Smooth speed-adaptive & maneuver-approach navigation camera (2D & 3D, Navi mode only)
+    var smoothedNavCamera by remember(cameraMode, isActivelyNavigating, isCameraFollowing, autoZoomEnabled) {
+        mutableStateOf<CameraTargetState?>(null)
+    }
     LaunchedEffect(
         mapLibreMap,
         vehiclePosition,
         vehicleBearingDegrees,
+        currentSpeedKmh,
+        upcomingManeuver,
+        distanceToManeuverMeters,
+        autoZoomEnabled,
         isActivelyNavigating,
         isCameraFollowing,
         cameraMode,
@@ -309,19 +360,27 @@ fun MapLibreCanvas(
     ) {
         if (!isActivelyNavigating || !isCameraFollowing) return@LaunchedEffect
         val map = mapLibreMap ?: return@LaunchedEffect
-        val tiltDeg = if (cameraMode == CameraMode.THREE_D) 60.0 else 0.0
+        val desired = NavigationCameraPolicy.computeTarget(
+            cameraMode = cameraMode,
+            speedKmh = currentSpeedKmh.toDouble(),
+            upcomingManeuver = upcomingManeuver,
+            distanceToManeuverMeters = distanceToManeuverMeters,
+            autoZoomEnabled = autoZoomEnabled,
+        )
+        val smoothed = NavigationCameraPolicy.smoothTowards(smoothedNavCamera, desired)
+        smoothedNavCamera = smoothed
         val topPad = if (cameraMode == CameraMode.THREE_D) naviHorizonPaddingPx else 0.0
         map.easeCamera(
             CameraUpdateFactory.newCameraPosition(
                 CameraPosition.Builder()
                     .target(LatLng(vehiclePosition.latitude, vehiclePosition.longitude))
                     .bearing(vehicleBearingDegrees)
-                    .tilt(tiltDeg)
-                    .zoom(if (cameraMode == CameraMode.THREE_D) 16.5 else 15.5)
+                    .tilt(smoothed.tiltDegrees)
+                    .zoom(smoothed.zoom)
                     .padding(0.0, topPad, naviRightPaddingPx, 0.0)
                     .build(),
             ),
-            200,
+            220,
             false,
         )
     }
@@ -487,6 +546,17 @@ fun MapLibreCanvas(
                     }.getOrNull()
                     if (hitIncidentId != null) {
                         latestOnTrafficIncidentClick(hitIncidentId)
+                        return@addOnMapClickListener true
+                    }
+                    val hitPoi = runCatching {
+                        map.queryRenderedFeatures(hitBox, PAN_POI_SYMBOL_LAYER_ID)
+                            .firstOrNull { it.hasProperty("name") && it.hasProperty("lat") && it.hasProperty("lon") }
+                    }.getOrNull()
+                    if (hitPoi != null) {
+                        val poiName = hitPoi.getStringProperty("name")
+                        val poiLat = hitPoi.getNumberProperty("lat").toDouble()
+                        val poiLon = hitPoi.getNumberProperty("lon").toDouble()
+                        latestOnMapPoiClick(poiName, GeoPoint(poiLat, poiLon))
                     } else {
                         latestOnMapClick(GeoPoint(latLng.latitude, latLng.longitude))
                     }
@@ -705,7 +775,19 @@ private fun ensureTerrainAnd3dLayers(
     }
 }
 
-private fun ensureOverlayLayers(style: Style) {
+private fun updatePoiLabelTheme(style: Style, isNightTheme: Boolean) {
+    val poiLayer = style.getLayerAs<SymbolLayer>(PAN_POI_SYMBOL_LAYER_ID) ?: return
+    poiLayer.setProperties(
+        PropertyFactory.textColor(
+            Expression.get(if (isNightTheme) "labelColorNight" else "labelColorDay"),
+        ),
+        PropertyFactory.textHaloColor(
+            if (isNightTheme) Color.parseColor("#0F172A") else Color.WHITE,
+        ),
+    )
+}
+
+private fun ensureOverlayLayers(style: Style, isNightTheme: Boolean) {
     if (style.getSource(ALT_ROUTE_SOURCE_ID) == null) {
         style.addSource(GeoJsonSource(ALT_ROUTE_SOURCE_ID))
     }
@@ -789,10 +871,68 @@ private fun ensureOverlayLayers(style: Style) {
         style.addLayer(
             LineLayer(TRAFFIC_LINE_LAYER_ID, TRAFFIC_SOURCE_ID).withProperties(
                 PropertyFactory.lineColor(Expression.get("color")),
-                PropertyFactory.lineWidth(6.5f),
-                PropertyFactory.lineOpacity(0.92f),
+                PropertyFactory.lineWidth(7.5f),
+                PropertyFactory.lineOpacity(0.94f),
                 PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
                 PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
+            ),
+        )
+    }
+    // Pulsating directional flow chevrons aligned along the exact traffic direction (TomTom style)
+    if (style.getLayer(TRAFFIC_FLOW_ARROWS_LAYER_ID) == null) {
+        style.addLayer(
+            SymbolLayer(TRAFFIC_FLOW_ARROWS_LAYER_ID, TRAFFIC_SOURCE_ID).withProperties(
+                PropertyFactory.symbolPlacement(Property.SYMBOL_PLACEMENT_LINE),
+                PropertyFactory.symbolSpacing(34f),
+                PropertyFactory.iconImage(IMG_FLOW_CHEVRON_0),
+                PropertyFactory.iconSize(0.72f),
+                PropertyFactory.iconRotationAlignment(Property.ICON_ROTATION_ALIGNMENT_MAP),
+                PropertyFactory.iconPitchAlignment(Property.ICON_PITCH_ALIGNMENT_MAP),
+                PropertyFactory.iconAllowOverlap(true),
+                PropertyFactory.iconIgnorePlacement(true),
+            ),
+        )
+    }
+
+    // Road-hugging white turn-by-turn arrow at upcoming maneuver junction
+    if (style.getSource(MANEUVER_ARROW_LINE_SOURCE_ID) == null) {
+        style.addSource(GeoJsonSource(MANEUVER_ARROW_LINE_SOURCE_ID))
+    }
+    if (style.getLayer(MANEUVER_ARROW_CASING_LAYER_ID) == null) {
+        style.addLayer(
+            LineLayer(MANEUVER_ARROW_CASING_LAYER_ID, MANEUVER_ARROW_LINE_SOURCE_ID).withProperties(
+                PropertyFactory.lineColor(Color.parseColor("#0F172A")),
+                PropertyFactory.lineWidth(10.5f),
+                PropertyFactory.lineOpacity(0.85f),
+                PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
+                PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
+            ),
+        )
+    }
+    if (style.getLayer(MANEUVER_ARROW_LINE_LAYER_ID) == null) {
+        style.addLayer(
+            LineLayer(MANEUVER_ARROW_LINE_LAYER_ID, MANEUVER_ARROW_LINE_SOURCE_ID).withProperties(
+                PropertyFactory.lineColor(Color.WHITE),
+                PropertyFactory.lineWidth(6.2f),
+                PropertyFactory.lineOpacity(0.98f),
+                PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
+                PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
+            ),
+        )
+    }
+    if (style.getSource(MANEUVER_ARROW_HEAD_SOURCE_ID) == null) {
+        style.addSource(GeoJsonSource(MANEUVER_ARROW_HEAD_SOURCE_ID))
+    }
+    if (style.getLayer(MANEUVER_ARROW_HEAD_LAYER_ID) == null) {
+        style.addLayer(
+            SymbolLayer(MANEUVER_ARROW_HEAD_LAYER_ID, MANEUVER_ARROW_HEAD_SOURCE_ID).withProperties(
+                PropertyFactory.iconImage(IMG_TURN_ARROW_HEAD),
+                PropertyFactory.iconSize(0.72f),
+                PropertyFactory.iconRotate(Expression.get("bearing")),
+                PropertyFactory.iconRotationAlignment(Property.ICON_ROTATION_ALIGNMENT_MAP),
+                PropertyFactory.iconPitchAlignment(Property.ICON_PITCH_ALIGNMENT_MAP),
+                PropertyFactory.iconAllowOverlap(true),
+                PropertyFactory.iconIgnorePlacement(true),
             ),
         )
     }
@@ -818,9 +958,26 @@ private fun ensureOverlayLayers(style: Style) {
         style.addLayer(
             SymbolLayer(PAN_POI_SYMBOL_LAYER_ID, PAN_POI_SOURCE_ID).withProperties(
                 PropertyFactory.iconImage(Expression.get("icon")),
-                PropertyFactory.iconSize(0.56f),
+                PropertyFactory.iconSize(0.54f),
+                PropertyFactory.iconPadding(4f),
+                PropertyFactory.symbolSortKey(Expression.get("priority")),
                 PropertyFactory.iconAllowOverlap(false),
                 PropertyFactory.iconIgnorePlacement(false),
+                PropertyFactory.textField(Expression.get("name")),
+                PropertyFactory.textSize(11.5f),
+                PropertyFactory.textMaxWidth(9.5f),
+                PropertyFactory.textVariableAnchor(arrayOf("right", "left", "bottom", "top")),
+                PropertyFactory.textRadialOffset(1.45f),
+                PropertyFactory.textJustify(Property.TEXT_JUSTIFY_AUTO),
+                PropertyFactory.textOptional(true),
+                PropertyFactory.textColor(
+                    Expression.get(if (isNightTheme) "labelColorNight" else "labelColorDay"),
+                ),
+                PropertyFactory.textHaloColor(
+                    if (isNightTheme) Color.parseColor("#0F172A") else Color.WHITE,
+                ),
+                PropertyFactory.textHaloWidth(1.6f),
+                PropertyFactory.textAllowOverlap(false),
             ),
         )
     }
@@ -995,6 +1152,7 @@ private fun updateOverlays(
     previewedSearchPoi: Poi?,
     vehiclePosition: GeoPoint,
     vehicleBearingDegrees: Double,
+    maneuverArrow: ManeuverArrowOverlay?,
     positionSource: PositionSource,
     showPanPois: Boolean,
     showAlternativeRoutes: Boolean,
@@ -1108,22 +1266,32 @@ private fun updateOverlays(
         trafficBadgeSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
     }
 
-    // 4. Pan-POI markers in 2D browse mode (crisp European road-sign style icons)
+    // 4. Selected POIs shown across ALL modes (free pan, route plan, active navi):
+    //    constant full-size light-blue icons with smart collision decluttering (route POIs win priority)
     val panPoiSource = style.getSourceAs<GeoJsonSource>(PAN_POI_SOURCE_ID)
     if (showPanPois && panPois.isNotEmpty()) {
         val poiFeatures = panPois.map { poi ->
             val pt = poi.accessPoints.firstOrNull()?.location ?: poi.centroid
-            val iconId = when (poi.category) {
-                PoiCategory.PARKING -> IMG_POI_PARKING
-                PoiCategory.FUEL -> IMG_POI_FUEL
-                PoiCategory.REST_AREA -> IMG_POI_REST_AREA
-                PoiCategory.RESTAURANT -> IMG_POI_RESTAURANT
-                PoiCategory.CAMPING -> IMG_POI_CAMPING
-                PoiCategory.EV_CHARGING -> IMG_POI_EV
-                PoiCategory.CITY_CENTER -> IMG_POI_CITY
+            val (iconId, dayHex, nightHex) = when (poi.category) {
+                PoiCategory.PARKING -> Triple(IMG_POI_PARKING, "#0284C7", "#7DD3FC")
+                PoiCategory.FUEL -> Triple(IMG_POI_FUEL, "#0EA5E9", "#7DD3FC")
+                PoiCategory.REST_AREA -> Triple(IMG_POI_REST_AREA, "#059669", "#6EE7B7")
+                PoiCategory.RESTAURANT -> Triple(IMG_POI_RESTAURANT, "#9333EA", "#D8B4FE")
+                PoiCategory.CAMPING -> Triple(IMG_POI_CAMPING, "#10B981", "#6EE7B7")
+                PoiCategory.EV_CHARGING -> Triple(IMG_POI_EV, "#06B6D4", "#67E8F9")
+                PoiCategory.CITY_CENTER -> Triple(IMG_POI_CITY, "#475569", "#CBD5E1")
             }
+            val isOnRoute = activeRoute != null &&
+                activeRoute.geometry.size >= 2 &&
+                RouteGeometry.projectOntoRoute(activeRoute, pt).crossTrackMeters <= 1_500.0
             Feature.fromGeometry(Point.fromLngLat(pt.longitude, pt.latitude)).apply {
                 addStringProperty("icon", iconId)
+                addStringProperty("name", poi.name)
+                addStringProperty("labelColorDay", dayHex)
+                addStringProperty("labelColorNight", nightHex)
+                addNumberProperty("lat", pt.latitude)
+                addNumberProperty("lon", pt.longitude)
+                addNumberProperty("priority", if (isOnRoute) 0 else 1)
             }
         }
         panPoiSource?.setGeoJson(FeatureCollection.fromFeatures(poiFeatures))
@@ -1201,7 +1369,7 @@ private fun updateOverlays(
                 CorridorItemType.FUEL -> "#2563EB"
                 CorridorItemType.PARKING -> "#059669"
                 CorridorItemType.TOLL -> "#F59E0B"
-                CorridorItemType.TUNNEL -> "#9333EA"
+                CorridorItemType.TUNNEL -> "#0EA5E9"
                 CorridorItemType.CAR_TRAIN -> "#4F46E5"
                 CorridorItemType.FERRY -> "#06B6D4"
                 CorridorItemType.TRAFFIC, CorridorItemType.CLOSED_LANE -> "#DC2626"
@@ -1250,6 +1418,24 @@ private fun updateOverlays(
         searchPreviewSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
     }
 
+    // 6c. Road-hugging white turn-by-turn arrow at upcoming maneuver junction
+    val maneuverLineSource = style.getSourceAs<GeoJsonSource>(MANEUVER_ARROW_LINE_SOURCE_ID)
+    val maneuverHeadSource = style.getSourceAs<GeoJsonSource>(MANEUVER_ARROW_HEAD_SOURCE_ID)
+    if (maneuverArrow != null && maneuverArrow.points.size >= 2) {
+        val pts = maneuverArrow.points.map { Point.fromLngLat(it.longitude, it.latitude) }
+        maneuverLineSource?.setGeoJson(Feature.fromGeometry(LineString.fromLngLats(pts)))
+        maneuverHeadSource?.setGeoJson(
+            Feature.fromGeometry(
+                Point.fromLngLat(maneuverArrow.tipLocation.longitude, maneuverArrow.tipLocation.latitude),
+            ).apply {
+                addNumberProperty("bearing", maneuverArrow.tipBearingDegrees)
+            },
+        )
+    } else {
+        maneuverLineSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
+        maneuverHeadSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
+    }
+
     // 7. TomTom 3D directional arrow cursor
     val arrowIcon = when (positionSource) {
         PositionSource.GNSS -> IMG_ARROW_GNSS
@@ -1279,36 +1465,30 @@ private fun formatMapRouteLabel(route: Route): String {
 }
 
 /**
- * Registers crisp European-road-sign-inspired vector POI map pins onto the active MapLibre style:
- * - Parking: EU blue badge with bold 'P'
- * - Fuel: petrol pump + hose
- * - Rest Area: picnic table + pine tree
- * - Restaurant: fork & knife
- * - Camping: A-frame tent
- * - EV Charging: lightning bolt
- * - City Center: buildings skyline
+ * Registers Option 2 Semantic Color Circles (white-bordered semantic color circles with crisp white
+ * minimalist glyphs inside) plus traffic badges and 3-phase pulsating flow chevrons.
  */
 private fun ensurePoiBadgeImages(style: Style) {
     if (style.getImage(IMG_POI_PARKING) == null) {
-        style.addImage(IMG_POI_PARKING, createPoiBadgeBitmap("#1D4ED8", PoiCategory.PARKING))
+        style.addImage(IMG_POI_PARKING, createPoiBadgeBitmap("#0284C7", PoiCategory.PARKING))
     }
     if (style.getImage(IMG_POI_FUEL) == null) {
-        style.addImage(IMG_POI_FUEL, createPoiBadgeBitmap("#0369A1", PoiCategory.FUEL))
+        style.addImage(IMG_POI_FUEL, createPoiBadgeBitmap("#0EA5E9", PoiCategory.FUEL))
     }
     if (style.getImage(IMG_POI_REST_AREA) == null) {
-        style.addImage(IMG_POI_REST_AREA, createPoiBadgeBitmap("#0D9488", PoiCategory.REST_AREA))
+        style.addImage(IMG_POI_REST_AREA, createPoiBadgeBitmap("#059669", PoiCategory.REST_AREA))
     }
     if (style.getImage(IMG_POI_RESTAURANT) == null) {
-        style.addImage(IMG_POI_RESTAURANT, createPoiBadgeBitmap("#EA580C", PoiCategory.RESTAURANT))
+        style.addImage(IMG_POI_RESTAURANT, createPoiBadgeBitmap("#9333EA", PoiCategory.RESTAURANT))
     }
     if (style.getImage(IMG_POI_CAMPING) == null) {
-        style.addImage(IMG_POI_CAMPING, createPoiBadgeBitmap("#15803D", PoiCategory.CAMPING))
+        style.addImage(IMG_POI_CAMPING, createPoiBadgeBitmap("#10B981", PoiCategory.CAMPING))
     }
     if (style.getImage(IMG_POI_EV) == null) {
-        style.addImage(IMG_POI_EV, createPoiBadgeBitmap("#0284C7", PoiCategory.EV_CHARGING))
+        style.addImage(IMG_POI_EV, createPoiBadgeBitmap("#06B6D4", PoiCategory.EV_CHARGING))
     }
     if (style.getImage(IMG_POI_CITY) == null) {
-        style.addImage(IMG_POI_CITY, createPoiBadgeBitmap("#4F46E5", PoiCategory.CITY_CENTER))
+        style.addImage(IMG_POI_CITY, createPoiBadgeBitmap("#475569", PoiCategory.CITY_CENTER))
     }
     if (style.getImage(IMG_TRAFFIC_CLOSED) == null) {
         style.addImage(IMG_TRAFFIC_CLOSED, createTrafficBadgeBitmap("#991B1B", isClosed = true, darkText = false))
@@ -1322,6 +1502,86 @@ private fun ensurePoiBadgeImages(style: Style) {
     if (style.getImage(IMG_TRAFFIC_LOW) == null) {
         style.addImage(IMG_TRAFFIC_LOW, createTrafficBadgeBitmap("#FACC15", isClosed = false, darkText = true))
     }
+    if (style.getImage(IMG_FLOW_CHEVRON_0) == null) {
+        style.addImage(IMG_FLOW_CHEVRON_0, createFlowChevronBitmap(phaseOffsetPx = -4f, alpha = 195))
+    }
+    if (style.getImage(IMG_FLOW_CHEVRON_1) == null) {
+        style.addImage(IMG_FLOW_CHEVRON_1, createFlowChevronBitmap(phaseOffsetPx = 0f, alpha = 250))
+    }
+    if (style.getImage(IMG_FLOW_CHEVRON_2) == null) {
+        style.addImage(IMG_FLOW_CHEVRON_2, createFlowChevronBitmap(phaseOffsetPx = 4f, alpha = 215))
+    }
+    if (style.getImage(IMG_TURN_ARROW_HEAD) == null) {
+        style.addImage(IMG_TURN_ARROW_HEAD, createTurnArrowHeadBitmap())
+    }
+}
+
+/**
+ * Crisp white directional arrowhead pointing UP (0° north) with subtle dark halo outline,
+ * rotated by MapLibre to match the exact outgoing road bearing of the upcoming turn.
+ */
+private fun createTurnArrowHeadBitmap(): Bitmap {
+    val size = 64
+    val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+    val canvas = AndroidCanvas(bmp)
+    val cx = size / 2f
+
+    val head = Path().apply {
+        moveTo(cx, 6f)
+        lineTo(size - 10f, size - 14f)
+        lineTo(cx, size - 24f)
+        lineTo(10f, size - 14f)
+        close()
+    }
+    val outline = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#0F172A")
+        style = Paint.Style.STROKE
+        strokeWidth = 6f
+        strokeJoin = Paint.Join.ROUND
+    }
+    val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.FILL
+    }
+    canvas.drawPath(head, outline)
+    canvas.drawPath(head, fill)
+    return bmp
+}
+
+/**
+ * Draws a sharp forward-pointing chevron (`>`) aligned along MapLibre's line-placement direction
+ * (pointing right along +X = forward along LineString vertices) for TomTom-style traffic flow.
+ */
+private fun createFlowChevronBitmap(phaseOffsetPx: Float, alpha: Int): Bitmap {
+    val w = 36
+    val h = 24
+    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    val canvas = AndroidCanvas(bmp)
+    val cy = h / 2f
+    val cx = w / 2f + phaseOffsetPx
+
+    val darkUnderlay = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb((alpha * 0.85f).toInt(), 127, 29, 29)
+        style = Paint.Style.STROKE
+        strokeWidth = 6.5f
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    val brightChevron = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(alpha, 255, 255, 255)
+        style = Paint.Style.STROKE
+        strokeWidth = 3.2f
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    val path = Path().apply {
+        moveTo(cx - 5.5f, cy - 6.5f)
+        lineTo(cx + 3.5f, cy)
+        lineTo(cx - 5.5f, cy + 6.5f)
+    }
+    canvas.drawPath(path, darkUnderlay)
+    canvas.drawPath(path, brightChevron)
+    return bmp
 }
 
 private fun createTrafficBadgeBitmap(
@@ -1385,7 +1645,7 @@ private fun createPoiBadgeBitmap(bgHex: String, category: PoiCategory): Bitmap {
     }
     canvas.drawCircle(cx, cy + 3f, r + 2f, shadowPaint)
 
-    // Badge fill (rounded square for EU Parking P sign, crisp circle for others)
+    // Unified clean white-bordered light-blue circle for ALL POI categories
     val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor(bgHex)
         style = Paint.Style.FILL
@@ -1393,16 +1653,10 @@ private fun createPoiBadgeBitmap(bgHex: String, category: PoiCategory): Bitmap {
     val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
         style = Paint.Style.STROKE
-        strokeWidth = 5f
+        strokeWidth = 5.5f
     }
-    if (category == PoiCategory.PARKING) {
-        val rect = RectF(cx - r, cy - r, cx + r, cy + r)
-        canvas.drawRoundRect(rect, 14f, 14f, bgPaint)
-        canvas.drawRoundRect(rect, 14f, 14f, rimPaint)
-    } else {
-        canvas.drawCircle(cx, cy, r, bgPaint)
-        canvas.drawCircle(cx, cy, r, rimPaint)
-    }
+    canvas.drawCircle(cx, cy, r, bgPaint)
+    canvas.drawCircle(cx, cy, r, rimPaint)
 
     val fgFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE

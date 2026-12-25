@@ -124,6 +124,34 @@ class M2DataAdaptersTest {
     }
 
     @Test
+    fun `european region catalog covers major hubs across all regions with unique ids`() {
+        val packs = com.veyo.nav.data.packs.EuropeanRegionCatalog.defaultPacks
+        assertEquals(packs.size, packs.map { it.id }.toSet().size)
+        assertTrue(packs.size >= 18)
+
+        val hubs = listOf(
+            GeoPoint(47.37, 8.54), // Zurich
+            GeoPoint(52.52, 13.40), // Berlin
+            GeoPoint(48.86, 2.35), // Paris
+            GeoPoint(38.72, -9.14), // Lisbon
+            GeoPoint(41.39, 2.17), // Barcelona
+            GeoPoint(41.90, 12.50), // Rome
+            GeoPoint(43.51, 16.44), // Split
+            GeoPoint(37.98, 23.73), // Athens
+            GeoPoint(52.23, 21.01), // Warsaw
+            GeoPoint(59.91, 10.75), // Oslo
+            GeoPoint(60.17, 24.94), // Helsinki
+            GeoPoint(44.43, 26.10), // Bucharest
+        )
+        hubs.forEach { city ->
+            assertTrue(
+                packs.any { it.bounds.contains(city) },
+                "Expected a European offline pack covering $city",
+            )
+        }
+    }
+
+    @Test
     fun `stub routing engine builds multi-leg route through intermediate waypoint`() = runTest {
         val engine = StubRoutingEngine()
         val a = GeoPoint(47.386, 9.518)

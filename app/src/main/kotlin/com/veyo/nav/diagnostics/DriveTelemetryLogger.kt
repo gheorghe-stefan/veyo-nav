@@ -3,8 +3,13 @@ package com.veyo.nav.diagnostics
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.TrafficStats
 import android.os.BatteryManager
 import android.os.Process
+import com.veyo.nav.data.network.NetworkTrafficTracker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -30,9 +35,19 @@ data class PowerDiagnosticsSnapshot(
     val threadCount: Int = 0,
     val heapUsedMb: Int = 0,
     val cpuElapsedMs: Long = 0L,
+    val trafficTxBytes: Long = 0L,
+    val trafficRxBytes: Long = 0L,
+    val mapTxBytes: Long = 0L,
+    val mapRxBytes: Long = 0L,
+    val otherTxBytes: Long = 0L,
+    val otherRxBytes: Long = 0L,
+    val networkStatus: String = "UNKNOWN",
     val logFileName: String = "",
     val lastDumpFileName: String? = null,
-)
+) {
+    val totalTxBytes: Long get() = trafficTxBytes + mapTxBytes + otherTxBytes
+    val totalRxBytes: Long get() = trafficRxBytes + mapRxBytes + otherRxBytes
+}
 
 /**
  * Low-overhead drive telemetry, battery/power current, and thread-dump logger for real road tests.
@@ -45,6 +60,7 @@ class DriveTelemetryLogger(
 ) {
     private val appContext = context.applicationContext
     private val batteryManager = appContext.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+    private val connectivityManager = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val logDir: File = File(
@@ -57,6 +73,15 @@ class DriveTelemetryLogger(
 
     private val _powerSnapshot = MutableStateFlow(PowerDiagnosticsSnapshot(logFileName = logFile.name))
     val powerSnapshot: StateFlow<PowerDiagnosticsSnapshot> = _powerSnapshot.asStateFlow()
+
+    private val uid = Process.myUid()
+    @Volatile
+    private var baselineUidTxBytes: Long = TrafficStats.getUidTxBytes(uid).takeIf { it >= 0L } ?: 0L
+    @Volatile
+    private var baselineUidRxBytes: Long = TrafficStats.getUidRxBytes(uid).takeIf { it >= 0L } ?: 0L
+    @Volatile
+    private var lastLoggedNetworkState: String? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     private var samplerJob: Job? = null
     private var lastAutoDrainDumpMs: Long = 0L
@@ -84,8 +109,20 @@ class DriveTelemetryLogger(
 
     fun start(navTelemetryProvider: () -> Map<String, Any?>) {
         telemetryProvider = navTelemetryProvider
+        registerNetworkMonitor()
         if (samplerJob?.isActive == true) return
-        logEvent("SESSION_START", mapOf("logFile" to logFile.name))
+        val netDesc = currentNetworkDescriptor()
+        lastLoggedNetworkState = netDesc.label
+        logEvent(
+            "SESSION_START",
+            mapOf(
+                "logFile" to logFile.name,
+                "netStatus" to netDesc.status,
+                "netTransport" to netDesc.label,
+                "netValidated" to netDesc.validated,
+                "netMetered" to netDesc.metered,
+            ),
+        )
         samplerJob = scope.launch {
             while (isActive) {
                 sampleAndRecord()
@@ -97,7 +134,96 @@ class DriveTelemetryLogger(
     fun stop() {
         samplerJob?.cancel()
         samplerJob = null
+        networkCallback?.let { cb ->
+            runCatching { connectivityManager?.unregisterNetworkCallback(cb) }
+        }
+        networkCallback = null
         logEvent("SESSION_STOP")
+    }
+
+    /**
+     * Resets session upload/download counters (Traffic, Map, Other, Total) to zero immediately.
+     */
+    fun resetNetworkCounters() {
+        NetworkTrafficTracker.reset()
+        baselineUidTxBytes = TrafficStats.getUidTxBytes(uid).takeIf { it >= 0L } ?: 0L
+        baselineUidRxBytes = TrafficStats.getUidRxBytes(uid).takeIf { it >= 0L } ?: 0L
+        _powerSnapshot.value = capturePowerSnapshot()
+        logEvent("NET_COUNTERS_RESET")
+    }
+
+    private data class NetworkDescriptor(
+        val status: String,
+        val label: String,
+        val validated: Boolean,
+        val metered: Boolean,
+    )
+
+    private fun currentNetworkDescriptor(): NetworkDescriptor {
+        val cm = connectivityManager ?: return NetworkDescriptor("UNKNOWN", "UNKNOWN", false, false)
+        val caps = runCatching { cm.getNetworkCapabilities(cm.activeNetwork) }.getOrNull()
+        return describeCapabilities(caps)
+    }
+
+    private fun describeCapabilities(caps: NetworkCapabilities?): NetworkDescriptor {
+        if (caps == null || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+            return NetworkDescriptor(status = "OFFLINE", label = "OFFLINE", validated = false, metered = false)
+        }
+        val transport = when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "WIFI"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH) -> "BLUETOOTH"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "CELLULAR"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ETHERNET"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "VPN"
+            else -> "OTHER"
+        }
+        val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        val metered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+        return NetworkDescriptor(
+            status = "ONLINE",
+            label = transport,
+            validated = validated,
+            metered = metered,
+        )
+    }
+
+    private fun registerNetworkMonitor() {
+        if (networkCallback != null) return
+        val cm = connectivityManager ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                reportNetworkTransition(describeCapabilities(runCatching { cm.getNetworkCapabilities(network) }.getOrNull()))
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                reportNetworkTransition(describeCapabilities(networkCapabilities))
+            }
+
+            override fun onLost(network: Network) {
+                reportNetworkTransition(currentNetworkDescriptor())
+            }
+        }
+        runCatching {
+            cm.registerDefaultNetworkCallback(cb)
+            networkCallback = cb
+        }
+    }
+
+    private fun reportNetworkTransition(desc: NetworkDescriptor) {
+        val prev = lastLoggedNetworkState
+        if (prev == desc.label) return
+        lastLoggedNetworkState = desc.label
+        _powerSnapshot.value = _powerSnapshot.value.copy(networkStatus = desc.label)
+        logEvent(
+            "NET_STATE_CHANGED",
+            mapOf(
+                "from" to (prev ?: "UNKNOWN"),
+                "status" to desc.status,
+                "transport" to desc.label,
+                "validated" to desc.validated,
+                "metered" to desc.metered,
+            ),
+        )
     }
 
     fun logEvent(event: String, extras: Map<String, Any?> = emptyMap()) {
@@ -157,6 +283,12 @@ class DriveTelemetryLogger(
         payload["threads"] = snap.threadCount
         payload["heapMb"] = snap.heapUsedMb
         payload["cpuMs"] = snap.cpuElapsedMs
+        payload["netTxKb"] = snap.totalTxBytes / 1024L
+        payload["netRxKb"] = snap.totalRxBytes / 1024L
+        payload["netTrafficRxKb"] = snap.trafficRxBytes / 1024L
+        payload["netMapRxKb"] = snap.mapRxBytes / 1024L
+        payload["netOtherRxKb"] = snap.otherRxBytes / 1024L
+        payload["netConn"] = snap.networkStatus
         payload.putAll(navData)
         appendJsonLine(payload)
 
@@ -201,6 +333,15 @@ class DriveTelemetryLogger(
         val heapUsedMb = ((runtime.totalMemory() - runtime.freeMemory()) / (1024L * 1024L)).toInt()
         val threadCount = Thread.getAllStackTraces().size
 
+        val uidTxDelta = (TrafficStats.getUidTxBytes(uid).takeIf { it >= 0L } ?: baselineUidTxBytes)
+            .let { (it - baselineUidTxBytes).coerceAtLeast(0L) }
+        val uidRxDelta = (TrafficStats.getUidRxBytes(uid).takeIf { it >= 0L } ?: baselineUidRxBytes)
+            .let { (it - baselineUidRxBytes).coerceAtLeast(0L) }
+        val tracked = NetworkTrafficTracker.snapshot()
+        val mapTxBytes = (uidTxDelta - tracked.trafficTxBytes - tracked.otherTxBytes).coerceAtLeast(0L)
+        val mapRxBytes = (uidRxDelta - tracked.trafficRxBytes - tracked.otherRxBytes).coerceAtLeast(0L)
+        val netLabel = currentNetworkDescriptor().label
+
         return PowerDiagnosticsSnapshot(
             batteryPercent = battPct,
             isCharging = isCharging,
@@ -211,6 +352,13 @@ class DriveTelemetryLogger(
             threadCount = threadCount,
             heapUsedMb = heapUsedMb,
             cpuElapsedMs = Process.getElapsedCpuTime(),
+            trafficTxBytes = tracked.trafficTxBytes,
+            trafficRxBytes = tracked.trafficRxBytes,
+            mapTxBytes = mapTxBytes,
+            mapRxBytes = mapRxBytes,
+            otherTxBytes = tracked.otherTxBytes,
+            otherRxBytes = tracked.otherRxBytes,
+            networkStatus = netLabel,
             logFileName = logFile.name,
             lastDumpFileName = _powerSnapshot.value.lastDumpFileName,
         )

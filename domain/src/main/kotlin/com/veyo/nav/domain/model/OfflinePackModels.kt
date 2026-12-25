@@ -12,6 +12,7 @@ data class RegionPack(
     val estimatedSizeMb: Long,
     val minZoom: Double = 4.0,
     val maxZoom: Double = 13.0,
+    val group: String = "Europe",
 ) {
     init {
         require(id.isNotBlank()) { "RegionPack id must not be blank" }
@@ -27,6 +28,14 @@ sealed interface PackDownloadState {
     data object NotInstalled : PackDownloadState
 
     data class Downloading(val progressPercent: Int) : PackDownloadState {
+        init {
+            require(progressPercent in 0..100) {
+                "progressPercent must be in 0..100, was $progressPercent"
+            }
+        }
+    }
+
+    data class Paused(val progressPercent: Int) : PackDownloadState {
         init {
             require(progressPercent in 0..100) {
                 "progressPercent must be in 0..100, was $progressPercent"

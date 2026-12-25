@@ -41,6 +41,7 @@ import androidx.compose.material.icons.automirrored.filled.MergeType
 import androidx.compose.material.icons.automirrored.filled.VolumeMute
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.AirportShuttle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.DarkMode
@@ -79,7 +80,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -152,6 +152,7 @@ fun VeyoNavigationScreen(
     powerSnapshot: PowerDiagnosticsSnapshot,
     isInPipMode: Boolean = false,
     onDumpThreads: () -> Unit,
+    onResetNetworkCounters: () -> Unit = {},
 ) {
     val state by controller.uiState.collectAsState()
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -165,7 +166,8 @@ fun VeyoNavigationScreen(
         }
     }
 
-    BackHandler(enabled = hasModalPanel) {
+    val isSettingsModal = state.activePanel == NavPanel.SETTINGS || state.activePanel == NavPanel.VEHICLE
+    BackHandler(enabled = hasModalPanel && !isSettingsModal) {
         controller.closeActivePanel()
     }
 
@@ -193,6 +195,12 @@ fun VeyoNavigationScreen(
                 previewedSearchPoi = state.previewedSearchPoi,
                 vehiclePosition = state.vehiclePosition,
                 vehicleBearingDegrees = state.vehicleBearingDegrees,
+                currentSpeedKmh = state.currentSpeedKmh,
+                upcomingManeuver = state.activeInstruction?.maneuver ?: state.upcomingManeuverArrow?.maneuver,
+                distanceToManeuverMeters = state.activeInstruction?.distanceToManeuverMeters
+                    ?: state.upcomingManeuverArrow?.distanceAheadMeters,
+                autoZoomEnabled = state.autoZoomEnabled,
+                maneuverArrow = state.upcomingManeuverArrow,
                 positionSource = state.positionSource,
                 isActivelyNavigating = state.isActivelyNavigating,
                 isCameraFollowing = state.isCameraFollowing,
@@ -203,6 +211,7 @@ fun VeyoNavigationScreen(
                 cameraFocusBounds = state.cameraFocusBounds,
                 cameraFocusRequestId = state.cameraFocusRequestId,
                 onMapClick = controller::onMapTapped,
+                onMapPoiClick = controller::onMapPoiClicked,
                 onSearchPoiPinClick = controller::onPreviewedSearchPoiTapped,
                 onTrafficIncidentClick = controller::onTrafficIncidentSelected,
                 onViewportIdle = controller::onMapViewportIdle,
@@ -263,6 +272,7 @@ fun VeyoNavigationScreen(
                     freeStorageGb = freeStorageGb,
                     powerSnapshot = powerSnapshot,
                     onDumpThreads = onDumpThreads,
+                    onResetNetworkCounters = onResetNetworkCounters,
                     onClose = controller::closeActivePanel,
                 )
             }
@@ -619,6 +629,7 @@ private fun PortraitHudOverlay(
 
                 MinimalIconBar(
                     activePanel = state.activePanel,
+                    vehicleType = state.vehicleProfile.type,
                     onSelect = controller::togglePanel,
                     onMinimize = onToggleMinimizeBottomBar,
                 )
@@ -777,6 +788,7 @@ private fun LandscapeHudOverlay(
 
                 MinimalIconBar(
                     activePanel = state.activePanel,
+                    vehicleType = state.vehicleProfile.type,
                     onSelect = controller::togglePanel,
                     onMinimize = onToggleMinimizeBottomBar,
                     compact = true,
@@ -880,11 +892,26 @@ private fun QuickMapActionButtons(
             )
         }
     }
+    val hasPausedPacks = state.offlinePacks.any {
+        it.state is PackDownloadState.Paused || it.state is PackDownloadState.Failed
+    }
+    val hasActiveDownloads = state.offlinePacks.any { it.state is PackDownloadState.Downloading }
     Surface(
         shape = CircleShape,
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+        color = when {
+            hasPausedPacks -> Color(0xFFF59E0B).copy(alpha = 0.22f)
+            hasActiveDownloads -> Color(0xFF0284C7).copy(alpha = 0.20f)
+            else -> MaterialTheme.colorScheme.surface.copy(alpha = 0.94f)
+        },
         contentColor = MaterialTheme.colorScheme.onSurface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+        border = BorderStroke(
+            if (hasPausedPacks || hasActiveDownloads) 1.5.dp else 1.dp,
+            when {
+                hasPausedPacks -> Color(0xFFF59E0B)
+                hasActiveDownloads -> Color(0xFF0284C7)
+                else -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+            },
+        ),
         shadowElevation = 4.dp,
     ) {
         IconButton(
@@ -895,10 +922,11 @@ private fun QuickMapActionButtons(
                 imageVector = Icons.Default.CloudDownload,
                 contentDescription = "Offline Packs",
                 modifier = Modifier.size(20.dp),
-                tint = if (state.activePanel == NavPanel.PACKS) {
-                    MaterialTheme.colorScheme.primary
-                } else {
-                    MaterialTheme.colorScheme.onSurface
+                tint = when {
+                    hasPausedPacks -> Color(0xFFF59E0B)
+                    hasActiveDownloads -> Color(0xFF0284C7)
+                    state.activePanel == NavPanel.PACKS -> MaterialTheme.colorScheme.primary
+                    else -> MaterialTheme.colorScheme.onSurface
                 },
             )
         }
@@ -946,19 +974,19 @@ private fun QuickMapActionButtons(
     Surface(
         shape = CircleShape,
         color = if (state.cameraMode == CameraMode.THREE_D) {
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.96f)
+            Color(0xFF0284C7)
         } else {
             MaterialTheme.colorScheme.surface.copy(alpha = 0.94f)
         },
         contentColor = if (state.cameraMode == CameraMode.THREE_D) {
-            MaterialTheme.colorScheme.onPrimaryContainer
+            Color.White
         } else {
             MaterialTheme.colorScheme.onSurface
         },
         border = BorderStroke(
-            1.dp,
+            if (state.cameraMode == CameraMode.THREE_D) 1.5.dp else 1.dp,
             if (state.cameraMode == CameraMode.THREE_D) {
-                MaterialTheme.colorScheme.primary
+                Color.White.copy(alpha = 0.65f)
             } else {
                 MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
             },
@@ -1293,41 +1321,38 @@ private fun DemoDriveBar(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     item {
-                        FilterChip(
+                        VeyoChoicePill(
+                            label = "Sim Traffic",
                             selected = state.activeTrafficIncidents.isNotEmpty(),
+                            activeColor = Color(0xFFDC2626),
                             onClick = onSimulateTraffic,
-                            label = { Text("Sim Traffic", style = MaterialTheme.typography.labelSmall) },
+                            compact = true,
                         )
                     }
                     item {
-                        FilterChip(
+                        VeyoChoicePill(
+                            label = "Block 500m",
                             selected = false,
                             onClick = onBlockRoad,
-                            label = { Text("Block 500m", style = MaterialTheme.typography.labelSmall) },
+                            compact = true,
                         )
                     }
                     item {
-                        FilterChip(
+                        VeyoChoicePill(
+                            label = if (state.isTunnelDropoutSimulated) "Tunnel DR ON" else "Sim Tunnel",
                             selected = state.isTunnelDropoutSimulated,
+                            activeColor = Color(0xFFD97706),
                             onClick = onToggleTunnel,
-                            label = {
-                                Text(
-                                    if (state.isTunnelDropoutSimulated) "Tunnel DR ON" else "Sim Tunnel",
-                                    style = MaterialTheme.typography.labelSmall,
-                                )
-                            },
+                            compact = true,
                         )
                     }
                     item {
-                        FilterChip(
+                        VeyoChoicePill(
+                            label = if (state.isOffRouteDriftSimulated) "Drifting 90m..." else "Sim Off-Route",
                             selected = state.isOffRouteDriftSimulated,
+                            activeColor = Color(0xFFD97706),
                             onClick = onToggleOffRoute,
-                            label = {
-                                Text(
-                                    if (state.isOffRouteDriftSimulated) "Drifting 90m..." else "Sim Off-Route",
-                                    style = MaterialTheme.typography.labelSmall,
-                                )
-                            },
+                            compact = true,
                         )
                     }
                 }
@@ -1567,10 +1592,15 @@ private fun MinimizedControlsPill(
 @Composable
 private fun MinimalIconBar(
     activePanel: NavPanel,
+    vehicleType: VehicleType,
     onSelect: (NavPanel) -> Unit,
     onMinimize: () -> Unit,
     compact: Boolean = false,
 ) {
+    val isCamper = vehicleType == VehicleType.CAMPER
+    val vehicleIcon = if (isCamper) Icons.Default.AirportShuttle else Icons.Default.DirectionsCar
+    val vehicleLabel = if (isCamper) "Camper" else "Car"
+
     Surface(
         shape = RoundedCornerShape(22.dp),
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
@@ -1594,7 +1624,7 @@ private fun MinimalIconBar(
             IconBarItem(Icons.Default.Traffic, "Traffic", activePanel == NavPanel.TRAFFIC, compact) {
                 onSelect(NavPanel.TRAFFIC)
             }
-            IconBarItem(Icons.Default.DirectionsCar, "Vehicle", activePanel == NavPanel.VEHICLE, compact) {
+            IconBarItem(vehicleIcon, vehicleLabel, activePanel == NavPanel.VEHICLE, compact) {
                 onSelect(NavPanel.VEHICLE)
             }
             IconBarItem(Icons.Default.Settings, "Settings", activePanel == NavPanel.SETTINGS, compact) {
@@ -1615,12 +1645,8 @@ private fun IconBarItem(
     compact: Boolean = false,
     onClick: () -> Unit,
 ) {
-    val bg = if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
-    val tint = if (selected) {
-        MaterialTheme.colorScheme.onPrimaryContainer
-    } else {
-        MaterialTheme.colorScheme.onSurfaceVariant
-    }
+    val bg = if (selected) Color(0xFF0284C7) else Color.Transparent
+    val tint = if (selected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -1632,7 +1658,12 @@ private fun IconBarItem(
     ) {
         Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(if (compact) 20.dp else 22.dp))
         if (!compact) {
-            Text(label, style = MaterialTheme.typography.labelSmall, color = tint)
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                color = tint,
+            )
         }
     }
 }
@@ -1646,14 +1677,16 @@ private fun FullScreenPanelModal(
     freeStorageGb: Double,
     powerSnapshot: PowerDiagnosticsSnapshot,
     onDumpThreads: () -> Unit,
+    onResetNetworkCounters: () -> Unit,
     onClose: () -> Unit,
 ) {
+    val isSettingsFlow = state.activePanel == NavPanel.SETTINGS || state.activePanel == NavPanel.VEHICLE
     val headerTitle = when (state.activePanel) {
         NavPanel.ROUTE -> "Route Overview"
         NavPanel.GUIDANCE -> "Turn List"
         NavPanel.TRAFFIC -> "Traffic & Hazards"
-        NavPanel.VEHICLE -> "Vehicle & Toll Policy"
-        NavPanel.SETTINGS -> "Settings & Diagnostics"
+        NavPanel.VEHICLE -> "Vehicle Profile"
+        NavPanel.SETTINGS -> "Settings"
         NavPanel.SEARCH -> "Search Address, POI or Lat/Lon"
         NavPanel.PACKS -> "Offline Map Packs"
         NavPanel.NONE -> ""
@@ -1684,57 +1717,66 @@ private fun FullScreenPanelModal(
                     .fillMaxSize()
                     .padding(horizontal = 16.dp, vertical = 12.dp),
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = headerTitle,
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
+                if (isSettingsFlow) {
+                    SettingsFlowPanel(
+                        state = state,
+                        initialScreen = if (state.activePanel == NavPanel.VEHICLE) {
+                            SettingsScreen.VEHICLE
+                        } else {
+                            SettingsScreen.HUB
+                        },
+                        appVersion = appVersion,
+                        nativeCoreStatus = nativeCoreStatus,
+                        powerSnapshot = powerSnapshot,
+                        onDumpThreads = onDumpThreads,
+                        onResetNetworkCounters = onResetNetworkCounters,
+                        onApplyDraft = controller::applySettingsDraft,
+                        onCancelAll = onClose,
                     )
-                    Surface(
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.secondaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        IconButton(
-                            onClick = onClose,
-                            modifier = Modifier.size(36.dp),
+                        Text(
+                            text = headerTitle,
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Close,
-                                contentDescription = "Close window",
-                                modifier = Modifier.size(20.dp),
-                            )
+                            IconButton(
+                                onClick = onClose,
+                                modifier = Modifier.size(36.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Close window",
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
                         }
                     }
-                }
-                Spacer(Modifier.height(8.dp))
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                Spacer(Modifier.height(10.dp))
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                ) {
-                    when (state.activePanel) {
-                        NavPanel.ROUTE -> RoutePanel(state, controller)
-                        NavPanel.GUIDANCE -> GuidancePanel(state)
-                        NavPanel.TRAFFIC -> TrafficPanel(state, controller)
-                        NavPanel.VEHICLE -> VehiclePanel(state, controller)
-                        NavPanel.SETTINGS -> SettingsPanel(
-                            state = state,
-                            controller = controller,
-                            appVersion = appVersion,
-                            nativeCoreStatus = nativeCoreStatus,
-                            powerSnapshot = powerSnapshot,
-                            onDumpThreads = onDumpThreads,
-                        )
-                        NavPanel.SEARCH -> SearchPanel(state, controller)
-                        NavPanel.PACKS -> OfflinePacksPanel(state, controller, freeStorageGb)
-                        NavPanel.NONE -> Unit
+                    Spacer(Modifier.height(8.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    Spacer(Modifier.height(10.dp))
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                    ) {
+                        when (state.activePanel) {
+                            NavPanel.ROUTE -> RoutePanel(state, controller)
+                            NavPanel.GUIDANCE -> GuidancePanel(state)
+                            NavPanel.TRAFFIC -> TrafficPanel(state, controller)
+                            NavPanel.SEARCH -> SearchPanel(state, controller)
+                            NavPanel.PACKS -> OfflinePacksPanel(state, controller, freeStorageGb)
+                            else -> Unit
+                        }
                     }
                 }
             }
@@ -1743,6 +1785,7 @@ private fun FullScreenPanelModal(
         // Bottom 5-icon bar remains accessible inside the modal so switching windows is one tap
         MinimalIconBar(
             activePanel = state.activePanel,
+            vehicleType = state.vehicleProfile.type,
             onSelect = controller::togglePanel,
             onMinimize = onClose,
         )
@@ -1793,13 +1836,15 @@ private fun SearchPanel(
         )
         LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             items(quickCategories) { (category, label) ->
-                FilterChip(
+                VeyoChoicePill(
+                    label = label,
                     selected = state.selectedPoiCategory == category,
                     onClick = { controller.onSearchCategorySelected(category) },
-                    label = { Text(label) },
+                    compact = true,
                 )
             }
         }
+        Spacer(Modifier.height(6.dp))
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1810,10 +1855,11 @@ private fun SearchPanel(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             listOf(5, 20, 50).forEach { km ->
-                FilterChip(
+                VeyoChoicePill(
+                    label = "$km km",
                     selected = state.searchRadiusKm == km,
                     onClick = { controller.onSearchRadiusSelected(km) },
-                    label = { Text("$km km", style = MaterialTheme.typography.labelSmall) },
+                    compact = true,
                 )
             }
         }
@@ -1867,21 +1913,89 @@ private fun OfflinePacksPanel(
     controller: NavigationController,
     freeStorageGb: Double,
 ) {
+    val resumableCount = state.offlinePacks.count {
+        it.state is PackDownloadState.Paused || it.state is PackDownloadState.Failed
+    }
+    val groups = remember(state.offlinePacks) {
+        state.offlinePacks.map { it.pack.group }.distinct()
+    }
+    var selectedGroup by remember { mutableStateOf<String?>(null) }
+    val filteredPacks = remember(state.offlinePacks, selectedGroup) {
+        if (selectedGroup == null) {
+            state.offlinePacks
+        } else {
+            state.offlinePacks.filter { it.pack.group == selectedGroup }
+        }
+    }
+
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text("Offline Map Packs", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        val installedCount = state.offlinePacks.count { it.state is PackDownloadState.Installed }
+        Text(
+            text = "Offline Packs ($installedCount/${state.offlinePacks.size})",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+        )
         Text(
             text = String.format(Locale.US, "%.1f GB free", freeStorageGb),
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.primary,
+            fontWeight = FontWeight.Bold,
         )
     }
-    Spacer(Modifier.height(6.dp))
+
+    if (resumableCount > 0) {
+        Spacer(Modifier.height(8.dp))
+        Button(
+            onClick = controller::resumeAllPausedPacks,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = Color(0xFF059669),
+                contentColor = Color.White,
+            ),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Icon(
+                imageVector = Icons.Default.PlayArrow,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = "Resume Interrupted Downloads ($resumableCount)",
+                fontWeight = FontWeight.Bold,
+            )
+        }
+    }
+
+    Spacer(Modifier.height(8.dp))
+    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        item {
+            VeyoChoicePill(
+                label = "All (${state.offlinePacks.size})",
+                selected = selectedGroup == null,
+                onClick = { selectedGroup = null },
+                compact = true,
+            )
+        }
+        items(groups) { grp ->
+            VeyoChoicePill(
+                label = grp,
+                selected = selectedGroup == grp,
+                onClick = { selectedGroup = if (selectedGroup == grp) null else grp },
+                compact = true,
+            )
+        }
+    }
+
+    Spacer(Modifier.height(8.dp))
     LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        items(state.offlinePacks, key = { it.pack.id }) { status ->
+        items(filteredPacks, key = { it.pack.id }) { status ->
+            val dl = status.state
+            val flags = status.pack.countryCodes.joinToString("") { countryFlagEmoji(it) }
             Column(modifier = Modifier.fillMaxWidth()) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1890,35 +2004,100 @@ private fun OfflinePacksPanel(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = status.pack.name,
+                            text = "$flags ${status.pack.name}",
                             style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Medium,
+                            fontWeight = FontWeight.SemiBold,
                         )
                         Text(
-                            text = "${status.pack.subtitle} (~${status.pack.estimatedSizeMb} MB)",
+                            text = "${status.pack.group} • ${status.pack.subtitle} (~${status.pack.estimatedSizeMb} MB)",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    when (val dl = status.state) {
+                    when (dl) {
                         is PackDownloadState.NotInstalled -> {
-                            OutlinedButton(onClick = { controller.downloadRegionPack(status.pack.id) }) {
-                                Text("Get")
+                            Button(
+                                onClick = { controller.downloadRegionPack(status.pack.id) },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Color(0xFF0284C7),
+                                    contentColor = Color.White,
+                                ),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                            ) {
+                                Text("Get", fontWeight = FontWeight.Bold)
                             }
                         }
                         is PackDownloadState.Downloading -> {
-                            Text(
-                                text = "${dl.progressPercent}%",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(
+                                    text = "${dl.progressPercent}%",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFF0284C7),
+                                )
+                                IconButton(
+                                    onClick = { controller.pauseRegionPack(status.pack.id) },
+                                    modifier = Modifier.size(34.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Pause,
+                                        contentDescription = "Pause download",
+                                        tint = Color(0xFFF59E0B),
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { controller.deleteRegionPack(status.pack.id) },
+                                    modifier = Modifier.size(34.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Delete,
+                                        contentDescription = "Cancel & delete pack",
+                                    )
+                                }
+                            }
+                        }
+                        is PackDownloadState.Paused -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Button(
+                                    onClick = { controller.downloadRegionPack(status.pack.id) },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = Color(0xFF059669),
+                                        contentColor = Color.White,
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.PlayArrow,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(Modifier.width(2.dp))
+                                    Text("Resume ${dl.progressPercent}%", fontWeight = FontWeight.Bold)
+                                }
+                                IconButton(
+                                    onClick = { controller.deleteRegionPack(status.pack.id) },
+                                    modifier = Modifier.size(34.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Delete,
+                                        contentDescription = "Delete partial pack",
+                                    )
+                                }
+                            }
                         }
                         is PackDownloadState.Installed -> {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
-                                    text = "${(dl.sizeBytes / (1024L * 1024L)).coerceAtLeast(1L)} MB",
+                                    text = "✓ ${(dl.sizeBytes / (1024L * 1024L)).coerceAtLeast(1L)} MB",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFF059669),
                                 )
                                 IconButton(onClick = { controller.deleteRegionPack(status.pack.id) }) {
                                     Icon(Icons.Default.Delete, contentDescription = "Delete pack")
@@ -1926,26 +2105,63 @@ private fun OfflinePacksPanel(
                             }
                         }
                         is PackDownloadState.Failed -> {
-                            OutlinedButton(onClick = { controller.downloadRegionPack(status.pack.id) }) {
-                                Text("Retry")
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Button(
+                                    onClick = { controller.downloadRegionPack(status.pack.id) },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = Color(0xFF059669),
+                                        contentColor = Color.White,
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Text("Resume", fontWeight = FontWeight.Bold)
+                                }
+                                IconButton(
+                                    onClick = { controller.deleteRegionPack(status.pack.id) },
+                                    modifier = Modifier.size(34.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Delete,
+                                        contentDescription = "Delete pack",
+                                    )
+                                }
                             }
                         }
                     }
                 }
-                val dlState = status.state
-                if (dlState is PackDownloadState.Downloading) {
-                    Spacer(Modifier.height(4.dp))
-                    LinearProgressIndicator(
-                        progress = { dlState.progressPercent / 100f },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-                if (dlState is PackDownloadState.Failed) {
-                    Text(
-                        text = dlState.reason,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
+                when (dl) {
+                    is PackDownloadState.Downloading -> {
+                        Spacer(Modifier.height(4.dp))
+                        LinearProgressIndicator(
+                            progress = { dl.progressPercent / 100f },
+                            color = Color(0xFF0284C7),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    is PackDownloadState.Paused -> {
+                        Spacer(Modifier.height(4.dp))
+                        LinearProgressIndicator(
+                            progress = { dl.progressPercent / 100f },
+                            color = Color(0xFFF59E0B),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Text(
+                            text = "Paused at ${dl.progressPercent}% (already downloaded tiles are saved — tap Resume to continue)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFFF59E0B),
+                        )
+                    }
+                    is PackDownloadState.Failed -> {
+                        Text(
+                            text = dl.reason,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    else -> Unit
                 }
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
@@ -1981,8 +2197,14 @@ private fun RoutePanel(
         allSections.filter { it.type == selectedCategory }
     }
 
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        item {
+    Column(modifier = Modifier.fillMaxSize()) {
+        LazyColumn(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            item {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1991,7 +2213,8 @@ private fun RoutePanel(
                 ) {
                     Text("Route Overview", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        FilterChip(
+                        VeyoChoicePill(
+                            label = "Fastest",
                             selected = state.routeOptimization == RouteOptimization.FASTEST,
                             onClick = {
                                 controller.setRouteOptimization(
@@ -1999,9 +2222,10 @@ private fun RoutePanel(
                                     recalculateImmediately = true,
                                 )
                             },
-                            label = { Text("Fastest", style = MaterialTheme.typography.labelSmall) },
+                            compact = true,
                         )
-                        FilterChip(
+                        VeyoChoicePill(
+                            label = "Shortest",
                             selected = state.routeOptimization == RouteOptimization.SHORTEST,
                             onClick = {
                                 controller.setRouteOptimization(
@@ -2009,7 +2233,7 @@ private fun RoutePanel(
                                     recalculateImmediately = true,
                                 )
                             },
-                            label = { Text("Shortest", style = MaterialTheme.typography.labelSmall) },
+                            compact = true,
                         )
                     }
                 }
@@ -2107,15 +2331,13 @@ private fun RoutePanel(
                     }
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         items(state.avoidedRouteSections, key = { it.id }) { avoided ->
-                            FilterChip(
+                            VeyoChoicePill(
+                                label = "${avoided.label} ✕",
                                 selected = true,
+                                activeColor = Color(0xFFDC2626),
+                                showCheckWhenSelected = false,
                                 onClick = { controller.removeAvoidedSection(avoided.id) },
-                                label = {
-                                    Text(
-                                        text = "${avoided.label} ✕",
-                                        style = MaterialTheme.typography.labelSmall,
-                                    )
-                                },
+                                compact = true,
                             )
                         }
                     }
@@ -2143,10 +2365,11 @@ private fun RoutePanel(
                 )
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     items(filterChips) { (cat, label) ->
-                        FilterChip(
+                        VeyoChoicePill(
+                            label = label,
                             selected = selectedCategory == cat,
                             onClick = { selectedCategory = cat },
-                            label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+                            compact = true,
                         )
                     }
                 }
@@ -2171,6 +2394,90 @@ private fun RoutePanel(
                     item = section,
                     onClick = { controller.focusOnCorridorItem(section, openedFromOverview = true) },
                 )
+            }
+        }
+        }
+
+        Spacer(Modifier.height(8.dp))
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+        Spacer(Modifier.height(10.dp))
+
+        // Pinned Start / Demo / Map action bar right inside Route Overview (no need to press X first!)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (state.isLiveDrivingActive) {
+                Button(
+                    onClick = controller::closeActivePanel,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFF0284C7),
+                        contentColor = Color.White,
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.weight(1.3f),
+                ) {
+                    Icon(Icons.Default.Navigation, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Resume Map", fontWeight = FontWeight.Bold)
+                }
+                OutlinedButton(
+                    onClick = controller::stopLiveNavigation,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(Icons.Default.Stop, contentDescription = null, tint = Color(0xFFDC2626), modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Stop", color = Color(0xFFDC2626), fontWeight = FontWeight.Bold)
+                }
+            } else {
+                Button(
+                    onClick = controller::startLiveNavigation,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFF059669),
+                        contentColor = Color.White,
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 11.dp),
+                    modifier = Modifier.weight(1.25f),
+                ) {
+                    Icon(Icons.Default.Navigation, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("Start", fontWeight = FontWeight.Bold)
+                }
+                Button(
+                    onClick = controller::toggleDemoDrive,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFF0284C7),
+                        contentColor = Color.White,
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 11.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(
+                        imageVector = if (state.isDemoDriving) Icons.Default.Pause else Icons.Default.PlayArrow,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(3.dp))
+                    Text(if (state.isDemoDriving) "Pause" else "Demo", fontWeight = FontWeight.Bold)
+                }
+                OutlinedButton(
+                    onClick = controller::cycleDemoSpeedMultiplier,
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 11.dp),
+                ) {
+                    Text("${state.demoSpeedMultiplier.toInt()}×", fontWeight = FontWeight.Bold)
+                }
+                OutlinedButton(
+                    onClick = controller::closeActivePanel,
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 11.dp),
+                ) {
+                    Text("Map", fontWeight = FontWeight.SemiBold)
+                }
             }
         }
     }
@@ -2279,7 +2586,7 @@ private fun RouteDecisionSectionRow(
         CorridorItemType.TOLL -> Triple(Icons.Default.EuroSymbol, Color(0xFFD97706), "Toll")
         CorridorItemType.CAR_TRAIN -> Triple(Icons.Default.Train, Color(0xFF4F46E5), "Car Train")
         CorridorItemType.FERRY -> Triple(Icons.Default.DirectionsBoat, Color(0xFF0284C7), "Ferry")
-        CorridorItemType.TUNNEL -> Triple(Icons.Default.Subway, Color(0xFF7C3AED), "Tunnel")
+        CorridorItemType.TUNNEL -> Triple(Icons.Default.Subway, Color(0xFF0EA5E9), "Tunnel")
         else -> Triple(Icons.Default.Public, Color(0xFF0EA5E9), item.type.name)
     }
 
@@ -2302,15 +2609,24 @@ private fun RouteDecisionSectionRow(
             Surface(
                 shape = CircleShape,
                 color = badgeColor,
+                border = if (item.type == CorridorItemType.TUNNEL) BorderStroke(1.5.dp, Color.White) else null,
                 modifier = Modifier.size(30.dp),
             ) {
                 Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = typeTag,
-                        tint = Color.White,
-                        modifier = Modifier.size(17.dp),
-                    )
+                    if (item.type == CorridorItemType.TUNNEL) {
+                        TunnelPortalIcon(
+                            modifier = Modifier.size(18.dp),
+                            portalColor = Color.White,
+                            interiorColor = Color(0xFF0EA5E9),
+                        )
+                    } else {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = typeTag,
+                            tint = Color.White,
+                            modifier = Modifier.size(17.dp),
+                        )
+                    }
                 }
             }
             Column(modifier = Modifier.weight(1f)) {
@@ -2532,199 +2848,6 @@ private fun TrafficPanel(
                     }
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun VehiclePanel(
-    state: NavigationUiState,
-    controller: NavigationController,
-) {
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("Vehicle & Toll Policy", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                Button(
-                    onClick = controller::applyRouteSettings,
-                    enabled = !state.isRouting,
-                ) {
-                    Text(if (state.hasPendingRouteSettings) "OK • Recalculate" else "OK")
-                }
-            }
-        }
-        item {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(
-                    selected = state.vehicleProfile.type == VehicleType.CAR,
-                    onClick = { controller.selectVehicleProfile(VehicleProfile.defaultCar()) },
-                    label = { Text("Car (Auto)") },
-                )
-                FilterChip(
-                    selected = state.vehicleProfile.type == VehicleType.CAMPER,
-                    onClick = { controller.selectVehicleProfile(VehicleProfile.defaultCamper()) },
-                    label = { Text("Camper") },
-                )
-            }
-        }
-        if (state.vehicleProfile.type == VehicleType.CAMPER) {
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    DimensionStepper(
-                        label = "H ${state.vehicleProfile.heightMeters}m",
-                        onMinus = { controller.adjustVehicleDimensions(heightDeltaMeters = -0.1) },
-                        onPlus = { controller.adjustVehicleDimensions(heightDeltaMeters = 0.1) },
-                        modifier = Modifier.weight(1f),
-                    )
-                    DimensionStepper(
-                        label = "L ${state.vehicleProfile.lengthMeters}m",
-                        onMinus = { controller.adjustVehicleDimensions(lengthDeltaMeters = -0.2) },
-                        onPlus = { controller.adjustVehicleDimensions(lengthDeltaMeters = 0.2) },
-                        modifier = Modifier.weight(1f),
-                    )
-                    DimensionStepper(
-                        label = "${String.format(Locale.US, "%.1ft", state.vehicleProfile.weightKg / 1000.0)}",
-                        onMinus = { controller.adjustVehicleDimensions(weightDeltaKg = -250.0) },
-                        onPlus = { controller.adjustVehicleDimensions(weightDeltaKg = 250.0) },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-            }
-        }
-        item {
-            Text(
-                text = "Route Optimization",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                FilterChip(
-                    selected = state.routeOptimization == RouteOptimization.FASTEST,
-                    onClick = { controller.setRouteOptimization(RouteOptimization.FASTEST, recalculateImmediately = false) },
-                    label = { Text("Fastest (time)") },
-                )
-                FilterChip(
-                    selected = state.routeOptimization == RouteOptimization.SHORTEST,
-                    onClick = { controller.setRouteOptimization(RouteOptimization.SHORTEST, recalculateImmediately = false) },
-                    label = { Text("Shortest (distance)") },
-                )
-            }
-        }
-        item {
-            Text(
-                text = "Default Tolls & Vignettes",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf(TollHandling.WARN, TollHandling.PENALIZE, TollHandling.AVOID).forEach { mode ->
-                    FilterChip(
-                        selected = state.tollHandling == mode,
-                        onClick = { controller.setTollHandling(mode) },
-                        label = { Text(mode.name.lowercase().replaceFirstChar { it.uppercase() }) },
-                    )
-                }
-            }
-        }
-        item {
-            Text(
-                text = "Per-Country Vignettes & Tolls (tap: Pass ✓ → Avoid ✕ → Default)",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            val countries = listOf("CH", "AT", "IT", "FR", "SI", "HU", "RO", "NO", "SE", "DE")
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(countries) { code ->
-                    val override = state.countryTollOverrides[code]
-                    val badge = when (override) {
-                        TollHandling.ALLOW -> "$code ✓"
-                        TollHandling.AVOID -> "$code ✕"
-                        else -> code
-                    }
-                    FilterChip(
-                        selected = override != null,
-                        onClick = { controller.cycleCountryTollHandling(code) },
-                        label = {
-                            Text(
-                                text = badge,
-                                color = when (override) {
-                                    TollHandling.ALLOW -> Color(0xFF10B981)
-                                    TollHandling.AVOID -> Color(0xFFF43F5E)
-                                    else -> MaterialTheme.colorScheme.onSurface
-                                },
-                                fontWeight = if (override != null) FontWeight.Bold else FontWeight.Normal,
-                            )
-                        },
-                    )
-                }
-            }
-        }
-        item {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "Ferries:",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                FilterChip(
-                    selected = state.vehicleProfile.ferryPreference != FerryPreference.AVOID,
-                    onClick = { controller.setFerryPreference(FerryPreference.ALLOW) },
-                    label = { Text("Allow") },
-                )
-                FilterChip(
-                    selected = state.vehicleProfile.ferryPreference == FerryPreference.AVOID,
-                    onClick = { controller.setFerryPreference(FerryPreference.AVOID) },
-                    label = { Text("Avoid") },
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun DimensionStepper(
-    label: String,
-    onMinus: () -> Unit,
-    onPlus: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Surface(
-        shape = RoundedCornerShape(10.dp),
-        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
-        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-        modifier = modifier,
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text(
-                text = "−",
-                style = MaterialTheme.typography.titleSmall,
-                modifier = Modifier
-                    .clickable(onClick = onMinus)
-                    .padding(horizontal = 6.dp, vertical = 4.dp),
-            )
-            Text(text = label, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
-            Text(
-                text = "+",
-                style = MaterialTheme.typography.titleSmall,
-                modifier = Modifier
-                    .clickable(onClick = onPlus)
-                    .padding(horizontal = 6.dp, vertical = 4.dp),
-            )
         }
     }
 }
@@ -3006,10 +3129,10 @@ private fun TomTomCorridorBadge(
     }
 
     val (icon, bgColor, iconTint) = when (item.type) {
-        CorridorItemType.FUEL -> Triple(Icons.Default.LocalGasStation, Color(0xFF1D4ED8), Color.White)
-        CorridorItemType.PARKING -> Triple(Icons.Default.LocalParking, Color(0xFF059669), Color.White)
+        CorridorItemType.FUEL -> Triple(Icons.Default.LocalGasStation, Color(0xFF0EA5E9), Color.White)
+        CorridorItemType.PARKING -> Triple(Icons.Default.LocalParking, Color(0xFF0284C7), Color.White)
         CorridorItemType.TOLL -> Triple(Icons.Default.EuroSymbol, Color(0xFFD97706), Color.White)
-        CorridorItemType.TUNNEL -> Triple(Icons.Default.Subway, Color(0xFF7C3AED), Color.White)
+        CorridorItemType.TUNNEL -> Triple(Icons.Default.Subway, Color(0xFF0EA5E9), Color.White)
         CorridorItemType.CAR_TRAIN -> Triple(Icons.Default.Train, Color(0xFF4F46E5), Color.White)
         CorridorItemType.FERRY -> Triple(Icons.Default.DirectionsBoat, Color(0xFF0284C7), Color.White)
         CorridorItemType.TRAFFIC -> Triple(Icons.Default.Warning, Color(0xFFDC2626), Color.White)
@@ -3026,12 +3149,20 @@ private fun TomTomCorridorBadge(
         modifier = Modifier.size(if (large) 36.dp else 30.dp),
     ) {
         Box(contentAlignment = Alignment.Center) {
-            Icon(
-                imageVector = icon,
-                contentDescription = item.label,
-                tint = iconTint,
-                modifier = Modifier.size(if (large) 21.dp else 17.dp),
-            )
+            if (item.type == CorridorItemType.TUNNEL) {
+                TunnelPortalIcon(
+                    modifier = Modifier.size(if (large) 22.dp else 18.dp),
+                    portalColor = Color.White,
+                    interiorColor = Color(0xFF0EA5E9),
+                )
+            } else {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = item.label,
+                    tint = iconTint,
+                    modifier = Modifier.size(if (large) 21.dp else 17.dp),
+                )
+            }
         }
     }
 }
@@ -3265,227 +3396,6 @@ private fun formatShortKm(meters: Double): String =
     } else {
         "${meters.toInt()}m"
     }
-
-@Composable
-private fun SettingsPanel(
-    state: NavigationUiState,
-    controller: NavigationController,
-    appVersion: String,
-    nativeCoreStatus: String,
-    powerSnapshot: PowerDiagnosticsSnapshot,
-    onDumpThreads: () -> Unit,
-) {
-    var apiKeyDraft by remember(state.mapTilerApiKey) { mutableStateOf(state.mapTilerApiKey) }
-    var tomTomKeyDraft by remember(state.tomTomApiKey) { mutableStateOf(state.tomTomApiKey) }
-    var showTomTomKeyEditor by remember(state.tomTomApiKey.isBlank()) {
-        mutableStateOf(state.tomTomApiKey.isBlank())
-    }
-
-    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        item {
-            Text("Settings & Diagnostics", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            val ttBadge = if (state.tomTomApiKey.isNotBlank()) {
-                "TomTom Live: Active ✓"
-            } else {
-                "TomTom Live: Tap to add key"
-            }
-            Text(
-                text = "Map: ${state.activeStyle.displayName} • $ttBadge",
-                style = MaterialTheme.typography.labelSmall,
-                color = if (state.tomTomApiKey.isNotBlank()) Color(0xFF10B981) else MaterialTheme.colorScheme.primary,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable { showTomTomKeyEditor = !showTomTomKeyEditor }
-                    .padding(vertical = 2.dp),
-            )
-        }
-        if (showTomTomKeyEditor) {
-            item {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedTextField(
-                        value = tomTomKeyDraft,
-                        onValueChange = { tomTomKeyDraft = it },
-                        label = { Text("TomTom API Key (Traffic & POIs)") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Button(
-                        onClick = {
-                            controller.setTomTomApiKey(tomTomKeyDraft)
-                            if (tomTomKeyDraft.isNotBlank()) {
-                                showTomTomKeyEditor = false
-                            }
-                        },
-                    ) {
-                        Text("Save")
-                    }
-                }
-            }
-        }
-        item {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                MapThemeMode.entries.forEach { mode ->
-                    FilterChip(
-                        selected = state.mapTheme == mode,
-                        onClick = { controller.setMapTheme(mode) },
-                        label = { Text(mode.name.lowercase().replaceFirstChar { it.uppercase() }) },
-                    )
-                }
-            }
-        }
-        item {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                FilterChip(
-                    selected = state.preferredProvider == MapProviderId.MAPTILER,
-                    onClick = { controller.setPreferredProvider(MapProviderId.MAPTILER) },
-                    label = { Text("MapTiler") },
-                )
-                FilterChip(
-                    selected = state.preferredProvider == MapProviderId.OPEN_FREE_MAP,
-                    onClick = { controller.setPreferredProvider(MapProviderId.OPEN_FREE_MAP) },
-                    label = { Text("OpenFreeMap") },
-                )
-                FilterChip(
-                    selected = state.terrainHillshadeEnabled,
-                    onClick = controller::toggleTerrainHillshade,
-                    label = { Text("Relief") },
-                )
-            }
-        }
-        item {
-            Text(
-                text = "Map & Route Bar POIs (tap to toggle)",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(PoiCategory.entries) { cat ->
-                    FilterChip(
-                        selected = cat in state.panPoiCategories,
-                        onClick = { controller.togglePanPoiCategory(cat) },
-                        label = {
-                            Text(
-                                cat.name.lowercase().replace('_', ' ').replaceFirstChar { it.uppercase() },
-                            )
-                        },
-                    )
-                }
-            }
-        }
-        item {
-            Text(
-                text = "Route Bar POI Proximity (no-detour radius)",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf(
-                    CorridorProximityPreset.TIGHT to "Tight (250m)",
-                    CorridorProximityPreset.NORMAL to "Normal",
-                    CorridorProximityPreset.WIDE to "Wide",
-                ).forEach { (preset, label) ->
-                    FilterChip(
-                        selected = state.corridorProximity == preset,
-                        onClick = { controller.setCorridorProximity(preset) },
-                        label = { Text(label) },
-                    )
-                }
-            }
-        }
-        item {
-            Text(
-                text = "Corridor Rail Lookahead & Event Types",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf(50_000.0 to "50 km", 100_000.0 to "100 km", 200_000.0 to "200 km").forEach { (meters, label) ->
-                    FilterChip(
-                        selected = state.corridorLookaheadMeters == meters,
-                        onClick = { controller.setCorridorLookaheadMeters(meters) },
-                        label = { Text(label) },
-                    )
-                }
-            }
-        }
-        item {
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(CorridorItemType.entries) { type ->
-                    FilterChip(
-                        selected = type in state.enabledCorridorTypes,
-                        onClick = { controller.toggleCorridorItemType(type) },
-                        label = {
-                            Text(
-                                type.name.lowercase().replace('_', ' ').replaceFirstChar { it.uppercase() },
-                            )
-                        },
-                    )
-                }
-            }
-        }
-        item {
-            // Live Power, Thermal & Thread Diagnostics for tomorrow's real car drive
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
-                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        val sign = if (powerSnapshot.currentMa >= 0) "+" else ""
-                        Text(
-                            text = "Power: ${powerSnapshot.batteryPercent}% (${powerSnapshot.chargeSource}) • ${sign}${powerSnapshot.currentMa} mA • ${String.format(Locale.US, "%.1f°C", powerSnapshot.temperatureC)}",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            text = "Threads: ${powerSnapshot.threadCount} • Heap: ${powerSnapshot.heapUsedMb} MB • Log: ${powerSnapshot.logFileName}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    OutlinedButton(onClick = onDumpThreads) {
-                        Text("Dump")
-                    }
-                }
-            }
-        }
-        item {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                OutlinedTextField(
-                    value = apiKeyDraft,
-                    onValueChange = { apiKeyDraft = it },
-                    label = { Text("MapTiler API Key (optional)") },
-                    singleLine = true,
-                    modifier = Modifier.weight(1f),
-                )
-                Button(onClick = { controller.setMapTilerApiKey(apiKeyDraft) }) {
-                    Text("Apply")
-                }
-            }
-        }
-        item {
-            Text(
-                text = "Veyo v$appVersion • $nativeCoreStatus",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-    }
-}
 
 @Composable
 private fun MapTapActionMenu(

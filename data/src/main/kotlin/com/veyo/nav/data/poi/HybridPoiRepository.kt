@@ -1,6 +1,8 @@
 package com.veyo.nav.data.poi
 
 import com.google.gson.JsonParser
+import com.veyo.nav.data.network.NetworkTrafficCategory
+import com.veyo.nav.data.network.NetworkTrafficTracker
 import com.veyo.nav.domain.model.AccessPoint
 import com.veyo.nav.domain.model.AccessPointResolver
 import com.veyo.nav.domain.model.AccessPointType
@@ -311,8 +313,16 @@ class HybridPoiRepository(
         }
 
         try {
-            if (conn.responseCode !in 200..299) return@withContext emptyList()
+            if (conn.responseCode !in 200..299) {
+                NetworkTrafficTracker.recordHttpExchange(NetworkTrafficCategory.OTHER, url.toString())
+                return@withContext emptyList()
+            }
             val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            NetworkTrafficTracker.recordHttpExchange(
+                category = NetworkTrafficCategory.OTHER,
+                urlString = url.toString(),
+                responseBodyBytes = body.toByteArray(Charsets.UTF_8).size.toLong(),
+            )
             val array = JsonParser.parseString(body).asJsonArray
             val results = mutableListOf<Poi>()
             for (elem in array) {
@@ -364,8 +374,16 @@ class HybridPoiRepository(
             setRequestProperty("Accept", "application/json")
         }
         try {
-            if (conn.responseCode !in 200..299) return@withContext emptyList()
+            if (conn.responseCode !in 200..299) {
+                NetworkTrafficTracker.recordHttpExchange(NetworkTrafficCategory.OTHER, url.toString())
+                return@withContext emptyList()
+            }
             val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            NetworkTrafficTracker.recordHttpExchange(
+                category = NetworkTrafficCategory.OTHER,
+                urlString = url.toString(),
+                responseBodyBytes = body.toByteArray(Charsets.UTF_8).size.toLong(),
+            )
             val features = JsonParser.parseString(body).asJsonObject.getAsJsonArray("features")
                 ?: return@withContext emptyList()
             val results = mutableListOf<Poi>()
