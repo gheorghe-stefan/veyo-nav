@@ -118,7 +118,11 @@ class CorridorEventProjector(
                 if (proj.crossTrackMeters <= (maxLateralDistanceMeters ?: 800.0)) proj.alongTrackMeters else null
             }
             if (dist != null) {
-                val itemType = if (incident.severity == TrafficSeverity.CLOSED) {
+                val hazardKind = incident.resolvedHazardKind
+                val itemType = if (
+                    hazardKind == TrafficHazardKind.ROAD_CLOSED ||
+                    hazardKind == TrafficHazardKind.LANE_CLOSED
+                ) {
                     CorridorItemType.CLOSED_LANE
                 } else {
                     CorridorItemType.TRAFFIC
@@ -131,6 +135,7 @@ class CorridorEventProjector(
                     details = "+${(incident.delaySeconds / 60L).coerceAtLeast(1L)} min",
                     location = incident.location,
                     lengthMeters = incident.lengthMeters,
+                    hazardKind = hazardKind,
                 )
             }
         }

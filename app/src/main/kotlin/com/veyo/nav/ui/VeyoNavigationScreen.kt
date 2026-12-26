@@ -198,11 +198,13 @@ import com.veyo.nav.domain.model.Poi
 import com.veyo.nav.domain.model.PoiCategory
 import com.veyo.nav.domain.model.PositionSource
 import com.veyo.nav.domain.model.Route
+import com.veyo.nav.domain.model.RouteBarPresentationPolicy
 import com.veyo.nav.domain.model.RouteElevationProfile
 import com.veyo.nav.domain.model.RouteGeometry
 import com.veyo.nav.domain.model.RouteOptimization
 import com.veyo.nav.domain.model.SavedPlace
 import com.veyo.nav.domain.model.TollHandling
+import com.veyo.nav.domain.model.TrafficHazardKind
 import com.veyo.nav.domain.model.TrafficIncident
 import com.veyo.nav.domain.model.TrafficSeverity
 import com.veyo.nav.domain.model.TurnInstruction
@@ -3586,144 +3588,170 @@ private fun SearchPanel(
     state: NavigationUiState,
     controller: NavigationController,
 ) {
-    Column(modifier = Modifier.fillMaxSize()) {
-        Surface(
-            shape = RoundedCornerShape(12.dp),
-            color = Color(0xFFF59E0B).copy(alpha = 0.14f),
-            border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.6f)),
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { controller.togglePanel(NavPanel.SAVED_PLACES) },
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+    val quickCategories = listOf(
+        PoiCategory.FUEL to "Fuel",
+        PoiCategory.PARKING to "Parkings",
+        PoiCategory.CAMPING to "Campings",
+        PoiCategory.REST_AREA to "Rest Areas",
+        PoiCategory.RESTAURANT to "Restaurants",
+        PoiCategory.EV_CHARGING to "EV",
+        PoiCategory.CITY_CENTER to "Cities",
+    )
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        item(key = "search-saved-places") {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = Color(0xFFF59E0B).copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.6f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { controller.togglePanel(NavPanel.SAVED_PLACES) },
             ) {
-                Icon(
-                    imageVector = Icons.Default.Star,
-                    contentDescription = null,
-                    tint = Color(0xFFF59E0B),
-                    modifier = Modifier.size(18.dp),
-                )
-                Text(
-                    text = "Saved Places (${state.savedPlaces.size})",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-            }
-        }
-        Spacer(Modifier.height(8.dp))
-        Text(
-            text = if (state.tomTomApiKey.isNotBlank()) {
-                "TomTom + OpenStreetMap • Tap a result to view on map, then tap pin to route"
-            } else {
-                "OpenStreetMap (Nominatim/Photon) • Coordinates work offline"
-            },
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Spacer(Modifier.height(6.dp))
-        OutlinedTextField(
-            value = state.searchQuery,
-            onValueChange = controller::onSearchQueryChanged,
-            placeholder = { Text("Street, city, POI, or 47.5031, 9.7471") },
-            singleLine = true,
-            trailingIcon = {
-                if (state.isSearching) {
-                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                } else if (state.searchQuery.isNotEmpty()) {
-                    IconButton(onClick = { controller.onSearchQueryChanged("") }) {
-                        Icon(Icons.Default.Close, contentDescription = "Clear")
-                    }
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Star,
+                        contentDescription = null,
+                        tint = Color(0xFFF59E0B),
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = "Saved Places (${state.savedPlaces.size})",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
                 }
-            },
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Spacer(Modifier.height(6.dp))
-        val quickCategories = listOf(
-            PoiCategory.FUEL to "Fuel",
-            PoiCategory.PARKING to "Parkings",
-            PoiCategory.CAMPING to "Campings",
-            PoiCategory.REST_AREA to "Rest Areas",
-            PoiCategory.RESTAURANT to "Restaurants",
-            PoiCategory.EV_CHARGING to "EV",
-            PoiCategory.CITY_CENTER to "Cities",
-        )
-        FlowRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            quickCategories.forEach { (category, label) ->
-                VeyoChoicePill(
-                    label = label,
-                    selected = state.selectedPoiCategory == category,
-                    onClick = { controller.onSearchCategorySelected(category) },
-                    compact = true,
-                )
             }
         }
-        Spacer(Modifier.height(6.dp))
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
+        item(key = "search-caption") {
             Text(
-                text = "Radius:",
+                text = if (state.tomTomApiKey.isNotBlank()) {
+                    "TomTom + OpenStreetMap • Tap a result to view on map, then tap pin to route"
+                } else {
+                    "OpenStreetMap (Nominatim/Photon) • Coordinates work offline"
+                },
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            listOf(5, 20, 50).forEach { km ->
-                VeyoChoicePill(
-                    label = "$km km",
-                    selected = state.searchRadiusKm == km,
-                    onClick = { controller.onSearchRadiusSelected(km) },
-                    compact = true,
+        }
+        item(key = "search-input") {
+            OutlinedTextField(
+                value = state.searchQuery,
+                onValueChange = controller::onSearchQueryChanged,
+                placeholder = { Text("Street, city, POI, or 47.5031, 9.7471") },
+                singleLine = true,
+                trailingIcon = {
+                    if (state.isSearching) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    } else if (state.searchQuery.isNotEmpty()) {
+                        IconButton(onClick = { controller.onSearchQueryChanged("") }) {
+                            Icon(Icons.Default.Close, contentDescription = "Clear")
+                        }
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        item(key = "search-categories") {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                quickCategories.forEach { (category, label) ->
+                    VeyoChoicePill(
+                        label = label,
+                        selected = state.selectedPoiCategory == category,
+                        onClick = { controller.onSearchCategorySelected(category) },
+                        compact = true,
+                    )
+                }
+            }
+        }
+        item(key = "search-radius") {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = "Radius:",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                listOf(5, 20, 50).forEach { km ->
+                    VeyoChoicePill(
+                        label = "$km km",
+                        selected = state.searchRadiusKm == km,
+                        onClick = { controller.onSearchRadiusSelected(km) },
+                        compact = true,
+                    )
+                }
+            }
+        }
+        if (state.searchResults.isNotEmpty()) {
+            item(key = "search-results-header") {
+                Column(modifier = Modifier.fillMaxWidth().padding(top = 4.dp)) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "Results (${state.searchResults.size})",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+        } else if (state.searchQuery.isNotBlank() && !state.isSearching) {
+            item(key = "search-empty-hint") {
+                Text(
+                    text = "No results found yet.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(vertical = 8.dp),
                 )
             }
         }
-        Spacer(Modifier.height(6.dp))
-        LazyColumn(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            items(state.searchResults, key = { it.id }) { poi ->
-                val distance = RouteGeometry.distanceMeters(state.vehiclePosition, poi.centroid)
-                val resolvedAp = AccessPointResolver.resolve(poi, state.vehicleProfile)
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable { controller.onPoiSelected(poi) }
-                        .padding(vertical = 8.dp, horizontal = 4.dp),
+        items(state.searchResults, key = { it.id }) { poi ->
+            val distance = RouteGeometry.distanceMeters(state.vehiclePosition, poi.centroid)
+            val resolvedAp = AccessPointResolver.resolve(poi, state.vehicleProfile)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable { controller.onPoiSelected(poi) }
+                    .padding(vertical = 8.dp, horizontal = 4.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            text = poi.name,
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Text(
-                            text = formatDistance(distance),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                    }
-                    val apHint = resolvedAp?.label?.let { " • Access: $it" }.orEmpty()
                     Text(
-                        text = "${poi.category.name.lowercase().replace('_', ' ')}$apHint • Tap to view on map",
+                        text = poi.name,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = formatDistance(distance),
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = MaterialTheme.colorScheme.primary,
                     )
                 }
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                val apHint = resolvedAp?.label?.let { " • Access: $it" }.orEmpty()
+                Text(
+                    text = "${poi.category.name.lowercase().replace('_', ' ')}$apHint • Tap to view on map",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
         }
     }
 }
@@ -5105,11 +5133,14 @@ private fun CorridorRailOverlay(
     wideMode: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
-    val railWidth = if (wideMode) 86.dp else 64.dp
+    val railWidth = if (wideMode) 88.dp else 76.dp
+    val spineX = if (wideMode) 18.dp else 15.dp
     val spineWidth = if (wideMode) 8.dp else 6.dp
     val stretchWidth = if (wideMode) 11.dp else 8.dp
-    val badgeRadius = if (wideMode) 23f else 19.5f
-    val flagHalfH = if (wideMode) 12f else 10f
+    val badgeRadius = if (wideMode) 21f else 18f
+    val borderHalfH = if (wideMode) 35f else 30f
+    val flagHalfH = if (wideMode) 21f else 18f
+    val pointDotRadiusDp = if (wideMode) 5.2f else 4.5f
     val bgColor = Color(0xFF0C1526)
 
     val density = LocalDensity.current
@@ -5177,9 +5208,9 @@ private fun CorridorRailOverlay(
             val atFinishTop = displayTotalTrackDp > 0f && viewTopTrackDp >= (displayTotalTrackDp - 2f)
             val remainingTotalMeters = (totalRouteLengthMeters - currentRouteDistanceMeters).coerceAtLeast(0.0)
             val topLabel = when {
-                atFinishTop && remainingTotalMeters < 25.0 -> "Finish"
-                atFinishTop -> formatShortKm(remainingTotalMeters)
-                else -> formatShortKm(aheadAtTopMeters)
+                atFinishTop && remainingTotalMeters < 15.0 -> "Finish"
+                atFinishTop -> RouteBarPresentationPolicy.formatDistance(remainingTotalMeters)
+                else -> RouteBarPresentationPolicy.formatDistance(aheadAtTopMeters)
             }
 
             Column(
@@ -5250,6 +5281,19 @@ private fun CorridorRailOverlay(
                 }
 
                 // Continuous 1:1 scrollable virtual route track with soft top/bottom fades
+                val isScrolled = clampedScrollDp > 2f
+                val visiblePlacements = track.nodes.mapNotNull { node ->
+                    val placement = RouteBarPresentationPolicy.computeNodePlacement(
+                        item = node.item,
+                        startTrackDp = node.startPositionDp.toFloat() * stretchScale,
+                        endTrackDp = node.endPositionDp.toFloat() * stretchScale,
+                        currentRouteDistanceMeters = currentRouteDistanceMeters,
+                        viewBottomTrackDp = viewBottomTrackDp,
+                        viewTopTrackDp = viewTopTrackDp,
+                        isScrolled = isScrolled,
+                    )
+                    if (placement.isVisible) node to placement else null
+                }
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -5258,11 +5302,12 @@ private fun CorridorRailOverlay(
                 ) {
                     val bottomAnchorY = trackAreaHeightDp - bottomPad
                     fun screenY(displayTrackDp: Float): Float = bottomAnchorY - (displayTrackDp - viewBottomTrackDp)
+                    val finishVisible = displayTotalTrackDp in viewBottomTrackDp..(viewTopTrackDp + 24f)
 
                     Canvas(modifier = Modifier.fillMaxSize()) {
-                        val cx = size.width / 2f
+                        val cx = spineX.toPx()
                         val spineTopY = screenY(displayTotalTrackDp).coerceIn(0f, size.height / density.density).dp.toPx()
-                        val spineBottomY = screenY(0f).coerceIn(0f, size.height / density.density).dp.toPx()
+                        val spineBottomY = screenY(viewBottomTrackDp).coerceIn(0f, size.height / density.density).dp.toPx()
 
                         if (spineBottomY > spineTopY) {
                             drawLine(
@@ -5274,24 +5319,21 @@ private fun CorridorRailOverlay(
                             )
                         }
 
-                        val cullMin = viewBottomTrackDp - 48f
-                        val cullMax = viewTopTrackDp + 48f
-                        track.nodes.forEach { node ->
+                        // Highlighted unobstructed stretch bars directly on the spine
+                        visiblePlacements.forEach { (node, placement) ->
                             val item = node.item
-                            if (item.lengthMeters <= 0.0) return@forEach
-                            val nStart = node.startPositionDp.toFloat() * stretchScale
-                            val nEnd = node.endPositionDp.toFloat() * stretchScale
-                            if (nEnd < cullMin || nStart > cullMax) return@forEach
+                            if (!RouteBarPresentationPolicy.isStretchEvent(item)) return@forEach
 
-                            val yStart = screenY(nStart).dp.toPx()
-                            val yEnd = screenY(nEnd).dp.toPx().coerceAtMost(yStart - 10.dp.toPx())
-                            val barColor = when (item.type) {
-                                CorridorItemType.TRAFFIC -> Color(0xFFEF4444)
-                                CorridorItemType.CLOSED_LANE -> Color.White
-                                CorridorItemType.TOLL -> Color(0xFFF59E0B)
-                                CorridorItemType.TUNNEL -> Color(0xFF475569)
-                                CorridorItemType.CAR_TRAIN -> Color(0xFF4F46E5)
-                                CorridorItemType.FERRY -> Color(0xFF0284C7)
+                            val yStart = screenY(placement.visibleStartDp).dp.toPx()
+                            val yEnd = screenY(placement.visibleEndDp).dp.toPx().coerceAtMost(yStart - 8.dp.toPx())
+                            val barColor = when {
+                                item.hazardKind != null -> hazardAccentColor(item.hazardKind!!)
+                                item.type == CorridorItemType.TRAFFIC -> Color(0xFFF87171)
+                                item.type == CorridorItemType.CLOSED_LANE -> Color.White
+                                item.type == CorridorItemType.TOLL -> Color(0xFFF59E0B)
+                                item.type == CorridorItemType.TUNNEL -> Color(0xFF64748B)
+                                item.type == CorridorItemType.CAR_TRAIN -> Color(0xFF6366F1)
+                                item.type == CorridorItemType.FERRY -> Color(0xFF0EA5E9)
                                 else -> Color(0xFF38BDF8)
                             }
                             drawLine(
@@ -5301,7 +5343,9 @@ private fun CorridorRailOverlay(
                                 strokeWidth = stretchWidth.toPx(),
                                 cap = StrokeCap.Round,
                             )
-                            if (item.type == CorridorItemType.CLOSED_LANE) {
+                            if (item.type == CorridorItemType.CLOSED_LANE &&
+                                (item.hazardKind == null || item.hazardKind == TrafficHazardKind.ROAD_CLOSED)
+                            ) {
                                 var y = yEnd + 4.dp.toPx()
                                 while (y < yStart - 4.dp.toPx()) {
                                     drawLine(
@@ -5314,6 +5358,45 @@ private fun CorridorRailOverlay(
                                 }
                             }
                         }
+
+                        // Exact anchor dots on the spine for point POIs
+                        val dotRadiusPx = pointDotRadiusDp.dp.toPx()
+                        visiblePlacements.forEach { (node, placement) ->
+                            if (!RouteBarPresentationPolicy.isPointCallout(node.item)) return@forEach
+                            val yDot = screenY(placement.anchorTrackDp).dp.toPx()
+                            val accent = corridorAccentColor(node.item.type)
+                            drawCircle(
+                                color = accent.copy(alpha = 0.35f),
+                                radius = dotRadiusPx * 1.55f,
+                                center = Offset(cx, yDot),
+                            )
+                            drawCircle(
+                                color = Color.White,
+                                radius = dotRadiusPx,
+                                center = Offset(cx, yDot),
+                            )
+                            drawCircle(
+                                color = accent,
+                                radius = dotRadiusPx,
+                                center = Offset(cx, yDot),
+                                style = Stroke(width = 1.8.dp.toPx()),
+                            )
+                        }
+
+                        // Crisp white finish dot at the top end of the spine
+                        if (finishVisible) {
+                            val yFinish = screenY(displayTotalTrackDp).dp.toPx()
+                            drawCircle(
+                                color = Color(0xFFE2E8F0).copy(alpha = 0.35f),
+                                radius = dotRadiusPx * 1.55f,
+                                center = Offset(cx, yFinish),
+                            )
+                            drawCircle(
+                                color = Color.White,
+                                radius = dotRadiusPx,
+                                center = Offset(cx, yFinish),
+                            )
+                        }
                     }
 
                     // Subtle km tags inside compressed long empty stretches (> 15 km)
@@ -5325,8 +5408,8 @@ private fun CorridorRailOverlay(
                         val pillTop = screenY(pos) - 8f
                         Box(
                             modifier = Modifier
-                                .align(Alignment.TopCenter)
-                                .offset(y = pillTop.dp),
+                                .align(Alignment.TopStart)
+                                .offset(x = 6.dp, y = pillTop.dp),
                         ) {
                             Surface(
                                 shape = RoundedCornerShape(6.dp),
@@ -5334,7 +5417,7 @@ private fun CorridorRailOverlay(
                                 border = BorderStroke(0.75.dp, Color(0xFF64748B).copy(alpha = 0.6f)),
                             ) {
                                 Text(
-                                    text = formatShortKm(hint.distanceMeters),
+                                    text = RouteBarPresentationPolicy.formatDistance(hint.distanceMeters),
                                     fontSize = if (wideMode) 9.sp else 8.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = Color(0xFF94A3B8),
@@ -5344,38 +5427,106 @@ private fun CorridorRailOverlay(
                         }
                     }
 
-                    // Clickable TomTom circular event badges positioned smoothly on the continuous track
-                    val nodeMin = viewBottomTrackDp - 48f
-                    val nodeMax = viewTopTrackDp + 48f
-                    track.nodes.forEach { node ->
-                        val pos = node.startPositionDp.toFloat() * stretchScale
-                        if (pos < nodeMin || pos > nodeMax) return@forEach
+                    // Right-side triangle callout badges for ALL events (point POIs + stretch events)
+                    visiblePlacements.forEach { (node, placement) ->
                         val isSelected = node.item.id == selectedItemId
-                        val badgeTopDp = screenY(pos) - badgeRadius
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopCenter)
-                                .offset(y = badgeTopDp.dp)
-                                .clickable { onItemClick(node.item) },
-                            contentAlignment = Alignment.Center,
+                        val isStretch = RouteBarPresentationPolicy.isStretchEvent(node.item)
+                        val itemHalfH = if (
+                            node.item.type == CorridorItemType.BORDER &&
+                            node.item.fromCountryCode != null &&
+                            node.item.toCountryCode != null
                         ) {
+                            borderHalfH
+                        } else {
+                            badgeRadius
+                        }
+                        val badgeTopDp = screenY(placement.anchorTrackDp) - itemHalfH
+                        val accent = if (isSelected) {
+                            Color(0xFF38BDF8)
+                        } else {
+                            node.item.hazardKind?.let(::hazardAccentColor) ?: corridorAccentColor(node.item.type)
+                        }
+                        val calloutStartX = spineX + if (isStretch) stretchWidth / 2f + 1.dp else pointDotRadiusDp.dp + 1.dp
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .offset(x = calloutStartX, y = badgeTopDp.dp)
+                                .clickable { onItemClick(node.item) },
+                        ) {
+                            Canvas(
+                                modifier = Modifier.size(
+                                    width = if (wideMode) 11.dp else 9.dp,
+                                    height = if (wideMode) 18.dp else 15.dp,
+                                ),
+                            ) {
+                                val w = size.width + 2.dp.toPx()
+                                val h = size.height
+                                val triFill = Path().apply {
+                                    moveTo(0f, h / 2f)
+                                    lineTo(w, 0f)
+                                    lineTo(w, h)
+                                    close()
+                                }
+                                val triStroke = Path().apply {
+                                    moveTo(w, 0f)
+                                    lineTo(0f, h / 2f)
+                                    lineTo(w, h)
+                                }
+                                drawPath(triFill, Color(0xFF15243A).copy(alpha = 0.86f))
+                                drawPath(triFill, accent.copy(alpha = 0.22f))
+                                drawPath(
+                                    triStroke,
+                                    accent,
+                                    style = Stroke(width = 1.6.dp.toPx(), join = StrokeJoin.Round),
+                                )
+                            }
                             TomTomCorridorBadge(
                                 item = node.item,
                                 isSelected = isSelected,
                                 large = wideMode,
+                                modifier = Modifier.offset(x = (-2).dp),
                             )
                         }
                     }
 
-                    // Checkered Finish Flag glides naturally into view at the end of the track (no distance text)
-                    if (displayTotalTrackDp in nodeMin..nodeMax) {
+                    // Checkered Finish Flag as a crisp right-side white triangle callout at end of spine
+                    if (finishVisible) {
                         val flagTopDp = screenY(displayTotalTrackDp) - flagHalfH
-                        Box(
+                        val finishAccent = Color(0xFFE2E8F0)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
-                                .align(Alignment.TopCenter)
-                                .offset(y = flagTopDp.dp),
-                            contentAlignment = Alignment.Center,
+                                .align(Alignment.TopStart)
+                                .offset(x = spineX + pointDotRadiusDp.dp + 1.dp, y = flagTopDp.dp),
                         ) {
+                            Canvas(
+                                modifier = Modifier.size(
+                                    width = if (wideMode) 11.dp else 9.dp,
+                                    height = if (wideMode) 18.dp else 15.dp,
+                                ),
+                            ) {
+                                val w = size.width + 2.dp.toPx()
+                                val h = size.height
+                                val triFill = Path().apply {
+                                    moveTo(0f, h / 2f)
+                                    lineTo(w, 0f)
+                                    lineTo(w, h)
+                                    close()
+                                }
+                                val triStroke = Path().apply {
+                                    moveTo(w, 0f)
+                                    lineTo(0f, h / 2f)
+                                    lineTo(w, h)
+                                }
+                                drawPath(triFill, Color(0xFF15243A).copy(alpha = 0.86f))
+                                drawPath(triFill, finishAccent.copy(alpha = 0.20f))
+                                drawPath(
+                                    triStroke,
+                                    finishAccent,
+                                    style = Stroke(width = 1.6.dp.toPx(), join = StrokeJoin.Round),
+                                )
+                            }
                             CheckeredFinishFlagBadge(large = wideMode)
                         }
                     }
@@ -5405,15 +5556,13 @@ private fun CorridorRailOverlay(
                     )
                 }
 
-                // Bottom TomTom arrow (or scrolled offset pill; tap to smoothly spring back to live position)
-                val isScrolled = clampedScrollDp > 2f
+                // Bottom TomTom arrow directly under spine + quantized distance readout beside it
                 val scrolledAheadMeters = (
                     track.trackDpToDistanceMeters((viewBottomTrackDp / stretchScale).toDouble()) -
                         currentRouteDistanceMeters
                     ).coerceAtLeast(0.0)
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center,
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .height(bottomCapHeightDp.dp)
                         .fillMaxWidth()
@@ -5426,39 +5575,46 @@ private fun CorridorRailOverlay(
                             }
                         },
                 ) {
-                    Canvas(
-                        modifier = Modifier.size(if (wideMode) 22.dp else 18.dp),
+                    Box(
+                        modifier = Modifier.width(spineX * 2f),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        val w = size.width
-                        val h = size.height
-                        val arrowPath = androidx.compose.ui.graphics.Path().apply {
-                            moveTo(w / 2f, h * 0.08f)
-                            lineTo(w * 0.88f, h * 0.88f)
-                            lineTo(w / 2f, h * 0.68f)
-                            lineTo(w * 0.12f, h * 0.88f)
-                            close()
+                        Canvas(
+                            modifier = Modifier.size(if (wideMode) 22.dp else 18.dp),
+                        ) {
+                            val w = size.width
+                            val h = size.height
+                            val arrowPath = androidx.compose.ui.graphics.Path().apply {
+                                moveTo(w / 2f, h * 0.08f)
+                                lineTo(w * 0.88f, h * 0.88f)
+                                lineTo(w / 2f, h * 0.68f)
+                                lineTo(w * 0.12f, h * 0.88f)
+                                close()
+                            }
+                            drawPath(
+                                path = arrowPath,
+                                color = VeyoHudCyanGlow,
+                            )
+                            drawPath(
+                                path = arrowPath,
+                                color = Color(0xFFE0F2FE),
+                                style = androidx.compose.ui.graphics.drawscope.Stroke(
+                                    width = 1.6.dp.toPx(),
+                                    join = androidx.compose.ui.graphics.StrokeJoin.Round,
+                                ),
+                            )
                         }
-                        drawPath(
-                            path = arrowPath,
-                            color = VeyoHudCyanGlow,
-                        )
-                        drawPath(
-                            path = arrowPath,
-                            color = Color(0xFFE0F2FE),
-                            style = androidx.compose.ui.graphics.drawscope.Stroke(
-                                width = 1.6.dp.toPx(),
-                                join = androidx.compose.ui.graphics.StrokeJoin.Round,
-                            ),
-                        )
                     }
                     Text(
                         text = if (isScrolled) {
-                            "+${formatShortKm(scrolledAheadMeters)}"
+                            "+${RouteBarPresentationPolicy.formatDistance(scrolledAheadMeters)}"
                         } else {
-                            nearestUpcomingMeters?.let { formatShortKm(it) } ?: "—"
+                            nearestUpcomingMeters?.let { RouteBarPresentationPolicy.formatDistance(it) } ?: "—"
                         },
-                        fontSize = if (wideMode) 15.5.sp else 13.5.sp,
+                        fontSize = if (wideMode) 14.5.sp else 12.5.sp,
                         fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false,
                         color = if (isScrolled) VeyoHudCyanGlow else Color.White,
                     )
                 }
@@ -5479,7 +5635,14 @@ private enum class Set3NeonGlyph {
     TOLL,
     CAR_TRAIN,
     TRAFFIC_HAZARD,
-    CLOSED_LANE,
+    TRAFFIC_QUEUE,
+    ROAD_CLOSED,
+    LANE_CLOSED,
+    ROADWORKS,
+    ICE_SNOW,
+    RAIN_FLOOD,
+    FOG,
+    WIND,
 }
 
 @Composable
@@ -5625,7 +5788,7 @@ private fun Set3NeonGlyphCanvas(
                 drawLine(accentColor, Offset(cx, cy - 7f * u), Offset(cx, cy + 5.5f * u), st.width, StrokeCap.Round)
                 drawCircle(accentColor, radius = 2.6f * u, center = Offset(cx, cy + 11.5f * u))
             }
-            Set3NeonGlyph.CLOSED_LANE -> {
+            Set3NeonGlyph.ROAD_CLOSED -> {
                 drawRoundRect(
                     accentColor,
                     Offset(cx - 20f * u, cy - 5.5f * u),
@@ -5633,6 +5796,127 @@ private fun Set3NeonGlyphCanvas(
                     CornerRadius(3.5f * u),
                     style = st,
                 )
+            }
+            Set3NeonGlyph.LANE_CLOSED -> {
+                drawLine(accentColor, Offset(cx - 13f * u, cy - 21f * u), Offset(cx - 13f * u, cy + 21f * u), st.width, StrokeCap.Round)
+                drawLine(accentColor, Offset(cx, cy - 19f * u), Offset(cx, cy - 10f * u), thin.width, StrokeCap.Round)
+                drawLine(accentColor, Offset(cx, cy - 4f * u), Offset(cx, cy + 5f * u), thin.width, StrokeCap.Round)
+                drawLine(accentColor, Offset(cx, cy + 12f * u), Offset(cx, cy + 20f * u), thin.width, StrokeCap.Round)
+                val merge = Path().apply {
+                    moveTo(cx + 13f * u, cy + 21f * u)
+                    lineTo(cx + 13f * u, cy + 6f * u)
+                    quadraticTo(cx + 13f * u, cy - 3f * u, cx + 2f * u, cy - 9f * u)
+                }
+                drawPath(merge, accentColor, style = st)
+                drawLine(accentColor, Offset(cx + 7f * u, cy - 20f * u), Offset(cx + 19f * u, cy - 8f * u), st.width, StrokeCap.Round)
+                drawLine(accentColor, Offset(cx + 19f * u, cy - 20f * u), Offset(cx + 7f * u, cy - 8f * u), st.width, StrokeCap.Round)
+            }
+            Set3NeonGlyph.ROADWORKS -> {
+                val cone = Path().apply {
+                    moveTo(cx - 5f * u, cy - 20f * u)
+                    lineTo(cx + 5f * u, cy - 20f * u)
+                    lineTo(cx + 15f * u, cy + 17f * u)
+                    lineTo(cx - 15f * u, cy + 17f * u)
+                    close()
+                }
+                drawPath(cone, accentColor, style = st)
+                drawLine(accentColor, Offset(cx - 21f * u, cy + 17f * u), Offset(cx + 21f * u, cy + 17f * u), st.width, StrokeCap.Round)
+                drawLine(accentColor, Offset(cx - 8f * u, cy - 7f * u), Offset(cx + 8f * u, cy - 7f * u), thin.width, StrokeCap.Round)
+                drawLine(accentColor, Offset(cx - 11f * u, cy + 3f * u), Offset(cx + 11f * u, cy + 3f * u), thin.width, StrokeCap.Round)
+            }
+            Set3NeonGlyph.TRAFFIC_QUEUE -> {
+                val backCar = Path().apply {
+                    moveTo(cx - 11f * u, cy - 10f * u)
+                    lineTo(cx - 5f * u, cy - 19f * u)
+                    lineTo(cx + 13f * u, cy - 19f * u)
+                    lineTo(cx + 19f * u, cy - 10f * u)
+                    lineTo(cx + 22f * u, cy - 10f * u)
+                    lineTo(cx + 22f * u, cy - 2f * u)
+                }
+                drawPath(backCar, accentColor, style = thin)
+                drawLine(accentColor, Offset(cx - 9f * u, cy - 10f * u), Offset(cx + 18f * u, cy - 10f * u), thin.width, StrokeCap.Round)
+                val frontCar = Path().apply {
+                    moveTo(cx - 19f * u, cy + 4f * u)
+                    lineTo(cx - 12f * u, cy - 5f * u)
+                    lineTo(cx + 7f * u, cy - 5f * u)
+                    lineTo(cx + 13f * u, cy + 4f * u)
+                    lineTo(cx + 18f * u, cy + 4f * u)
+                    lineTo(cx + 18f * u, cy + 15f * u)
+                    lineTo(cx - 22f * u, cy + 15f * u)
+                    lineTo(cx - 22f * u, cy + 4f * u)
+                    close()
+                }
+                drawPath(frontCar, accentColor, style = st)
+                drawLine(accentColor, Offset(cx - 18f * u, cy + 4f * u), Offset(cx + 12f * u, cy + 4f * u), thin.width, StrokeCap.Round)
+                drawCircle(accentColor, radius = 3.5f * u, center = Offset(cx - 13f * u, cy + 16f * u), style = thin)
+                drawCircle(accentColor, radius = 3.5f * u, center = Offset(cx + 7f * u, cy + 16f * u), style = thin)
+            }
+            Set3NeonGlyph.ICE_SNOW -> {
+                val armR = 22f * u
+                val branchR = 12.5f * u
+                val twigLen = 6f * u
+                for (i in 0 until 6) {
+                    val angle = Math.toRadians((i * 60).toDouble())
+                    val cos = kotlin.math.cos(angle).toFloat()
+                    val sin = kotlin.math.sin(angle).toFloat()
+                    drawLine(accentColor, Offset(cx, cy), Offset(cx + cos * armR, cy + sin * armR), thin.width, StrokeCap.Round)
+                    val bx = cx + cos * branchR
+                    val by = cy + sin * branchR
+                    val a1 = Math.toRadians((i * 60 + 48).toDouble())
+                    val a2 = Math.toRadians((i * 60 - 48).toDouble())
+                    drawLine(
+                        accentColor,
+                        Offset(bx, by),
+                        Offset(bx + kotlin.math.cos(a1).toFloat() * twigLen, by + kotlin.math.sin(a1).toFloat() * twigLen),
+                        thin.width,
+                        StrokeCap.Round,
+                    )
+                    drawLine(
+                        accentColor,
+                        Offset(bx, by),
+                        Offset(bx + kotlin.math.cos(a2).toFloat() * twigLen, by + kotlin.math.sin(a2).toFloat() * twigLen),
+                        thin.width,
+                        StrokeCap.Round,
+                    )
+                }
+            }
+            Set3NeonGlyph.RAIN_FLOOD -> {
+                val cloud = Path().apply {
+                    moveTo(cx - 15f * u, cy + 2f * u)
+                    quadraticTo(cx - 24f * u, cy + 2f * u, cx - 22f * u, cy - 8f * u)
+                    quadraticTo(cx - 19f * u, cy - 15f * u, cx - 9f * u, cy - 14f * u)
+                    quadraticTo(cx - 2f * u, cy - 25f * u, cx + 10f * u, cy - 16f * u)
+                    quadraticTo(cx + 21f * u, cy - 15f * u, cx + 21f * u, cy - 5f * u)
+                    quadraticTo(cx + 22f * u, cy + 2f * u, cx + 13f * u, cy + 2f * u)
+                    close()
+                }
+                drawPath(cloud, accentColor, style = st)
+                drawLine(accentColor, Offset(cx - 11f * u, cy + 10f * u), Offset(cx - 15f * u, cy + 20f * u), thin.width, StrokeCap.Round)
+                drawLine(accentColor, Offset(cx + 1f * u, cy + 10f * u), Offset(cx - 3f * u, cy + 20f * u), thin.width, StrokeCap.Round)
+                drawLine(accentColor, Offset(cx + 13f * u, cy + 10f * u), Offset(cx + 9f * u, cy + 20f * u), thin.width, StrokeCap.Round)
+            }
+            Set3NeonGlyph.FOG -> {
+                for (dy in listOf(-11f, 0f, 11f)) {
+                    val fog = Path().apply {
+                        moveTo(cx - 21f * u, cy + dy * u)
+                        cubicTo(cx - 9f * u, cy + (dy - 4.5f) * u, cx + 9f * u, cy + (dy + 4.5f) * u, cx + 21f * u, cy + dy * u)
+                    }
+                    drawPath(fog, accentColor, style = st)
+                }
+            }
+            Set3NeonGlyph.WIND -> {
+                val g1 = Path().apply {
+                    moveTo(cx - 22f * u, cy - 5f * u)
+                    lineTo(cx + 8f * u, cy - 5f * u)
+                    cubicTo(cx + 20f * u, cy - 5f * u, cx + 21f * u, cy - 19f * u, cx + 10f * u, cy - 18f * u)
+                }
+                val g2 = Path().apply {
+                    moveTo(cx - 18f * u, cy + 6f * u)
+                    lineTo(cx + 11f * u, cy + 6f * u)
+                    cubicTo(cx + 23f * u, cy + 6f * u, cx + 22f * u, cy + 19f * u, cx + 11f * u, cy + 18f * u)
+                }
+                drawPath(g1, accentColor, style = st)
+                drawPath(g2, accentColor, style = st)
             }
             Set3NeonGlyph.FUEL -> {
                 drawRoundRect(accentColor, Offset(cx - 19f * u, cy - 21f * u), Size(24f * u, 43f * u), CornerRadius(3.5f * u), style = st)
@@ -5849,53 +6133,121 @@ private fun CheckeredFinishFlagBadge(large: Boolean) {
     }
 }
 
+private fun hazardAccentColor(kind: TrafficHazardKind): Color = when (kind) {
+    TrafficHazardKind.ROAD_CLOSED,
+    TrafficHazardKind.HEAVY_TRAFFIC,
+    TrafficHazardKind.ACCIDENT,
+    -> Color(0xFFF87171)
+    TrafficHazardKind.LANE_CLOSED,
+    TrafficHazardKind.ROADWORKS,
+    TrafficHazardKind.MODERATE_TRAFFIC,
+    TrafficHazardKind.DANGEROUS_CONDITIONS,
+    -> Color(0xFFFB923C)
+    TrafficHazardKind.ICE_SNOW,
+    TrafficHazardKind.RAIN_FLOOD,
+    -> Color(0xFF38BDF8)
+    TrafficHazardKind.FOG -> Color(0xFFCBD5E1)
+    TrafficHazardKind.WIND -> Color(0xFF7DD3FC)
+    TrafficHazardKind.LIGHT_TRAFFIC -> Color(0xFFFACC15)
+}
+
+private fun hazardGlyph(kind: TrafficHazardKind): Set3NeonGlyph = when (kind) {
+    TrafficHazardKind.ROAD_CLOSED -> Set3NeonGlyph.ROAD_CLOSED
+    TrafficHazardKind.LANE_CLOSED -> Set3NeonGlyph.LANE_CLOSED
+    TrafficHazardKind.ROADWORKS -> Set3NeonGlyph.ROADWORKS
+    TrafficHazardKind.HEAVY_TRAFFIC,
+    TrafficHazardKind.MODERATE_TRAFFIC,
+    TrafficHazardKind.LIGHT_TRAFFIC,
+    -> Set3NeonGlyph.TRAFFIC_QUEUE
+    TrafficHazardKind.ACCIDENT,
+    TrafficHazardKind.DANGEROUS_CONDITIONS,
+    -> Set3NeonGlyph.TRAFFIC_HAZARD
+    TrafficHazardKind.ICE_SNOW -> Set3NeonGlyph.ICE_SNOW
+    TrafficHazardKind.RAIN_FLOOD -> Set3NeonGlyph.RAIN_FLOOD
+    TrafficHazardKind.FOG -> Set3NeonGlyph.FOG
+    TrafficHazardKind.WIND -> Set3NeonGlyph.WIND
+}
+
+private fun corridorAccentColor(type: CorridorItemType): Color = when (type) {
+    CorridorItemType.FUEL -> Color(0xFF38BDF8)
+    CorridorItemType.PARKING -> Color(0xFF38BDF8)
+    CorridorItemType.TOLL -> Color(0xFFFBBF24)
+    CorridorItemType.TUNNEL -> Color(0xFFCBD5E1)
+    CorridorItemType.CAR_TRAIN -> Color(0xFF818CF8)
+    CorridorItemType.FERRY -> Color(0xFF38BDF8)
+    CorridorItemType.TRAFFIC -> Color(0xFFF87171)
+    CorridorItemType.CLOSED_LANE -> Color(0xFFF87171)
+    CorridorItemType.DIVERSION -> Color(0xFF34D399)
+    CorridorItemType.BORDER -> Color(0xFF7DD3FC)
+}
+
 @Composable
 private fun TomTomCorridorBadge(
     item: CorridorTimelineItem,
     isSelected: Boolean,
     large: Boolean = false,
+    modifier: Modifier = Modifier,
 ) {
     val fromCode = item.fromCountryCode
     val toCode = item.toCountryCode
     if (item.type == CorridorItemType.BORDER && fromCode != null && toCode != null) {
         val placement = BorderCrossingOrientation.forRouteBar(fromCode, toCode)
+        val capsuleWidth = if (large) 42.dp else 36.dp
+        val capsuleHeight = if (large) 70.dp else 60.dp
+        val cornerRadius = capsuleWidth / 2f
+        val borderColor = if (isSelected) Color(0xFF38BDF8) else Color(0xFF7DD3FC)
         Surface(
-            shape = RoundedCornerShape(12.dp),
-            color = Color(0xFF15243A).copy(alpha = 0.84f),
-            border = BorderStroke(if (isSelected) 2.2.dp else 1.5.dp, if (isSelected) Color(0xFF38BDF8) else Color(0xFF7DD3FC)),
+            shape = RoundedCornerShape(cornerRadius),
+            color = Color(0xFF15243A).copy(alpha = 0.78f),
+            border = BorderStroke(if (isSelected) 2.4.dp else 1.8.dp, borderColor),
             shadowElevation = 4.dp,
+            modifier = modifier
+                .size(width = capsuleWidth, height = capsuleHeight)
+                .drawBehind {
+                    val glowPad = 4.dp.toPx()
+                    val cornerPx = cornerRadius.toPx() + glowPad
+                    drawRoundRect(
+                        color = borderColor.copy(alpha = 0.24f),
+                        topLeft = Offset(-glowPad, -glowPad),
+                        size = Size(size.width + glowPad * 2f, size.height + glowPad * 2f),
+                        cornerRadius = CornerRadius(cornerPx, cornerPx),
+                    )
+                },
         ) {
             Column(
+                verticalArrangement = Arrangement.Center,
                 horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier.padding(horizontal = if (large) 7.dp else 5.dp, vertical = 3.dp),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(0xFF7DD3FC).copy(alpha = 0.14f)),
             ) {
                 Text(
                     text = countryFlagEmoji(placement.firstCountryCode),
-                    fontSize = if (large) 13.sp else 11.sp,
-                    lineHeight = if (large) 14.sp else 12.sp,
+                    fontSize = if (large) 16.sp else 13.sp,
+                    lineHeight = if (large) 17.sp else 14.sp,
                 )
                 Text(
                     text = placement.firstCountryCode,
-                    fontSize = if (large) 8.sp else 7.sp,
-                    lineHeight = 9.sp,
+                    fontSize = if (large) 9.sp else 8.sp,
+                    lineHeight = if (large) 10.sp else 9.sp,
                     fontWeight = FontWeight.Bold,
                     color = Color(0xFFE2E8F0),
                 )
                 HorizontalDivider(
-                    color = Color(0xFF94A3B8).copy(alpha = 0.45f),
+                    color = Color(0xFF94A3B8).copy(alpha = 0.50f),
                     modifier = Modifier
-                        .padding(vertical = 1.dp)
-                        .width(if (large) 20.dp else 16.dp),
+                        .padding(vertical = 2.dp)
+                        .width(if (large) 26.dp else 22.dp),
                 )
                 Text(
                     text = countryFlagEmoji(placement.secondCountryCode),
-                    fontSize = if (large) 13.sp else 11.sp,
-                    lineHeight = if (large) 14.sp else 12.sp,
+                    fontSize = if (large) 16.sp else 13.sp,
+                    lineHeight = if (large) 17.sp else 14.sp,
                 )
                 Text(
                     text = placement.secondCountryCode,
-                    fontSize = if (large) 8.sp else 7.sp,
-                    lineHeight = 9.sp,
+                    fontSize = if (large) 9.sp else 8.sp,
+                    lineHeight = if (large) 10.sp else 9.sp,
                     fontWeight = FontWeight.Bold,
                     color = Color(0xFFE2E8F0),
                 )
@@ -5904,17 +6256,20 @@ private fun TomTomCorridorBadge(
         return
     }
 
-    val (glyph, accentColor) = when (item.type) {
-        CorridorItemType.FUEL -> Set3NeonGlyph.FUEL to Color(0xFF38BDF8)
-        CorridorItemType.PARKING -> Set3NeonGlyph.PARKING to Color(0xFF38BDF8)
-        CorridorItemType.TOLL -> Set3NeonGlyph.TOLL to Color(0xFFFBBF24)
-        CorridorItemType.TUNNEL -> Set3NeonGlyph.TUNNEL to Color(0xFFCBD5E1)
-        CorridorItemType.CAR_TRAIN -> Set3NeonGlyph.CAR_TRAIN to Color(0xFF818CF8)
-        CorridorItemType.FERRY -> null to Color(0xFF38BDF8)
-        CorridorItemType.TRAFFIC -> Set3NeonGlyph.TRAFFIC_HAZARD to Color(0xFFF87171)
-        CorridorItemType.CLOSED_LANE -> Set3NeonGlyph.CLOSED_LANE to Color(0xFFF87171)
-        CorridorItemType.DIVERSION -> null to Color(0xFF34D399)
-        CorridorItemType.BORDER -> null to Color(0xFF7DD3FC)
+    val (glyph, accentColor) = when {
+        item.hazardKind != null -> hazardGlyph(item.hazardKind!!) to hazardAccentColor(item.hazardKind!!)
+        else -> when (item.type) {
+            CorridorItemType.FUEL -> Set3NeonGlyph.FUEL to Color(0xFF38BDF8)
+            CorridorItemType.PARKING -> Set3NeonGlyph.PARKING to Color(0xFF38BDF8)
+            CorridorItemType.TOLL -> Set3NeonGlyph.TOLL to Color(0xFFFBBF24)
+            CorridorItemType.TUNNEL -> Set3NeonGlyph.TUNNEL to Color(0xFFCBD5E1)
+            CorridorItemType.CAR_TRAIN -> Set3NeonGlyph.CAR_TRAIN to Color(0xFF818CF8)
+            CorridorItemType.FERRY -> null to Color(0xFF38BDF8)
+            CorridorItemType.TRAFFIC -> Set3NeonGlyph.TRAFFIC_QUEUE to Color(0xFFF87171)
+            CorridorItemType.CLOSED_LANE -> Set3NeonGlyph.ROAD_CLOSED to Color(0xFFF87171)
+            CorridorItemType.DIVERSION -> null to Color(0xFF34D399)
+            CorridorItemType.BORDER -> null to Color(0xFF7DD3FC)
+        }
     }
 
     val badgeSize = if (large) 42.dp else 36.dp
@@ -5923,7 +6278,7 @@ private fun TomTomCorridorBadge(
         color = Color(0xFF15243A).copy(alpha = 0.78f),
         border = BorderStroke(if (isSelected) 2.4.dp else 1.8.dp, if (isSelected) Color(0xFF38BDF8) else accentColor),
         shadowElevation = 4.dp,
-        modifier = Modifier
+        modifier = modifier
             .size(badgeSize)
             .drawBehind {
                 drawCircle(
@@ -5971,12 +6326,8 @@ private fun TrafficIncidentDetailCard(
     onAvoid: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val accentColor = when (incident.severity) {
-        TrafficSeverity.CLOSED -> Color(0xFFDC2626)
-        TrafficSeverity.SEVERE -> Color(0xFFEF4444)
-        TrafficSeverity.MODERATE -> Color(0xFFF97316)
-        TrafficSeverity.LOW -> Color(0xFFEAB308)
-    }
+    val hazardKind = incident.resolvedHazardKind
+    val accentColor = hazardAccentColor(hazardKind)
     val categoryTitle = incident.categoryLabel ?: when (incident.severity) {
         TrafficSeverity.CLOSED -> "Road Closed"
         TrafficSeverity.SEVERE -> "Severe Traffic"

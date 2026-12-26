@@ -7,6 +7,7 @@ import com.veyo.nav.domain.model.BoundingBox
 import com.veyo.nav.domain.model.GeoPoint
 import com.veyo.nav.domain.model.Route
 import com.veyo.nav.domain.model.RouteGeometry
+import com.veyo.nav.domain.model.TrafficHazardClassifier
 import com.veyo.nav.domain.model.TrafficIncident
 import com.veyo.nav.domain.model.TrafficSeverity
 import com.veyo.nav.domain.port.ITrafficProvider
@@ -112,7 +113,7 @@ class TomTomTrafficProvider(
                 connectTimeout = 5_000
                 readTimeout = 7_000
                 setRequestProperty("Accept", "application/json")
-                setRequestProperty("User-Agent", "VeyoNav/0.9.5")
+                setRequestProperty("User-Agent", "VeyoNav/0.9.9")
             }
             try {
                 if (conn.responseCode !in 200..299) {
@@ -174,6 +175,13 @@ class TomTomTrafficProvider(
                 if (delaySec >= 60L) append(" (+${delaySec / 60L} min)")
             }
 
+            val hazardKind = TrafficHazardClassifier.classify(
+                iconCategory = iconCategory,
+                severity = severity,
+                categoryLabel = categoryLabel,
+                description = headline,
+            )
+
             result += TrafficIncident(
                 id = "tt-$id",
                 location = location,
@@ -184,6 +192,7 @@ class TomTomTrafficProvider(
                 description = headline.trim(),
                 categoryLabel = categoryLabel,
                 isPersistentHazard = isPersistent,
+                hazardKind = hazardKind,
             )
         }
         return result
@@ -228,9 +237,9 @@ class TomTomTrafficProvider(
     }
 
     private fun mapSeverity(iconCategory: Int, magnitude: Int, delaySec: Long): TrafficSeverity = when {
-        iconCategory == 8 || iconCategory == 7 -> TrafficSeverity.CLOSED
+        iconCategory == 8 -> TrafficSeverity.CLOSED
         magnitude >= 3 || delaySec >= 600L || iconCategory in setOf(1, 5, 11) -> TrafficSeverity.SEVERE
-        magnitude == 2 || delaySec >= 180L || iconCategory in setOf(2, 3, 9, 10) -> TrafficSeverity.MODERATE
+        magnitude == 2 || delaySec >= 180L || iconCategory in setOf(2, 3, 7, 9, 10) -> TrafficSeverity.MODERATE
         else -> TrafficSeverity.LOW
     }
 

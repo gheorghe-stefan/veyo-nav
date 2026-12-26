@@ -1,5 +1,6 @@
 package com.veyo.nav.domain
 
+import com.veyo.nav.domain.model.BaseLayerCategory
 import com.veyo.nav.domain.model.HorizonLodController
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -31,8 +32,8 @@ class HorizonLodPolicyTest {
             terrainEnabled = true,
         )
         assertTrue(highHorizon.isHighHorizon)
-        assertTrue(highHorizon.tileLodPitchThresholdRadians <= Math.toRadians(40.0))
-        assertTrue(highHorizon.tileLodMinRadius <= 2.0)
+        assertTrue(highHorizon.tileLodPitchThresholdRadians <= Math.toRadians(30.0))
+        assertTrue(highHorizon.tileLodMinRadius <= 1.5)
         assertTrue(highHorizon.tileLodScale >= 1.4)
         assertTrue(highHorizon.tileLodZoomShift >= 1.0)
         assertNotNull(highHorizon.poiCullRadiusMeters)
@@ -40,6 +41,7 @@ class HorizonLodPolicyTest {
         assertFalse(highHorizon.show3dBuildings)
         assertFalse(highHorizon.show2dBuildings)
         assertFalse(highHorizon.showMinorBaseLabels)
+        assertTrue(highHorizon.showSecondaryBaseLabels)
         assertTrue(highHorizon.showHorizonMist)
         assertTrue(highHorizon.showHillshade)
     }
@@ -90,6 +92,7 @@ class HorizonLodPolicyTest {
         assertEquals(2, tier2.qualityTier)
         assertFalse(tier2.showHillshade)
         assertFalse(tier2.showNonRoutePois)
+        assertFalse(tier2.showSecondaryBaseLabels)
         assertTrue(tier2.tileLodZoomShift >= 3.0)
     }
 
@@ -130,5 +133,89 @@ class HorizonLodPolicyTest {
         assertTrue(controller.shouldIgnorePanAfterShove(nowMs = 1_150L, lastShoveEndMs = 1_000L))
         assertFalse(controller.shouldIgnorePanAfterShove(nowMs = 1_500L, lastShoveEndMs = 1_000L))
         assertFalse(controller.shouldIgnorePanAfterShove(nowMs = 1_000L, lastShoveEndMs = 0L))
+    }
+
+    @Test
+    fun classifyBaseLayerHandlesMapTilerAndOpenFreeMapLayersBySourceLayerAndType() {
+        assertEquals(
+            BaseLayerCategory.POI,
+            HorizonLodController.classifyBaseLayer("Public", "poi", isFillExtrusion = false, isFill = false, isSymbol = true),
+        )
+        assertEquals(
+            BaseLayerCategory.POI,
+            HorizonLodController.classifyBaseLayer("Transport", "poi", isFillExtrusion = false, isFill = false, isSymbol = true),
+        )
+        assertEquals(
+            BaseLayerCategory.POI,
+            HorizonLodController.classifyBaseLayer("Food", "poi", isFillExtrusion = false, isFill = false, isSymbol = true),
+        )
+        assertEquals(
+            BaseLayerCategory.POI,
+            HorizonLodController.classifyBaseLayer("Parking", "poi", isFillExtrusion = false, isFill = false, isSymbol = true),
+        )
+        assertEquals(
+            BaseLayerCategory.BUILDING_3D,
+            HorizonLodController.classifyBaseLayer("Building 3D", "building", isFillExtrusion = true, isFill = false, isSymbol = false),
+        )
+        assertEquals(
+            BaseLayerCategory.BUILDING_3D,
+            HorizonLodController.classifyBaseLayer("building-3d", "building", isFillExtrusion = true, isFill = false, isSymbol = false),
+        )
+        assertEquals(
+            BaseLayerCategory.BUILDING_2D,
+            HorizonLodController.classifyBaseLayer("Building", "building", isFillExtrusion = false, isFill = true, isSymbol = false),
+        )
+        assertEquals(
+            BaseLayerCategory.ROAD_SHIELD,
+            HorizonLodController.classifyBaseLayer("Highway shield", "transportation_name", isFillExtrusion = false, isFill = false, isSymbol = true),
+        )
+        assertEquals(
+            BaseLayerCategory.MINOR_LABEL,
+            HorizonLodController.classifyBaseLayer("Housenumber", "housenumber", isFillExtrusion = false, isFill = false, isSymbol = true),
+        )
+        assertEquals(
+            BaseLayerCategory.MINOR_LABEL,
+            HorizonLodController.classifyBaseLayer("Oneway", "transportation", isFillExtrusion = false, isFill = false, isSymbol = true),
+        )
+        assertEquals(
+            BaseLayerCategory.MINOR_LABEL,
+            HorizonLodController.classifyBaseLayer("Gondola", "transportation_name", isFillExtrusion = false, isFill = false, isSymbol = true),
+        )
+        assertEquals(
+            BaseLayerCategory.MINOR_LABEL,
+            HorizonLodController.classifyBaseLayer("Ferry", "transportation_name", isFillExtrusion = false, isFill = false, isSymbol = true),
+        )
+        assertEquals(
+            BaseLayerCategory.MINOR_LABEL,
+            HorizonLodController.classifyBaseLayer("River labels", "waterway", isFillExtrusion = false, isFill = false, isSymbol = true),
+        )
+        assertEquals(
+            BaseLayerCategory.PLACE_OR_ROAD_LABEL,
+            HorizonLodController.classifyBaseLayer("Road labels", "transportation_name", isFillExtrusion = false, isFill = false, isSymbol = true),
+        )
+        assertEquals(
+            BaseLayerCategory.PLACE_OR_ROAD_LABEL,
+            HorizonLodController.classifyBaseLayer("Place labels", "place", isFillExtrusion = false, isFill = false, isSymbol = true),
+        )
+        assertEquals(
+            BaseLayerCategory.PLACE_OR_ROAD_LABEL,
+            HorizonLodController.classifyBaseLayer("Highway junction", "transportation_name", isFillExtrusion = false, isFill = false, isSymbol = true),
+        )
+        assertEquals(
+            BaseLayerCategory.OTHER,
+            HorizonLodController.classifyBaseLayer("veyo-pan-poi-symbol-layer", null, isFillExtrusion = false, isFill = false, isSymbol = true),
+        )
+        assertEquals(
+            BaseLayerCategory.OTHER,
+            HorizonLodController.classifyBaseLayer("Town labels", "place", isFillExtrusion = false, isFill = false, isSymbol = true),
+        )
+        assertEquals(
+            BaseLayerCategory.OTHER,
+            HorizonLodController.classifyBaseLayer("City labels", "place", isFillExtrusion = false, isFill = false, isSymbol = true),
+        )
+        assertEquals(
+            BaseLayerCategory.OTHER,
+            HorizonLodController.classifyBaseLayer("Capital city labels", "place", isFillExtrusion = false, isFill = false, isSymbol = true),
+        )
     }
 }

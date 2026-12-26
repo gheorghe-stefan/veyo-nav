@@ -1,6 +1,20 @@
 package com.veyo.nav.domain.model
 
 /**
+ * Semantic category for base-map style layers (MapTiler, OpenFreeMap, etc.), matched by
+ * `source-layer` and layer type rather than brittle English layer ID substrings.
+ */
+enum class BaseLayerCategory {
+    POI,
+    BUILDING_3D,
+    BUILDING_2D,
+    ROAD_SHIELD,
+    MINOR_LABEL,
+    PLACE_OR_ROAD_LABEL,
+    OTHER,
+}
+
+/**
  * Pure-Kotlin snapshot of MapLibre rendering & Horizon Tile LOD parameters computed from
  * current camera tilt, navigation state, terrain setting, and adaptive quality tier.
  */
@@ -19,6 +33,7 @@ data class HorizonRenderConfig(
     val showPoiLabels: Boolean = true,
     val showNonRoutePois: Boolean = true,
     val showMinorBaseLabels: Boolean = true,
+    val showSecondaryBaseLabels: Boolean = true,
     val animateTrafficChevrons: Boolean = true,
     val showHorizonMist: Boolean = false,
 )
@@ -54,26 +69,26 @@ class HorizonLodController {
             qualityTier = activeTier,
             isHighHorizon = isHighHorizon,
             tileLodPitchThresholdRadians = if (isHighHorizon || activeTier >= 1) {
-                Math.toRadians(35.0)
+                Math.toRadians(25.0)
             } else {
-                Math.toRadians(50.0)
+                Math.toRadians(48.0)
             },
             tileLodMinRadius = when {
-                activeTier >= 2 -> 1.2
-                activeTier == 1 -> 1.5
-                isHighHorizon -> 1.8
+                activeTier >= 2 -> 1.0
+                activeTier == 1 -> 1.2
+                isHighHorizon -> 1.4
                 else -> 3.0
             },
             tileLodScale = when {
-                activeTier >= 2 -> 1.8
-                activeTier == 1 -> 1.6
-                isHighHorizon -> 1.5
+                activeTier >= 2 -> 2.2
+                activeTier == 1 -> 1.9
+                isHighHorizon -> 1.7
                 else -> 1.0
             },
             tileLodZoomShift = when {
-                activeTier >= 2 -> 3.0
-                activeTier == 1 -> 2.0
-                isHighHorizon -> 1.0
+                activeTier >= 2 -> 3.5
+                activeTier == 1 -> 2.5
+                isHighHorizon -> 1.5
                 else -> 0.0
             },
             prefetchesTiles = (activeTier == 0 && !isHighHorizon),
@@ -89,6 +104,7 @@ class HorizonLodController {
             showPoiLabels = (activeTier == 0 && !isHighHorizon),
             showNonRoutePois = (activeTier < 2),
             showMinorBaseLabels = (activeTier == 0 && !isHighHorizon),
+            showSecondaryBaseLabels = (activeTier < 2),
             animateTrafficChevrons = (activeTier == 0),
             showHorizonMist = isHighHorizon,
         )
@@ -151,5 +167,45 @@ class HorizonLodController {
         const val RECOVER_HOLD_SECONDS = 10
         const val HIGH_HORIZON_TILT_DEGREES = 52.0
         const val POST_SHOVE_PAN_GRACE_MS = 350L
+
+        fun classifyBaseLayer(
+            layerId: String,
+            sourceLayer: String?,
+            isFillExtrusion: Boolean,
+            isFill: Boolean,
+            isSymbol: Boolean,
+        ): BaseLayerCategory {
+            val id = layerId.lowercase()
+            val sl = sourceLayer?.lowercase().orEmpty()
+            return when {
+                id.startsWith("veyo-") -> BaseLayerCategory.OTHER
+                isFillExtrusion -> BaseLayerCategory.BUILDING_3D
+                isFill && ("building" in id || sl == "building") -> BaseLayerCategory.BUILDING_2D
+                isSymbol && (sl == "poi" || "poi" in id) -> BaseLayerCategory.POI
+                isSymbol &&
+                    ("shield" in id || "number" in id || ("road" in id && "ref" in id)) &&
+                    sl != "housenumber" &&
+                    "housenumber" !in id -> BaseLayerCategory.ROAD_SHIELD
+                isSymbol && (
+                    sl == "housenumber" ||
+                        "housenumber" in id ||
+                        "oneway" in id ||
+                        "gondola" in id ||
+                        "ferry" in id ||
+                        "river" in id ||
+                        "hamlet" in id ||
+                        "village" in id ||
+                        "suburb" in id ||
+                        "neighbourhood" in id ||
+                        "minor" in id ||
+                        "path" in id ||
+                        "street" in id ||
+                        "airport gate" in id
+                    ) -> BaseLayerCategory.MINOR_LABEL
+                isSymbol && (id == "road labels" || id == "place labels" || id == "highway junction") ->
+                    BaseLayerCategory.PLACE_OR_ROAD_LABEL
+                else -> BaseLayerCategory.OTHER
+            }
+        }
     }
 }

@@ -63,6 +63,7 @@ data class CorridorTimelineItem(
     val lengthMeters: Double = 0.0,
     val fromCountryCode: String? = null,
     val toCountryCode: String? = null,
+    val hazardKind: TrafficHazardKind? = null,
 ) {
     init {
         require(id.isNotBlank()) { "CorridorTimelineItem id must not be blank" }

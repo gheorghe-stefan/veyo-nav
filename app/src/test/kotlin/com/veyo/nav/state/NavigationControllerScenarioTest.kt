@@ -656,4 +656,107 @@ class NavigationControllerScenarioTest {
             h.scope.cancel()
         }
     }
+
+    @Test
+    fun `demo mode does not repeat spoken turn instruction between throttled evaluations`() = runTest {
+        val h = createHarness(this, 1_798_309_000_000L) {
+            RouteResult(routeWithFluela(), source = RoutingEngineSource.ONLINE_VALHALLA)
+        }
+        try {
+            planTo(h, heidiland, zernez, "Zernez", this)
+            h.controller.toggleDemoDrive()
+            runCurrent()
+            // Advance across multiple 16 ms demo ticks covering several 250 ms guidance evaluation windows
+            advanceTimeBy(1_200L)
+            runCurrent()
+
+            val spokenTexts = h.events
+                .filter { it.first == "TURN_SPEAK" }
+                .mapNotNull { it.second["text"] as? String }
+            // Each distinct instruction text must not spam repeatedly on skipped 16 ms demo frames
+            val maxRepeats = spokenTexts.groupingBy { it }.eachCount().values.maxOrNull() ?: 0
+            assertTrue(maxRepeats <= 1, "Expected at most 1 TURN_SPEAK per instruction text, got counts=$spokenTexts")
+        } finally {
+            h.scope.cancel()
+        }
+    }
+
+    @Test
+    fun `viewport idle throttles pan poi refetch while following active navigation`() = runTest {
+        val poiQueryCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val countingPoiRepo = object : IPoiRepository {
+            override suspend fun search(
+                query: String,
+                bounds: BoundingBox,
+                categories: Set<PoiCategory>,
+            ): List<Poi> {
+                poiQueryCount.incrementAndGet()
+                return emptyList()
+            }
+
+            override suspend fun resolveAccessPoint(poi: Poi, vehicleProfile: VehicleProfile): AccessPoint? = null
+        }
+        val nowMs = 1_798_309_000_000L
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val controllerScope = CoroutineScope(SupervisorJob() + dispatcher)
+        val sessionRepo = FakeSessionRepository()
+        val events = mutableListOf<Pair<String, Map<String, Any?>>>()
+        val controller = NavigationController(
+            routingEngine = FakeRoutingEngine { RouteResult(routeWithFluela(), source = RoutingEngineSource.ONLINE_VALHALLA) },
+            styleProvider = DefaultMapStyleProvider(),
+            sessionRepository = sessionRepo,
+            poiRepository = countingPoiRepo,
+            offlinePackManager = InMemoryOfflinePackManager(),
+            routingPackManager = InMemoryRoutingPackManager(),
+            livePositioningEngine = FakePositioningEngine(),
+            crossingScheduleProvider = LocalCarTrainScheduleProvider(),
+            trafficProvider = FakeTrafficProvider(),
+            defaultTomTomApiKey = "test-key",
+            corridorLandmarks = emptyList(),
+            onLogEvent = { name, data -> events += name to data },
+            clockMs = { nowMs },
+            scope = controllerScope,
+        )
+        try {
+            runCurrent()
+            controller.updateLiveOrigin(heidiland)
+            controller.onMapTapped(zernez)
+            controller.routeToPendingTap()
+            runCurrent()
+            controller.startLiveNavigation()
+            runCurrent()
+
+            val box1 = BoundingBox(
+                southWest = GeoPoint(heidiland.latitude - 0.02, heidiland.longitude - 0.02),
+                northEast = GeoPoint(heidiland.latitude + 0.02, heidiland.longitude + 0.02),
+            )
+            val loadsBeforeBox1 = events.count { it.first == "POIS_LOADED" }
+            controller.onMapViewportIdle(box1, zoom = 15.5)
+            advanceTimeBy(700L)
+            runCurrent()
+            // Wait briefly for Dispatchers.IO inside refreshPanPois to publish POIS_LOADED
+            var waited = 0
+            while (events.count { it.first == "POIS_LOADED" } <= loadsBeforeBox1 && waited < 20) {
+                Thread.sleep(10L)
+                runCurrent()
+                waited++
+            }
+            val afterFirstIdle = poiQueryCount.get()
+
+            // Move 600 m north (< 3 km active-nav threshold) within 1 s (< 20 s cooldown)
+            val box2 = BoundingBox(
+                southWest = GeoPoint(heidiland.latitude + 0.0054 - 0.02, heidiland.longitude - 0.02),
+                northEast = GeoPoint(heidiland.latitude + 0.0054 + 0.02, heidiland.longitude + 0.02),
+            )
+            controller.onMapViewportIdle(box2, zoom = 15.5)
+            advanceTimeBy(700L)
+            runCurrent()
+            Thread.sleep(30L)
+            runCurrent()
+
+            assertEquals(afterFirstIdle, poiQueryCount.get())
+        } finally {
+            controllerScope.cancel()
+        }
+    }
 }

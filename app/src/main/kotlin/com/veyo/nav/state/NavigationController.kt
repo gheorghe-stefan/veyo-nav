@@ -439,6 +439,7 @@ class NavigationController(
     private var lastViewportTrafficFetchedAtMs: Long = 0L
     private var lastPanPoiCenter: GeoPoint? = null
     private var lastPanPoiZoom: Double = 0.0
+    private var lastPanPoiFetchedAtMs: Long = 0L
     private var lastPanPoiBounds: BoundingBox? = null
     private var reverseGeocodeJob: Job? = null
 
@@ -656,15 +657,17 @@ class NavigationController(
         if (activelyNavigating && isSimulated && shouldEvalSim) {
             lastSimEvalMs = now
         }
-        val instruction = if (activelyNavigating && shouldEvalSim) {
+        val freshlyEvaluated = activelyNavigating && shouldEvalSim
+        val instruction = if (freshlyEvaluated) {
             guidanceArbiter.evaluate(route, position, now)
         } else if (activelyNavigating) {
-            state.activeInstruction
+            state.activeInstruction?.copy(shouldSpeak = false)
         } else {
             null
         }
 
-        if (instruction != null &&
+        if (freshlyEvaluated &&
+            instruction != null &&
             instruction.shouldSpeak &&
             state.voiceGuidanceMode.shouldSpeak(instruction.priority)
         ) {
@@ -729,7 +732,7 @@ class NavigationController(
                         positionConfidence = position.confidence,
                         currentSpeedKmh = speedKmh,
                         currentSpeedLimitKmh = route.speedLimitAt(progress),
-                        activeInstruction = if (cur.isActivelyNavigating) instruction else null,
+                        activeInstruction = if (cur.isActivelyNavigating) instruction?.copy(shouldSpeak = false) else null,
                         cachedManeuverArrow = computeCachedArrow(route, progress, cur.isActivelyNavigating),
                         demoProgressMeters = progress,
                         corridorWindowStartMeters = window.windowStartMeters,
@@ -780,7 +783,7 @@ class NavigationController(
                     it.copy(
                         positionSource = position.source,
                         positionConfidence = position.confidence,
-                        activeInstruction = if (it.isActivelyNavigating) instruction else null,
+                        activeInstruction = if (it.isActivelyNavigating) instruction?.copy(shouldSpeak = false) else null,
                     )
                 }
             }
@@ -1878,15 +1881,23 @@ class NavigationController(
 
         // 1. Viewport-aware POI refresh (works at street/city zoom as well as regional zoom!)
         if (zoom >= 9.0 && _uiState.value.panPoiCategories.isNotEmpty()) {
+            val s = _uiState.value
+            val isFollowingActiveNav = s.isActivelyNavigating && s.isCameraFollowing
+            val nowMs = clockMs()
             val viewportRadiusM = RouteGeometry.distanceMeters(center, bounds.northEast).coerceIn(800.0, 25_000.0)
             val prevPoiCenter = lastPanPoiCenter
-            val movedEnough = prevPoiCenter == null ||
-                RouteGeometry.distanceMeters(prevPoiCenter, center) >= (viewportRadiusM * 0.35).coerceAtLeast(350.0)
-            val zoomedEnough = kotlin.math.abs(zoom - lastPanPoiZoom) >= 1.1
+            val distFromPrev = prevPoiCenter?.let { RouteGeometry.distanceMeters(it, center) } ?: Double.MAX_VALUE
+            val movedEnough = if (isFollowingActiveNav) {
+                prevPoiCenter == null || (distFromPrev >= 3_000.0 && (nowMs - lastPanPoiFetchedAtMs) >= 20_000L)
+            } else {
+                prevPoiCenter == null || distFromPrev >= (viewportRadiusM * 0.35).coerceAtLeast(350.0)
+            }
+            val zoomedEnough = !isFollowingActiveNav && kotlin.math.abs(zoom - lastPanPoiZoom) >= 1.1
             if (movedEnough || zoomedEnough) {
                 lastPanPoiCenter = center
                 lastPanPoiZoom = zoom
                 lastPanPoiBounds = bounds
+                lastPanPoiFetchedAtMs = nowMs
                 refreshPanPois(focusCenter = center, viewportBounds = bounds, debounceMs = 550L)
             }
         }

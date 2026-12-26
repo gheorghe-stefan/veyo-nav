@@ -36,6 +36,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.veyo.nav.data.map.DefaultMapStyleProvider
+import com.veyo.nav.domain.model.BaseLayerCategory
 import com.veyo.nav.domain.model.BorderCrossingLayout
 import com.veyo.nav.domain.model.BorderCrossingOrientation
 import com.veyo.nav.domain.model.BorderFlagPlacement
@@ -51,6 +52,8 @@ import com.veyo.nav.domain.model.ManeuverArrowOverlay
 import com.veyo.nav.domain.model.ManeuverType
 import com.veyo.nav.state.VehicleMotionFrame
 import kotlinx.coroutines.flow.StateFlow
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import com.veyo.nav.domain.model.NavigationCameraPolicy
 import com.veyo.nav.domain.model.Poi
 import com.veyo.nav.domain.model.PoiCategory
@@ -61,6 +64,7 @@ import com.veyo.nav.domain.model.RouteGeometry
 import com.veyo.nav.domain.model.RouteLodTier
 import com.veyo.nav.domain.model.SavedPlace
 import com.veyo.nav.domain.model.TapSnapCandidate
+import com.veyo.nav.domain.model.TrafficHazardKind
 import com.veyo.nav.domain.model.TrafficIncident
 import com.veyo.nav.domain.model.TrafficSeverity
 import com.veyo.nav.domain.model.TunnelMeshGeometry
@@ -299,8 +303,8 @@ fun MapLibreCanvas(
     val latestHorizonConfig by rememberUpdatedState(horizonConfig)
     val mapFrameTimesNs = remember { LongArray(64) }
     val mapFrameMeta = remember { intArrayOf(0, 0) } // [writeIdx, count]
-    val uiFrameTimesNs = remember { LongArray(64) }
-    val uiFrameMeta = remember { intArrayOf(0, 0) } // [writeIdx, count]
+    val mapFrameInFlight = remember { AtomicBoolean(false) }
+    val lastCameraDispatchNs = remember { AtomicLong(0L) }
     val incidentHitRadiusPx = with(density) { 26.dp.toPx() }
     val searchPreviewHitRadiusPx = with(density) { 42.dp.toPx() }
     val poiQueryRadiusPx = with(density) { PoiTapSnapPolicy.ISOLATION_QUERY_RADIUS_DP.dp.toPx() }
@@ -312,6 +316,7 @@ fun MapLibreCanvas(
             onCreate(null)
             setMaximumFps(60)
             addOnDidFinishRenderingFrameListener { _, _, _ ->
+                mapFrameInFlight.set(false)
                 val idx = mapFrameMeta[0]
                 mapFrameTimesNs[idx] = System.nanoTime()
                 mapFrameMeta[0] = (idx + 1) and 63
@@ -609,6 +614,16 @@ fun MapLibreCanvas(
         flow.collect { frame ->
             val style = map.style
             val currentZoom = map.cameraPosition.zoom
+            val sourceChanged = lastPrismSource[0] != frame.positionSource
+            val tunnelChanged = lastPrismInTunnel[0] != frame.isInTunnel
+            val nowNs = System.nanoTime()
+            if (!sourceChanged && !tunnelChanged &&
+                mapFrameInFlight.get() &&
+                (nowNs - lastCameraDispatchNs.get()) < 80_000_000L
+            ) {
+                return@collect
+            }
+            var dispatchedFrame = false
             if (style != null && style.isFullyLoaded) {
                 val movedEnough = lastPrismLat[0].isNaN() ||
                     RouteGeometry.distanceMeters(
@@ -620,8 +635,6 @@ fun MapLibreCanvas(
                 } else {
                     kotlin.math.abs(((frame.bearingDegrees - lastPrismBearing[0] + 540.0) % 360.0) - 180.0)
                 }
-                val sourceChanged = lastPrismSource[0] != frame.positionSource
-                val tunnelChanged = lastPrismInTunnel[0] != frame.isInTunnel
                 val zoomChanged = kotlin.math.abs(currentZoom - lastPrismZoom[0]) >= 0.15
                 if (movedEnough || bearingDelta >= 0.5 || sourceChanged || tunnelChanged || zoomChanged) {
                     lastPrismLat[0] = frame.position.latitude
@@ -638,6 +651,7 @@ fun MapLibreCanvas(
                         zoom = currentZoom,
                         isInTunnel = frame.isInTunnel,
                     )
+                    dispatchedFrame = true
                 }
                 if (isActivelyNavigating && isCameraFollowing) {
                     val bDiff = if (lastBorderCameraBearing[0].isNaN()) {
@@ -652,6 +666,7 @@ fun MapLibreCanvas(
                             activeRoute = activeRoute,
                             cameraBearingDegrees = frame.bearingDegrees,
                         )
+                        dispatchedFrame = true
                     }
                 }
             }
@@ -678,11 +693,17 @@ fun MapLibreCanvas(
                             .build(),
                     ),
                 )
+                dispatchedFrame = true
+            }
+            if (dispatchedFrame) {
+                mapFrameInFlight.set(true)
+                lastCameraDispatchNs.set(nowNs)
             }
         }
     }
 
-    // Always-on lightweight 1 Hz live Map FPS readout + active-nav Choreographer/Horizon LOD FPS Guard
+    // Always-on lightweight 1 Hz live Map FPS readout + active-nav Horizon LOD FPS Guard
+    // (No continuous Choreographer callback — prevents forcing 120 Hz SurfaceFlinger thrashing!)
     LaunchedEffect(mapLibreMap, styleLoadedVersion, isActivelyNavigating, terrainHillshadeEnabled) {
         if (!isActivelyNavigating) {
             horizonController.reset()
@@ -693,98 +714,82 @@ fun MapLibreCanvas(
                 mapLibreMap?.let { applyHorizonRenderConfig(it, it.style, resetCfg, isGestureActive[0]) }
             }
         }
-        val choreographer = if (isActivelyNavigating) Choreographer.getInstance() else null
-        val uiCb = object : Choreographer.FrameCallback {
-            override fun doFrame(frameTimeNanos: Long) {
-                val idx = uiFrameMeta[0]
-                uiFrameTimesNs[idx] = frameTimeNanos
-                uiFrameMeta[0] = (idx + 1) and 63
-                if (uiFrameMeta[1] < 64) uiFrameMeta[1]++
-                choreographer?.postFrameCallback(this)
+        var tickSec = 0
+        val tmpDeltas = DoubleArray(63)
+        fun computeFpsAndP95(buf: LongArray, meta: IntArray): Pair<Int, Int> {
+            val count = meta[1]
+            if (count < 2) return 0 to 0
+            val newestIdx = (meta[0] - 1 + 64) and 63
+            val oldestIdx = (meta[0] - count + 64) and 63
+            val spanNs = (buf[newestIdx] - buf[oldestIdx]).coerceAtLeast(1L)
+            val nowNs = System.nanoTime()
+            if ((nowNs - buf[newestIdx]) > 1_500_000_000L) return 0 to 0
+            val fps = ((count - 1) * 1_000_000_000.0 / spanNs).toInt().coerceIn(0, 120)
+            var dCount = 0
+            var i = oldestIdx
+            var prev = buf[i]
+            repeat(count - 1) {
+                i = (i + 1) and 63
+                val cur = buf[i]
+                val dm = (cur - prev) / 1_000_000.0
+                if (dm > 0.0 && dm < 1_000.0) tmpDeltas[dCount++] = dm
+                prev = cur
             }
+            val p95 = if (dCount > 0) {
+                java.util.Arrays.sort(tmpDeltas, 0, dCount)
+                tmpDeltas[((dCount - 1) * 0.95).toInt()].toInt()
+            } else {
+                0
+            }
+            return fps to p95
         }
-        choreographer?.postFrameCallback(uiCb)
-        try {
-            var tickSec = 0
-            val tmpDeltas = DoubleArray(63)
-            fun computeFpsAndP95(buf: LongArray, meta: IntArray): Pair<Int, Int> {
-                val count = meta[1]
-                if (count < 2) return 0 to 0
-                val newestIdx = (meta[0] - 1 + 64) and 63
-                val oldestIdx = (meta[0] - count + 64) and 63
-                val spanNs = (buf[newestIdx] - buf[oldestIdx]).coerceAtLeast(1L)
-                val nowNs = System.nanoTime()
-                if ((nowNs - buf[newestIdx]) > 1_500_000_000L) return 0 to 0
-                val fps = ((count - 1) * 1_000_000_000.0 / spanNs).toInt().coerceIn(0, 120)
-                var dCount = 0
-                var i = oldestIdx
-                var prev = buf[i]
-                repeat(count - 1) {
-                    i = (i + 1) and 63
-                    val cur = buf[i]
-                    val dm = (cur - prev) / 1_000_000.0
-                    if (dm > 0.0 && dm < 1_000.0) tmpDeltas[dCount++] = dm
-                    prev = cur
-                }
-                val p95 = if (dCount > 0) {
-                    java.util.Arrays.sort(tmpDeltas, 0, dCount)
-                    tmpDeltas[((dCount - 1) * 0.95).toInt()].toInt()
-                } else {
-                    0
-                }
-                return fps to p95
+
+        while (true) {
+            delay(1_000L)
+            tickSec++
+            val (mapFps, mapP95Ms) = computeFpsAndP95(mapFrameTimesNs, mapFrameMeta)
+            latestOnLiveFpsChanged(mapFps)
+            if (!isActivelyNavigating) continue
+
+            val currentTilt = mapLibreMap?.cameraPosition?.tilt
+                ?: if (latestCameraMode == CameraMode.THREE_D) latestPreferred3dTilt else 0.0
+            val prevTier = horizonController.currentTier
+            val nextCfg = horizonController.onFpsSample(
+                mapFps = mapFps,
+                isActivelyNavigating = true,
+                tiltDegrees = currentTilt,
+                terrainEnabled = terrainHillshadeEnabled,
+            )
+            if (nextCfg != horizonConfig) {
+                horizonConfig = nextCfg
+                latestOnHorizonMistChanged(nextCfg.showHorizonMist)
+                mapLibreMap?.let { applyHorizonRenderConfig(it, it.style, nextCfg, isGestureActive[0]) }
             }
-
-            while (true) {
-                delay(1_000L)
-                tickSec++
-                val (mapFps, mapP95Ms) = computeFpsAndP95(mapFrameTimesNs, mapFrameMeta)
-                latestOnLiveFpsChanged(mapFps)
-                if (!isActivelyNavigating) continue
-
-                val (uiFps, _) = computeFpsAndP95(uiFrameTimesNs, uiFrameMeta)
-                val currentTilt = mapLibreMap?.cameraPosition?.tilt
-                    ?: if (latestCameraMode == CameraMode.THREE_D) latestPreferred3dTilt else 0.0
-                val prevTier = horizonController.currentTier
-                val nextCfg = horizonController.onFpsSample(
-                    mapFps = mapFps,
-                    isActivelyNavigating = true,
-                    tiltDegrees = currentTilt,
-                    terrainEnabled = terrainHillshadeEnabled,
+            if (nextCfg.qualityTier != prevTier) {
+                latestOnPerfTierChanged(
+                    nextCfg.qualityTier,
+                    if (nextCfg.qualityTier > prevTier) "mapFps=$mapFps" else "recovered_mapFps=$mapFps",
                 )
-                if (nextCfg != horizonConfig) {
-                    horizonConfig = nextCfg
-                    latestOnHorizonMistChanged(nextCfg.showHorizonMist)
-                    mapLibreMap?.let { applyHorizonRenderConfig(it, it.style, nextCfg, isGestureActive[0]) }
-                }
-                if (nextCfg.qualityTier != prevTier) {
-                    latestOnPerfTierChanged(
-                        nextCfg.qualityTier,
-                        if (nextCfg.qualityTier > prevTier) "mapFps=$mapFps" else "recovered_mapFps=$mapFps",
-                    )
-                }
-
-                if (tickSec % 10 == 0 || nextCfg.qualityTier != prevTier) {
-                    val cam = mapLibreMap?.cameraPosition
-                    latestOnPerfSample(
-                        mapOf(
-                            "mapFps" to mapFps,
-                            "uiFps" to uiFps,
-                            "p95FrameMs" to mapP95Ms,
-                            "zoom" to (cam?.zoom ?: 0.0),
-                            "tilt" to (cam?.tilt ?: 0.0),
-                            "pois" to latestPanPois.size,
-                            "traffic" to latestTrafficIncidents.size,
-                            "routePts" to (activeRoute?.geometry?.size ?: 0),
-                            "buildings3d" to nextCfg.show3dBuildings,
-                            "hillshade" to nextCfg.showHillshade,
-                            "qualityTier" to nextCfg.qualityTier,
-                        ),
-                    )
-                }
             }
-        } finally {
-            choreographer?.removeFrameCallback(uiCb)
+
+            if (tickSec % 10 == 0 || nextCfg.qualityTier != prevTier) {
+                val cam = mapLibreMap?.cameraPosition
+                latestOnPerfSample(
+                    mapOf(
+                        "mapFps" to mapFps,
+                        "uiFps" to mapFps,
+                        "p95FrameMs" to mapP95Ms,
+                        "zoom" to (cam?.zoom ?: 0.0),
+                        "tilt" to (cam?.tilt ?: 0.0),
+                        "pois" to latestPanPois.size,
+                        "traffic" to latestTrafficIncidents.size,
+                        "routePts" to (activeRoute?.geometry?.size ?: 0),
+                        "buildings3d" to nextCfg.show3dBuildings,
+                        "hillshade" to nextCfg.showHillshade,
+                        "qualityTier" to nextCfg.qualityTier,
+                    ),
+                )
+            }
         }
     }
 
@@ -1028,8 +1033,7 @@ fun MapLibreCanvas(
                     if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE) {
                         isGestureActive[0] = true
                         isGestureMoving = true
-                        map.style?.getLayer(BUILDINGS_3D_LAYER_ID)
-                            ?.setProperties(PropertyFactory.visibility(Property.NONE))
+                        map.style?.let { st -> setAll3dBuildingsVisibility(st, visible = false) }
                         val is3dShove = latestCameraMode == CameraMode.THREE_D && (
                             isShoveGestureActive[0] ||
                                 runCatching { map.gesturesManager.shoveGestureDetector.isInProgress }.getOrDefault(false) ||
@@ -1063,12 +1067,9 @@ fun MapLibreCanvas(
                     if (isGestureActive[0]) {
                         isGestureActive[0] = false
                         isGestureMoving = false
-                        map.style?.getLayer(BUILDINGS_3D_LAYER_ID)
-                            ?.setProperties(
-                                PropertyFactory.visibility(
-                                    if (latestHorizonConfig.show3dBuildings) Property.VISIBLE else Property.NONE,
-                                ),
-                            )
+                        map.style?.let { st ->
+                            setAll3dBuildingsVisibility(st, visible = latestHorizonConfig.show3dBuildings)
+                        }
                     }
                     runCatching {
                         val b = map.projection.visibleRegion.latLngBounds
@@ -1383,7 +1384,19 @@ private fun updatePoiLabelTheme(style: Style, isNightTheme: Boolean) {
     )
 }
 
+private fun setAll3dBuildingsVisibility(style: Style, visible: Boolean) {
+    val vis = if (visible) Property.VISIBLE else Property.NONE
+    style.getLayer(BUILDINGS_3D_LAYER_ID)?.setProperties(PropertyFactory.visibility(vis))
+    for (layer in style.layers) {
+        if (layer.id == ROUTE_TUNNEL_3D_LAYER_ID) continue
+        if (layer is FillExtrusionLayer) {
+            runCatching { layer.setProperties(PropertyFactory.visibility(vis)) }
+        }
+    }
+}
+
 private fun applyBaseMapDeclutter(style: Style) {
+    // Option A2: keep motorway, trunk, AND primary road shields, but heavily spaced across segments
     val majorRoadOnly = Expression.match(
         Expression.get("class"),
         Expression.literal(false),
@@ -1392,12 +1405,22 @@ private fun applyBaseMapDeclutter(style: Style) {
         Expression.stop("primary", true),
     )
     for (layer in style.layers) {
-        val id = layer.id.lowercase()
-        if (id.startsWith("veyo-")) continue
-        if (layer is SymbolLayer) {
-            if ("poi" in id) {
+        val sourceLayer = (layer as? SymbolLayer)?.sourceLayer
+            ?: (layer as? FillLayer)?.sourceLayer
+            ?: (layer as? FillExtrusionLayer)?.sourceLayer
+        val category = HorizonLodController.classifyBaseLayer(
+            layerId = layer.id,
+            sourceLayer = sourceLayer,
+            isFillExtrusion = layer is FillExtrusionLayer,
+            isFill = layer is FillLayer,
+            isSymbol = layer is SymbolLayer,
+        )
+        when (category) {
+            BaseLayerCategory.POI -> {
                 runCatching { layer.setProperties(PropertyFactory.visibility(Property.NONE)) }
-            } else if ("shield" in id || "number" in id || ("road" in id && "ref" in id)) {
+            }
+            BaseLayerCategory.ROAD_SHIELD -> {
+                val id = layer.id.lowercase()
                 val isLowCategory = "secondary" in id ||
                     "tertiary" in id ||
                     "minor" in id ||
@@ -1409,13 +1432,22 @@ private fun applyBaseMapDeclutter(style: Style) {
                     runCatching { layer.setProperties(PropertyFactory.visibility(Property.NONE)) }
                 } else {
                     runCatching {
-                        val existing = layer.filter
-                        layer.setFilter(
+                        val sym = layer as SymbolLayer
+                        val existing = sym.filter
+                        sym.setFilter(
                             if (existing != null) Expression.all(existing, majorRoadOnly) else majorRoadOnly,
+                        )
+                        sym.setProperties(
+                            PropertyFactory.symbolSpacing(700f),
+                            PropertyFactory.iconPadding(85f),
+                            PropertyFactory.textPadding(85f),
+                            PropertyFactory.iconAllowOverlap(false),
+                            PropertyFactory.textAllowOverlap(false),
                         )
                     }
                 }
             }
+            else -> Unit
         }
     }
 }
@@ -1434,11 +1466,7 @@ private fun applyHorizonRenderConfig(
         map.setPrefetchesTiles(config.prefetchesTiles)
     }
     if (style == null || !style.isFullyLoaded) return
-    style.getLayer(BUILDINGS_3D_LAYER_ID)?.setProperties(
-        PropertyFactory.visibility(
-            if (config.show3dBuildings && !isGestureActive) Property.VISIBLE else Property.NONE,
-        ),
-    )
+    setAll3dBuildingsVisibility(style, visible = config.show3dBuildings && !isGestureActive)
     style.getLayer(HILLSHADE_LAYER_ID)?.setProperties(
         PropertyFactory.visibility(if (config.showHillshade) Property.VISIBLE else Property.NONE),
     )
@@ -1446,27 +1474,33 @@ private fun applyHorizonRenderConfig(
         PropertyFactory.visibility(if (config.showPoiLabels) Property.VISIBLE else Property.NONE),
     )
     for (layer in style.layers) {
-        val id = layer.id.lowercase()
-        if (id.startsWith("veyo-")) continue
-        when {
-            layer is FillLayer && "building" in id -> runCatching {
+        val sourceLayer = (layer as? SymbolLayer)?.sourceLayer
+            ?: (layer as? FillLayer)?.sourceLayer
+            ?: (layer as? FillExtrusionLayer)?.sourceLayer
+        val category = HorizonLodController.classifyBaseLayer(
+            layerId = layer.id,
+            sourceLayer = sourceLayer,
+            isFillExtrusion = layer is FillExtrusionLayer,
+            isFill = layer is FillLayer,
+            isSymbol = layer is SymbolLayer,
+        )
+        when (category) {
+            BaseLayerCategory.BUILDING_2D -> runCatching {
                 layer.setProperties(
                     PropertyFactory.visibility(if (config.show2dBuildings) Property.VISIBLE else Property.NONE),
                 )
             }
-            layer is SymbolLayer && (
-                "hamlet" in id ||
-                    "village" in id ||
-                    "suburb" in id ||
-                    "neighbourhood" in id ||
-                    "minor" in id ||
-                    "path" in id ||
-                    "street" in id
-                ) -> runCatching {
+            BaseLayerCategory.MINOR_LABEL -> runCatching {
                 layer.setProperties(
                     PropertyFactory.visibility(if (config.showMinorBaseLabels) Property.VISIBLE else Property.NONE),
                 )
             }
+            BaseLayerCategory.PLACE_OR_ROAD_LABEL -> runCatching {
+                layer.setProperties(
+                    PropertyFactory.visibility(if (config.showSecondaryBaseLabels) Property.VISIBLE else Property.NONE),
+                )
+            }
+            else -> Unit
         }
     }
 }
@@ -2302,6 +2336,9 @@ private fun updateRouteOverlays(
     }
 }
 
+private fun trafficHazardImageId(kind: TrafficHazardKind): String =
+    "veyo-hazard-${kind.name.lowercase()}"
+
 private fun updateTrafficOverlay(
     style: Style,
     trafficIncidents: List<TrafficIncident>,
@@ -2314,18 +2351,9 @@ private fun updateTrafficOverlay(
         val lineFeatures = mutableListOf<Feature>()
         val badgeFeatures = mutableListOf<Feature>()
         trafficIncidents.forEach { incident ->
-            val sevHex = when (incident.severity) {
-                TrafficSeverity.CLOSED -> "#991B1B"
-                TrafficSeverity.SEVERE -> "#EF4444"
-                TrafficSeverity.MODERATE -> "#F97316"
-                TrafficSeverity.LOW -> "#EAB308"
-            }
-            val iconId = when (incident.severity) {
-                TrafficSeverity.CLOSED -> IMG_TRAFFIC_CLOSED
-                TrafficSeverity.SEVERE -> IMG_TRAFFIC_SEVERE
-                TrafficSeverity.MODERATE -> IMG_TRAFFIC_MODERATE
-                TrafficSeverity.LOW -> IMG_TRAFFIC_LOW
-            }
+            val kind = incident.resolvedHazardKind
+            val sevHex = if (kind == TrafficHazardKind.ROAD_CLOSED) "#991B1B" else kind.accentHex
+            val iconId = trafficHazardImageId(kind)
             val linePts = when {
                 incident.geometry.size >= 2 -> incident.geometry.map { Point.fromLngLat(it.longitude, it.latitude) }
                 activeRoute != null && incident.routeDistanceMeters != null -> {
@@ -2395,15 +2423,16 @@ private fun updatePoisAndSavedOverlay(
         val poiFeatures = panPois.mapNotNull { poi ->
             if (excludePoiId != null && poi.id == excludePoiId) return@mapNotNull null
             val pt = poi.accessPoints.firstOrNull()?.location ?: poi.centroid
+            val directDist = RouteGeometry.distanceMeters(vehiclePosition, pt)
+            if (poiCullRadiusMeters != null && directDist > poiCullRadiusMeters * 1.5) {
+                return@mapNotNull null
+            }
             val isOnRoute = activeRoute != null &&
                 activeRoute.geometry.size >= 2 &&
                 RouteGeometry.projectOntoRoute(activeRoute, pt).crossTrackMeters <= 1_500.0
             if (!showNonRoutePois && !isOnRoute) return@mapNotNull null
-            if (poiCullRadiusMeters != null) {
-                val maxAllowed = if (isOnRoute) poiCullRadiusMeters * 1.5 else poiCullRadiusMeters
-                if (RouteGeometry.distanceMeters(vehiclePosition, pt) > maxAllowed) {
-                    return@mapNotNull null
-                }
+            if (poiCullRadiusMeters != null && !isOnRoute && directDist > poiCullRadiusMeters) {
+                return@mapNotNull null
             }
             val (dayHex, nightHex) = when (poi.category) {
                 PoiCategory.PARKING -> "#0284C7" to "#7DD3FC"
@@ -2574,12 +2603,8 @@ private fun updatePinsAndSelectionsOverlay(
     val selStretchSource = style.getSourceAs<GeoJsonSource>(SELECTED_STRETCH_SOURCE_ID)
     val selSource = style.getSourceAs<GeoJsonSource>(SELECTED_EVENT_SOURCE_ID)
     if (selectedMapIncident != null) {
-        val hex = when (selectedMapIncident.severity) {
-            TrafficSeverity.CLOSED -> "#DC2626"
-            TrafficSeverity.SEVERE -> "#EF4444"
-            TrafficSeverity.MODERATE -> "#F97316"
-            TrafficSeverity.LOW -> "#EAB308"
-        }
+        val kind = selectedMapIncident.resolvedHazardKind
+        val hex = kind.accentHex
         val incPts = when {
             selectedMapIncident.geometry.size >= 2 -> selectedMapIncident.geometry
             activeRoute != null && selectedMapIncident.routeDistanceMeters != null ->
@@ -2598,12 +2623,7 @@ private fun updatePinsAndSelectionsOverlay(
         } else {
             selStretchSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
         }
-        val incIcon = when (selectedMapIncident.severity) {
-            TrafficSeverity.CLOSED -> IMG_TRAFFIC_CLOSED
-            TrafficSeverity.SEVERE -> IMG_TRAFFIC_SEVERE
-            TrafficSeverity.MODERATE -> IMG_TRAFFIC_MODERATE
-            TrafficSeverity.LOW -> IMG_TRAFFIC_LOW
-        }
+        val incIcon = trafficHazardImageId(selectedMapIncident.resolvedHazardKind)
         selSource?.setGeoJson(
             Feature.fromGeometry(
                 Point.fromLngLat(selectedMapIncident.location.longitude, selectedMapIncident.location.latitude),
@@ -2774,17 +2794,23 @@ private fun ensurePoiBadgeImages(style: Style) {
     if (style.getImage(IMG_POI_SAVED) == null) {
         style.addImage(IMG_POI_SAVED, createSavedPlaceBadgeBitmap())
     }
+    TrafficHazardKind.entries.forEach { kind ->
+        val id = trafficHazardImageId(kind)
+        if (style.getImage(id) == null) {
+            style.addImage(id, createHazardBadgeBitmap(kind))
+        }
+    }
     if (style.getImage(IMG_TRAFFIC_CLOSED) == null) {
-        style.addImage(IMG_TRAFFIC_CLOSED, createTrafficBadgeBitmap("#F87171", isClosed = true, darkText = false))
+        style.addImage(IMG_TRAFFIC_CLOSED, createHazardBadgeBitmap(TrafficHazardKind.ROAD_CLOSED))
     }
     if (style.getImage(IMG_TRAFFIC_SEVERE) == null) {
-        style.addImage(IMG_TRAFFIC_SEVERE, createTrafficBadgeBitmap("#F87171", isClosed = false, darkText = false))
+        style.addImage(IMG_TRAFFIC_SEVERE, createHazardBadgeBitmap(TrafficHazardKind.HEAVY_TRAFFIC))
     }
     if (style.getImage(IMG_TRAFFIC_MODERATE) == null) {
-        style.addImage(IMG_TRAFFIC_MODERATE, createTrafficBadgeBitmap("#FB923C", isClosed = false, darkText = false))
+        style.addImage(IMG_TRAFFIC_MODERATE, createHazardBadgeBitmap(TrafficHazardKind.MODERATE_TRAFFIC))
     }
     if (style.getImage(IMG_TRAFFIC_LOW) == null) {
-        style.addImage(IMG_TRAFFIC_LOW, createTrafficBadgeBitmap("#FACC15", isClosed = false, darkText = true))
+        style.addImage(IMG_TRAFFIC_LOW, createHazardBadgeBitmap(TrafficHazardKind.LIGHT_TRAFFIC))
     }
     if (style.getImage(IMG_FLOW_CHEVRON_0) == null) {
         style.addImage(IMG_FLOW_CHEVRON_0, createFlowChevronBitmap(phaseOffsetPx = -4f, alpha = 195))
@@ -3180,8 +3206,8 @@ private fun resolveSelectedCorridorIcon(
     CorridorItemType.TOLL -> IMG_EVENT_TOLL
     CorridorItemType.CAR_TRAIN -> IMG_EVENT_CAR_TRAIN
     CorridorItemType.FERRY -> IMG_EVENT_FERRY
-    CorridorItemType.TRAFFIC -> IMG_TRAFFIC_SEVERE
-    CorridorItemType.CLOSED_LANE -> IMG_TRAFFIC_CLOSED
+    CorridorItemType.TRAFFIC -> item.hazardKind?.let(::trafficHazardImageId) ?: IMG_TRAFFIC_SEVERE
+    CorridorItemType.CLOSED_LANE -> item.hazardKind?.let(::trafficHazardImageId) ?: IMG_TRAFFIC_CLOSED
     CorridorItemType.DIVERSION -> IMG_EVENT_DIVERSION
     CorridorItemType.BORDER -> {
         val from = item.fromCountryCode?.uppercase()
@@ -3400,57 +3426,46 @@ private fun createTunnelEventBadgeBitmap(): Bitmap {
 
 private fun createBorderFlagBadgeBitmap(placement: BorderFlagPlacement): Bitmap {
     val isHorizontal = placement.layout == BorderCrossingLayout.LEFT_RIGHT
-    val w = if (isHorizontal) 136 else 96
-    val h = if (isHorizontal) 88 else 128
+    val w = if (isHorizontal) 186 else 124
+    val h = if (isHorizontal) 124 else 186
     val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
     val canvas = AndroidCanvas(bmp)
-    val rect = RectF(10f, 10f, w - 10f, h - 10f)
+    val rect = RectF(16f, 16f, w - 16f, h - 16f)
+    val cornerR = 46f
     val accent = Color.parseColor("#7DD3FC")
-
-    canvas.drawRoundRect(rect, 22f, 22f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(105, 125, 211, 252)
-        style = Paint.Style.STROKE
-        strokeWidth = 7f
-        maskFilter = BlurMaskFilter(6f, BlurMaskFilter.Blur.NORMAL)
-    })
-    canvas.drawRoundRect(rect, 22f, 22f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(215, 24, 36, 56)
-        style = Paint.Style.FILL
-    })
-    canvas.drawRoundRect(rect, 22f, 22f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = accent
-        style = Paint.Style.STROKE
-        strokeWidth = 2.8f
-    })
+    val pillPath = Path().apply {
+        addRoundRect(rect, cornerR, cornerR, Path.Direction.CW)
+    }
+    drawPaleNeonBackdrop(canvas, pillPath, w / 2f, h / 2f, cornerR, accent)
 
     val dividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(130, 148, 163, 184)
-        strokeWidth = 2.0f
+        color = Color.argb(145, 148, 163, 184)
+        strokeWidth = 2.4f
     }
     val flagPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-        textSize = 29f
+        textSize = 35f
         textAlign = Paint.Align.CENTER
     }
     val codePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#E2E8F0")
-        textSize = 16f
+        textSize = 19f
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         textAlign = Paint.Align.CENTER
     }
 
     if (isHorizontal) {
-        canvas.drawLine(w / 2f, 20f, w / 2f, h - 20f, dividerPaint)
-        canvas.drawText(iso2ToFlagEmoji(placement.firstCountryCode), w * 0.30f, h * 0.48f, flagPaint)
-        canvas.drawText(placement.firstCountryCode, w * 0.30f, h * 0.76f, codePaint)
-        canvas.drawText(iso2ToFlagEmoji(placement.secondCountryCode), w * 0.70f, h * 0.48f, flagPaint)
-        canvas.drawText(placement.secondCountryCode, w * 0.70f, h * 0.76f, codePaint)
+        canvas.drawLine(w / 2f, 28f, w / 2f, h - 28f, dividerPaint)
+        canvas.drawText(iso2ToFlagEmoji(placement.firstCountryCode), w * 0.31f, h * 0.49f, flagPaint)
+        canvas.drawText(placement.firstCountryCode, w * 0.31f, h * 0.72f, codePaint)
+        canvas.drawText(iso2ToFlagEmoji(placement.secondCountryCode), w * 0.69f, h * 0.49f, flagPaint)
+        canvas.drawText(placement.secondCountryCode, w * 0.69f, h * 0.72f, codePaint)
     } else {
-        canvas.drawLine(22f, h / 2f, w - 22f, h / 2f, dividerPaint)
-        canvas.drawText(iso2ToFlagEmoji(placement.firstCountryCode), w / 2f, h * 0.31f, flagPaint)
-        canvas.drawText(placement.firstCountryCode, w / 2f, h * 0.44f, codePaint)
-        canvas.drawText(iso2ToFlagEmoji(placement.secondCountryCode), w / 2f, h * 0.71f, flagPaint)
-        canvas.drawText(placement.secondCountryCode, w / 2f, h * 0.84f, codePaint)
+        canvas.drawLine(28f, h / 2f, w - 28f, h / 2f, dividerPaint)
+        canvas.drawText(iso2ToFlagEmoji(placement.firstCountryCode), w / 2f, h * 0.30f, flagPaint)
+        canvas.drawText(placement.firstCountryCode, w / 2f, h * 0.43f, codePaint)
+        canvas.drawText(iso2ToFlagEmoji(placement.secondCountryCode), w / 2f, h * 0.70f, flagPaint)
+        canvas.drawText(placement.secondCountryCode, w / 2f, h * 0.83f, codePaint)
     }
     return bmp
 }
@@ -3595,40 +3610,164 @@ private fun createFlowChevronBitmap(phaseOffsetPx: Float, alpha: Int): Bitmap {
     return bmp
 }
 
-private fun createTrafficBadgeBitmap(
-    accentHex: String,
-    isClosed: Boolean,
-    darkText: Boolean,
-): Bitmap {
+private fun createHazardBadgeBitmap(kind: TrafficHazardKind): Bitmap {
     val size = 116
     val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
     val canvas = AndroidCanvas(bmp)
     val cx = size / 2f
     val cy = size / 2f
     val r = 44f
-    val accent = Color.parseColor(accentHex)
+    val accent = Color.parseColor(kind.accentHex)
     val circle = Path().apply { addCircle(cx, cy, r, Path.Direction.CW) }
     drawPaleNeonBackdrop(canvas, circle, cx, cy, r, accent)
 
     val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = accent
         style = Paint.Style.STROKE
-        strokeWidth = 3.8f
+        strokeWidth = 3.6f
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
-    if (isClosed) {
-        canvas.drawRoundRect(RectF(cx - 21f, cy - 5.5f, cx + 21f, cy + 5.5f), 4f, 4f, stroke)
-    } else {
-        val tri = Path().apply {
-            moveTo(cx, cy - 23f)
-            lineTo(cx + 24f, cy + 17f)
-            lineTo(cx - 24f, cy + 17f)
-            close()
+    val thin = Paint(stroke).apply { strokeWidth = 2.8f }
+    val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = accent
+        style = Paint.Style.FILL
+    }
+
+    when (kind) {
+        TrafficHazardKind.ROAD_CLOSED -> {
+            canvas.drawRoundRect(RectF(cx - 21f, cy - 5.5f, cx + 21f, cy + 5.5f), 4f, 4f, stroke)
         }
-        canvas.drawPath(tri, Paint(stroke).apply { pathEffect = CornerPathEffect(4f) })
-        canvas.drawLine(cx, cy - 8f, cx, cy + 5f, stroke)
-        canvas.drawCircle(cx, cy + 11.5f, 2.8f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = accent })
+        TrafficHazardKind.LANE_CLOSED -> {
+            // European 2-lane closure: straight left lane, dashed divider, right lane merging left + X
+            canvas.drawLine(cx - 14f, cy - 22f, cx - 14f, cy + 22f, stroke)
+            canvas.drawLine(cx, cy - 20f, cx, cy - 11f, thin)
+            canvas.drawLine(cx, cy - 4f, cx, cy + 5f, thin)
+            canvas.drawLine(cx, cy + 12f, cx, cy + 21f, thin)
+            val rightLane = Path().apply {
+                moveTo(cx + 14f, cy + 22f)
+                lineTo(cx + 14f, cy + 6f)
+                quadTo(cx + 14f, cy - 3f, cx + 2f, cy - 9f)
+            }
+            canvas.drawPath(rightLane, stroke)
+            // Small crisp X marking the closed right lane
+            canvas.drawLine(cx + 8f, cy - 21f, cx + 20f, cy - 9f, stroke)
+            canvas.drawLine(cx + 20f, cy - 21f, cx + 8f, cy - 9f, stroke)
+        }
+        TrafficHazardKind.ROADWORKS -> {
+            // Striped traffic cone
+            val cone = Path().apply {
+                moveTo(cx - 5f, cy - 21f)
+                lineTo(cx + 5f, cy - 21f)
+                lineTo(cx + 16f, cy + 18f)
+                lineTo(cx - 16f, cy + 18f)
+                close()
+            }
+            canvas.drawPath(cone, stroke)
+            canvas.drawLine(cx - 22f, cy + 18f, cx + 22f, cy + 18f, stroke)
+            canvas.drawLine(cx - 8f, cy - 8f, cx + 8f, cy - 8f, thin)
+            canvas.drawLine(cx - 11f, cy + 3f, cx + 11f, cy + 3f, thin)
+        }
+        TrafficHazardKind.HEAVY_TRAFFIC,
+        TrafficHazardKind.MODERATE_TRAFFIC,
+        TrafficHazardKind.LIGHT_TRAFFIC,
+        -> {
+            // Stacked 2-car queue
+            val backCar = Path().apply {
+                moveTo(cx - 12f, cy - 11f)
+                lineTo(cx - 6f, cy - 20f)
+                lineTo(cx + 14f, cy - 20f)
+                lineTo(cx + 20f, cy - 11f)
+                lineTo(cx + 23f, cy - 11f)
+                lineTo(cx + 23f, cy - 2f)
+            }
+            canvas.drawPath(backCar, thin)
+            canvas.drawLine(cx - 10f, cy - 11f, cx + 19f, cy - 11f, thin)
+            val frontCar = Path().apply {
+                moveTo(cx - 20f, cy + 4f)
+                lineTo(cx - 13f, cy - 5f)
+                lineTo(cx + 7f, cy - 5f)
+                lineTo(cx + 14f, cy + 4f)
+                lineTo(cx + 19f, cy + 4f)
+                lineTo(cx + 19f, cy + 16f)
+                lineTo(cx - 24f, cy + 16f)
+                lineTo(cx - 24f, cy + 4f)
+                close()
+            }
+            canvas.drawPath(frontCar, stroke)
+            canvas.drawLine(cx - 19f, cy + 4f, cx + 13f, cy + 4f, thin)
+            canvas.drawCircle(cx - 14f, cy + 17f, 3.8f, stroke)
+            canvas.drawCircle(cx + 8f, cy + 17f, 3.8f, stroke)
+        }
+        TrafficHazardKind.ACCIDENT,
+        TrafficHazardKind.DANGEROUS_CONDITIONS,
+        -> {
+            val tri = Path().apply {
+                moveTo(cx, cy - 23f)
+                lineTo(cx + 24f, cy + 17f)
+                lineTo(cx - 24f, cy + 17f)
+                close()
+            }
+            canvas.drawPath(tri, Paint(stroke).apply { pathEffect = CornerPathEffect(4f) })
+            canvas.drawLine(cx, cy - 8f, cx, cy + 5f, stroke)
+            canvas.drawCircle(cx, cy + 11.5f, 2.8f, fill)
+        }
+        TrafficHazardKind.ICE_SNOW -> {
+            // 6-branch geometric snowflake
+            val armR = 23f
+            val branchR = 13f
+            val twigLen = 6.5f
+            for (i in 0 until 6) {
+                val angle = Math.toRadians((i * 60).toDouble())
+                val cos = kotlin.math.cos(angle).toFloat()
+                val sin = kotlin.math.sin(angle).toFloat()
+                canvas.drawLine(cx, cy, cx + cos * armR, cy + sin * armR, thin)
+                val bx = cx + cos * branchR
+                val by = cy + sin * branchR
+                val a1 = Math.toRadians((i * 60 + 48).toDouble())
+                val a2 = Math.toRadians((i * 60 - 48).toDouble())
+                canvas.drawLine(bx, by, bx + kotlin.math.cos(a1).toFloat() * twigLen, by + kotlin.math.sin(a1).toFloat() * twigLen, thin)
+                canvas.drawLine(bx, by, bx + kotlin.math.cos(a2).toFloat() * twigLen, by + kotlin.math.sin(a2).toFloat() * twigLen, thin)
+            }
+        }
+        TrafficHazardKind.RAIN_FLOOD -> {
+            val cloud = Path().apply {
+                moveTo(cx - 16f, cy + 2f)
+                quadTo(cx - 25f, cy + 2f, cx - 23f, cy - 8f)
+                quadTo(cx - 20f, cy - 16f, cx - 10f, cy - 15f)
+                quadTo(cx - 3f, cy - 26f, cx + 10f, cy - 17f)
+                quadTo(cx + 22f, cy - 16f, cx + 22f, cy - 6f)
+                quadTo(cx + 23f, cy + 2f, cx + 14f, cy + 2f)
+                close()
+            }
+            canvas.drawPath(cloud, stroke)
+            canvas.drawLine(cx - 12f, cy + 10f, cx - 16f, cy + 21f, thin)
+            canvas.drawLine(cx + 1f, cy + 10f, cx - 3f, cy + 21f, thin)
+            canvas.drawLine(cx + 14f, cy + 10f, cx + 10f, cy + 21f, thin)
+        }
+        TrafficHazardKind.FOG -> {
+            for (dy in listOf(-12f, 0f, 12f)) {
+                val fog = Path().apply {
+                    moveTo(cx - 22f, cy + dy)
+                    cubicTo(cx - 10f, cy + dy - 5f, cx + 10f, cy + dy + 5f, cx + 22f, cy + dy)
+                }
+                canvas.drawPath(fog, stroke)
+            }
+        }
+        TrafficHazardKind.WIND -> {
+            val g1 = Path().apply {
+                moveTo(cx - 23f, cy - 5f)
+                lineTo(cx + 9f, cy - 5f)
+                cubicTo(cx + 21f, cy - 5f, cx + 22f, cy - 20f, cx + 11f, cy - 19f)
+            }
+            val g2 = Path().apply {
+                moveTo(cx - 19f, cy + 6f)
+                lineTo(cx + 12f, cy + 6f)
+                cubicTo(cx + 24f, cy + 6f, cx + 23f, cy + 20f, cx + 12f, cy + 19f)
+            }
+            canvas.drawPath(g1, stroke)
+            canvas.drawPath(g2, stroke)
+        }
     }
     return bmp
 }
