@@ -151,13 +151,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
@@ -210,9 +217,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.util.Locale
 
-private val VeyoHudGlassBg = Color(0xFF0B1220).copy(alpha = 0.88f)
-private val VeyoHudGlassOrb = Color(0xFF101A2E).copy(alpha = 0.92f)
-private val VeyoHudGlassBorder = Color(0xFF38BDF8).copy(alpha = 0.24f)
+private val VeyoHudGlassBg = Color(0xFF131D30).copy(alpha = 0.84f)
+private val VeyoHudGlassOrb = Color(0xFF1B2840).copy(alpha = 0.78f)
+private val VeyoHudGlassBorder = Color(0xFF64748B).copy(alpha = 0.45f)
 private val VeyoHudCyanGlow = Color(0xFF38BDF8)
 private val VeyoHudEmeraldTop = Color(0xFF126158)
 private val VeyoHudEmeraldBottom = Color(0xFF0A3D38)
@@ -274,6 +281,8 @@ fun VeyoNavigationScreen(
                 destination = state.destination,
                 intermediateWaypoints = state.intermediateWaypoints,
                 pendingMapTap = state.pendingMapTap,
+                pendingMapTapPoi = state.pendingMapTapPoi,
+                pendingMapTapSavedPlace = state.pendingMapTapSavedPlace,
                 activeRoute = state.activeRoute,
                 alternativeRoutes = state.alternativeRoutes,
                 trafficIncidents = state.allDisplayTrafficIncidents,
@@ -1838,8 +1847,8 @@ private fun QuickMapActionButtons(
     state: NavigationUiState,
     controller: NavigationController,
 ) {
-    val keyShape = RoundedCornerShape(13.dp)
-    val orbBorder = Color(0xFF334155)
+    val keyShape = RoundedCornerShape(14.dp)
+    val orbBorder = Color(0xFF64748B).copy(alpha = 0.45f)
     val orbTint = Color(0xFFE2E8F0)
 
     Surface(
@@ -1847,18 +1856,18 @@ private fun QuickMapActionButtons(
         color = VeyoHudGlassOrb,
         contentColor = orbTint,
         border = BorderStroke(
-            if (state.activePanel == NavPanel.SEARCH) 1.4.dp else 1.dp,
+            if (state.activePanel == NavPanel.SEARCH) 1.5.dp else 1.1.dp,
             if (state.activePanel == NavPanel.SEARCH) VeyoHudCyanGlow else orbBorder,
         ),
     ) {
         IconButton(
             onClick = { controller.togglePanel(NavPanel.SEARCH) },
-            modifier = Modifier.size(42.dp),
+            modifier = Modifier.size(46.dp),
         ) {
             Icon(
                 imageVector = Icons.Outlined.Search,
                 contentDescription = "Search POIs",
-                modifier = Modifier.size(22.dp),
+                modifier = Modifier.size(25.dp),
                 tint = if (state.activePanel == NavPanel.SEARCH) VeyoHudCyanGlow else orbTint,
             )
         }
@@ -1866,21 +1875,21 @@ private fun QuickMapActionButtons(
     val hasSavedOrActive = state.savedPlaces.isNotEmpty() || state.activePanel == NavPanel.SAVED_PLACES
     Surface(
         shape = keyShape,
-        color = if (hasSavedOrActive) Color(0xFFF59E0B).copy(alpha = 0.14f) else VeyoHudGlassOrb,
+        color = if (hasSavedOrActive) Color(0xFFF59E0B).copy(alpha = 0.16f) else VeyoHudGlassOrb,
         contentColor = orbTint,
         border = BorderStroke(
-            if (hasSavedOrActive) 1.4.dp else 1.dp,
+            if (hasSavedOrActive) 1.5.dp else 1.1.dp,
             if (hasSavedOrActive) VeyoHudAmberGlow else orbBorder,
         ),
     ) {
         IconButton(
             onClick = { controller.togglePanel(NavPanel.SAVED_PLACES) },
-            modifier = Modifier.size(42.dp),
+            modifier = Modifier.size(46.dp),
         ) {
             Icon(
                 imageVector = Icons.Outlined.StarBorder,
                 contentDescription = "Saved Places",
-                modifier = Modifier.size(23.dp),
+                modifier = Modifier.size(26.dp),
                 tint = if (hasSavedOrActive) VeyoHudAmberGlow else orbTint,
             )
         }
@@ -1889,11 +1898,11 @@ private fun QuickMapActionButtons(
         shape = keyShape,
         color = VeyoHudGlassOrb,
         contentColor = orbTint,
-        border = BorderStroke(1.dp, orbBorder),
+        border = BorderStroke(1.1.dp, orbBorder),
     ) {
         IconButton(
             onClick = controller::toggleDayNightQuick,
-            modifier = Modifier.size(42.dp),
+            modifier = Modifier.size(46.dp),
         ) {
             Icon(
                 imageVector = if (state.activeStyle.effectiveTheme == MapThemeMode.NIGHT) {
@@ -1902,7 +1911,7 @@ private fun QuickMapActionButtons(
                     Icons.Outlined.DarkMode
                 },
                 contentDescription = "Toggle Day/Night",
-                modifier = Modifier.size(22.dp),
+                modifier = Modifier.size(25.dp),
                 tint = orbTint,
             )
         }
@@ -1911,11 +1920,11 @@ private fun QuickMapActionButtons(
         shape = keyShape,
         color = VeyoHudGlassOrb,
         contentColor = orbTint,
-        border = BorderStroke(1.dp, orbBorder),
+        border = BorderStroke(1.1.dp, orbBorder),
     ) {
         IconButton(
             onClick = controller::cycleVoiceGuidanceMode,
-            modifier = Modifier.size(42.dp),
+            modifier = Modifier.size(46.dp),
         ) {
             VoiceModeIcon(
                 mode = state.voiceGuidanceMode,
@@ -1927,29 +1936,37 @@ private fun QuickMapActionButtons(
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .size(width = 48.dp, height = 42.dp)
+                .size(width = 52.dp, height = 46.dp)
                 .clip(keyShape)
                 .background(Color(0xFF0EA5E9).copy(alpha = 0.22f))
                 .border(BorderStroke(1.6.dp, VeyoHudCyanGlow), keyShape)
                 .clickable(onClick = controller::toggleCameraMode),
         ) {
-            Text(
-                text = "3D",
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold,
-                color = Color(0xFFE0F2FE),
-            )
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .padding(horizontal = 6.dp, vertical = 7.dp)
+                    .fillMaxSize()
+                    .border(BorderStroke(1.dp, Color(0xFF7DD3FC)), RoundedCornerShape(7.dp)),
+            ) {
+                Text(
+                    text = "3D",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color(0xFFE0F2FE),
+                )
+            }
         }
     } else {
         Surface(
             shape = keyShape,
             color = VeyoHudGlassOrb,
             contentColor = orbTint,
-            border = BorderStroke(1.dp, orbBorder),
+            border = BorderStroke(1.1.dp, orbBorder),
         ) {
             IconButton(
                 onClick = controller::toggleCameraMode,
-                modifier = Modifier.size(42.dp),
+                modifier = Modifier.size(46.dp),
             ) {
                 Text(
                     text = "2D",
@@ -2748,14 +2765,14 @@ private fun LandscapeInlineMenuPill(
 
     if (!expanded) {
         Surface(
-            shape = RoundedCornerShape(13.dp),
+            shape = RoundedCornerShape(14.dp),
             color = VeyoHudGlassBg,
             contentColor = Color(0xFFE2E8F0),
             border = BorderStroke(1.2.dp, VeyoHudGlassBorder),
             shadowElevation = 8.dp,
             modifier = modifier
-                .size(44.dp)
-                .clip(RoundedCornerShape(13.dp))
+                .size(46.dp)
+                .clip(RoundedCornerShape(14.dp))
                 .clickable(onClick = onToggleExpanded),
         ) {
             Box(contentAlignment = Alignment.Center) {
@@ -5091,7 +5108,7 @@ private fun CorridorRailOverlay(
     val railWidth = if (wideMode) 86.dp else 64.dp
     val spineWidth = if (wideMode) 8.dp else 6.dp
     val stretchWidth = if (wideMode) 11.dp else 8.dp
-    val badgeRadius = if (wideMode) 21f else 18f
+    val badgeRadius = if (wideMode) 23f else 19.5f
     val flagHalfH = if (wideMode) 12f else 10f
     val bgColor = Color(0xFF0C1526)
 
@@ -5450,23 +5467,384 @@ private fun CorridorRailOverlay(
     }
 }
 
+private enum class Set3NeonGlyph {
+    FUEL,
+    PARKING,
+    REST_AREA,
+    CAMPING,
+    EV_CHARGING,
+    RESTAURANT,
+    SAVED_PLACE,
+    TUNNEL,
+    TOLL,
+    CAR_TRAIN,
+    TRAFFIC_HAZARD,
+    CLOSED_LANE,
+}
+
+@Composable
+private fun Set3NeonGlyphCanvas(
+    glyph: Set3NeonGlyph,
+    accentColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val u = size.minDimension / 64f
+        val cx = size.width / 2f
+        val cy = size.height / 2f
+        val st = Stroke(width = 2.0.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val thin = Stroke(width = 1.5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        when (glyph) {
+            Set3NeonGlyph.PARKING -> {
+                val xL = cx - 18f * u
+                val yT = cy - 23f * u
+                val yB = cy + 23f * u
+                val stemW = 10.5f * u
+                val stemR = xL + stemW
+                val yMid = cy + 5f * u
+                val outerR = (yMid - yT) / 2f
+                val arcCx = cx + 4.5f * u
+                val outerP = Path().apply {
+                    moveTo(xL, yB)
+                    lineTo(xL, yT)
+                    lineTo(arcCx, yT)
+                    arcTo(
+                        rect = Rect(arcCx - outerR, yT, arcCx + outerR, yMid),
+                        startAngleDegrees = -90f,
+                        sweepAngleDegrees = 180f,
+                        forceMoveTo = false,
+                    )
+                    lineTo(stemR, yMid)
+                    lineTo(stemR, yB)
+                    close()
+                }
+                val inset = 8.0f * u
+                val inT = yT + inset
+                val inB = yMid - inset
+                val inR = (inB - inT) / 2f
+                val innerD = Path().apply {
+                    moveTo(stemR, inB)
+                    lineTo(stemR, inT)
+                    lineTo(arcCx, inT)
+                    arcTo(
+                        rect = Rect(arcCx - inR, inT, arcCx + inR, inB),
+                        startAngleDegrees = -90f,
+                        sweepAngleDegrees = 180f,
+                        forceMoveTo = false,
+                    )
+                    close()
+                }
+                val pStroke = Stroke(
+                    width = 1.8.dp.toPx(),
+                    cap = StrokeCap.Round,
+                    join = StrokeJoin.Round,
+                    pathEffect = PathEffect.cornerPathEffect(1.4f * u),
+                )
+                drawPath(outerP, accentColor, style = pStroke)
+                drawPath(innerD, accentColor, style = pStroke)
+            }
+            Set3NeonGlyph.TOLL -> {
+                drawCircle(accentColor, radius = 28f * u, center = Offset(cx, cy), style = thin)
+                val euroCx = cx + 2.5f * u
+                val er = 15.5f * u
+                drawArc(
+                    color = accentColor,
+                    startAngle = 46f,
+                    sweepAngle = 268f,
+                    useCenter = false,
+                    topLeft = Offset(euroCx - er, cy - er),
+                    size = Size(er * 2f, er * 2f),
+                    style = st,
+                )
+                drawLine(accentColor, Offset(cx - 16.5f * u, cy - 4.0f * u), Offset(cx + 6.0f * u, cy - 4.0f * u), st.width, StrokeCap.Round)
+                drawLine(accentColor, Offset(cx - 16.5f * u, cy + 4.0f * u), Offset(cx + 3.2f * u, cy + 4.0f * u), st.width, StrokeCap.Round)
+            }
+            Set3NeonGlyph.TUNNEL -> {
+                val outer = Path().apply {
+                    moveTo(cx - 22f * u, cy + 20f * u)
+                    lineTo(cx - 22f * u, cy - 2f * u)
+                    cubicTo(cx - 22f * u, cy - 26f * u, cx + 22f * u, cy - 26f * u, cx + 22f * u, cy - 2f * u)
+                    lineTo(cx + 22f * u, cy + 20f * u)
+                }
+                val inner = Path().apply {
+                    moveTo(cx - 13f * u, cy + 20f * u)
+                    lineTo(cx - 13f * u, cy + 2f * u)
+                    cubicTo(cx - 13f * u, cy - 15f * u, cx + 13f * u, cy - 15f * u, cx + 13f * u, cy + 2f * u)
+                    lineTo(cx + 13f * u, cy + 20f * u)
+                }
+                drawPath(outer, accentColor, style = st)
+                drawPath(inner, accentColor, style = st)
+                drawLine(accentColor, Offset(cx - 25f * u, cy + 20f * u), Offset(cx + 25f * u, cy + 20f * u), st.width, StrokeCap.Round)
+                drawLine(accentColor, Offset(cx - 7.5f * u, cy + 20f * u), Offset(cx - 2.8f * u, cy + 3f * u), thin.width, StrokeCap.Round)
+                drawLine(accentColor, Offset(cx + 7.5f * u, cy + 20f * u), Offset(cx + 2.8f * u, cy + 3f * u), thin.width, StrokeCap.Round)
+            }
+            Set3NeonGlyph.CAR_TRAIN -> {
+                val body = Path().apply {
+                    moveTo(cx - 26f * u, cy + 7f * u)
+                    lineTo(cx - 26f * u, cy - 10f * u)
+                    quadraticTo(cx - 26f * u, cy - 15f * u, cx - 20f * u, cy - 15f * u)
+                    lineTo(cx + 7f * u, cy - 15f * u)
+                    quadraticTo(cx + 15f * u, cy - 15f * u, cx + 20f * u, cy - 8f * u)
+                    lineTo(cx + 27f * u, cy + 1f * u)
+                    quadraticTo(cx + 29f * u, cy + 7f * u, cx + 22f * u, cy + 7f * u)
+                    close()
+                }
+                drawPath(body, accentColor, style = st)
+                drawRoundRect(accentColor, Offset(cx - 20f * u, cy - 10f * u), Size(10f * u, 7f * u), CornerRadius(1.5f * u), style = thin)
+                drawRoundRect(accentColor, Offset(cx - 6f * u, cy - 10f * u), Size(10f * u, 7f * u), CornerRadius(1.5f * u), style = thin)
+                val cab = Path().apply {
+                    moveTo(cx + 7f * u, cy - 10f * u)
+                    lineTo(cx + 14f * u, cy - 10f * u)
+                    lineTo(cx + 20f * u, cy - 3f * u)
+                    lineTo(cx + 7f * u, cy - 3f * u)
+                    close()
+                }
+                drawPath(cab, accentColor, style = thin)
+                drawLine(accentColor, Offset(cx - 25f * u, cy + 1.5f * u), Offset(cx + 25f * u, cy + 1.5f * u), thin.width, StrokeCap.Round)
+                drawLine(accentColor, Offset(cx - 28f * u, cy + 14f * u), Offset(cx + 28f * u, cy + 14f * u), st.width, StrokeCap.Round)
+                drawCircle(accentColor, radius = 2.4f * u, center = Offset(cx - 15f * u, cy + 10.5f * u), style = thin)
+                drawCircle(accentColor, radius = 2.4f * u, center = Offset(cx + 13f * u, cy + 10.5f * u), style = thin)
+            }
+            Set3NeonGlyph.TRAFFIC_HAZARD -> {
+                val tri = Path().apply {
+                    moveTo(cx, cy - 22f * u)
+                    lineTo(cx + 23f * u, cy + 17f * u)
+                    lineTo(cx - 23f * u, cy + 17f * u)
+                    close()
+                }
+                drawPath(
+                    tri,
+                    accentColor,
+                    style = Stroke(
+                        width = 2.0.dp.toPx(),
+                        cap = StrokeCap.Round,
+                        join = StrokeJoin.Round,
+                        pathEffect = PathEffect.cornerPathEffect(3.5f * u),
+                    ),
+                )
+                drawLine(accentColor, Offset(cx, cy - 7f * u), Offset(cx, cy + 5.5f * u), st.width, StrokeCap.Round)
+                drawCircle(accentColor, radius = 2.6f * u, center = Offset(cx, cy + 11.5f * u))
+            }
+            Set3NeonGlyph.CLOSED_LANE -> {
+                drawRoundRect(
+                    accentColor,
+                    Offset(cx - 20f * u, cy - 5.5f * u),
+                    Size(40f * u, 11f * u),
+                    CornerRadius(3.5f * u),
+                    style = st,
+                )
+            }
+            Set3NeonGlyph.FUEL -> {
+                drawRoundRect(accentColor, Offset(cx - 19f * u, cy - 21f * u), Size(24f * u, 43f * u), CornerRadius(3.5f * u), style = st)
+                drawLine(accentColor, Offset(cx - 24f * u, cy + 22f * u), Offset(cx + 10f * u, cy + 22f * u), st.width, StrokeCap.Round)
+                drawRoundRect(accentColor, Offset(cx - 13f * u, cy - 15f * u), Size(12f * u, 11f * u), CornerRadius(2f * u), style = thin)
+                val hose = Path().apply {
+                    moveTo(cx + 5f * u, cy - 7f * u)
+                    lineTo(cx + 16f * u, cy - 7f * u)
+                    lineTo(cx + 16f * u, cy + 14f * u)
+                    quadraticTo(cx + 16f * u, cy + 19f * u, cx + 11f * u, cy + 19f * u)
+                    lineTo(cx + 5f * u, cy + 19f * u)
+                }
+                drawPath(hose, accentColor, style = st)
+                drawLine(accentColor, Offset(cx + 12f * u, cy - 17f * u), Offset(cx + 21f * u, cy - 10f * u), st.width, StrokeCap.Round)
+            }
+            Set3NeonGlyph.REST_AREA -> {
+                val tx = cx - 15f * u
+                val pine = Path().apply {
+                    moveTo(tx, cy - 23f * u)
+                    lineTo(tx + 9f * u, cy - 10f * u)
+                    lineTo(tx + 4.5f * u, cy - 10f * u)
+                    lineTo(tx + 12f * u, cy + 1f * u)
+                    lineTo(tx + 6.5f * u, cy + 1f * u)
+                    lineTo(tx + 14.5f * u, cy + 13f * u)
+                    lineTo(tx - 14.5f * u, cy + 13f * u)
+                    lineTo(tx - 6.5f * u, cy + 1f * u)
+                    lineTo(tx - 12f * u, cy + 1f * u)
+                    lineTo(tx - 4.5f * u, cy - 10f * u)
+                    lineTo(tx - 9f * u, cy - 10f * u)
+                    close()
+                }
+                drawPath(pine, accentColor, style = thin)
+                drawLine(accentColor, Offset(tx, cy + 13f * u), Offset(tx, cy + 21f * u), thin.width, StrokeCap.Round)
+                drawLine(accentColor, Offset(cx + 4f * u, cy + 1f * u), Offset(cx + 25f * u, cy + 1f * u), thin.width, StrokeCap.Round)
+                drawLine(accentColor, Offset(cx + 4f * u, cy + 7f * u), Offset(cx + 25f * u, cy + 7f * u), thin.width, StrokeCap.Round)
+                drawLine(accentColor, Offset(cx + 2f * u, cy + 13f * u), Offset(cx + 27f * u, cy + 13f * u), thin.width, StrokeCap.Round)
+                drawLine(accentColor, Offset(cx + 6f * u, cy + 1f * u), Offset(cx + 6f * u, cy + 21f * u), thin.width, StrokeCap.Round)
+                drawLine(accentColor, Offset(cx + 23f * u, cy + 1f * u), Offset(cx + 23f * u, cy + 21f * u), thin.width, StrokeCap.Round)
+            }
+            Set3NeonGlyph.CAMPING -> {
+                val tent = Path().apply {
+                    moveTo(cx - 8f * u, cy - 17f * u)
+                    lineTo(cx + 12f * u, cy + 17f * u)
+                    lineTo(cx - 27f * u, cy + 17f * u)
+                    close()
+                }
+                val door = Path().apply {
+                    moveTo(cx - 15f * u, cy + 17f * u)
+                    lineTo(cx - 8f * u, cy + 2f * u)
+                    lineTo(cx - 1f * u, cy + 17f * u)
+                }
+                drawPath(tent, accentColor, style = thin)
+                drawPath(door, accentColor, style = thin)
+                drawLine(accentColor, Offset(cx - 12f * u, cy - 23f * u), Offset(cx - 4f * u, cy - 13f * u), thin.width, StrokeCap.Round)
+                drawLine(accentColor, Offset(cx - 4f * u, cy - 23f * u), Offset(cx - 12f * u, cy - 13f * u), thin.width, StrokeCap.Round)
+                val flame = Path().apply {
+                    moveTo(cx + 20f * u, cy - 9f * u)
+                    quadraticTo(cx + 27f * u, cy + 1f * u, cx + 20f * u, cy + 8f * u)
+                    quadraticTo(cx + 13f * u, cy + 1f * u, cx + 20f * u, cy - 9f * u)
+                    close()
+                }
+                drawPath(flame, accentColor, style = thin)
+                drawLine(accentColor, Offset(cx + 14f * u, cy + 14f * u), Offset(cx + 26f * u, cy + 18f * u), thin.width, StrokeCap.Round)
+                drawLine(accentColor, Offset(cx + 26f * u, cy + 14f * u), Offset(cx + 14f * u, cy + 18f * u), thin.width, StrokeCap.Round)
+            }
+            Set3NeonGlyph.EV_CHARGING -> {
+                val bolt = Path().apply {
+                    moveTo(cx + 5f * u, cy - 24f * u)
+                    lineTo(cx - 14f * u, cy + 2f * u)
+                    lineTo(cx - 1f * u, cy + 2f * u)
+                    lineTo(cx - 6f * u, cy + 24f * u)
+                    lineTo(cx + 14f * u, cy - 2f * u)
+                    lineTo(cx + 1f * u, cy - 2f * u)
+                    close()
+                }
+                drawPath(bolt, accentColor, style = st)
+            }
+            Set3NeonGlyph.RESTAURANT -> {
+                val fork = Path().apply {
+                    moveTo(cx - 18f * u, cy - 21f * u)
+                    lineTo(cx - 18f * u, cy - 7f * u)
+                    quadraticTo(cx - 18f * u, cy - 2f * u, cx - 14f * u, cy - 1.5f * u)
+                    lineTo(cx - 14f * u, cy + 20f * u)
+                    quadraticTo(cx - 14f * u, cy + 22.5f * u, cx - 11.5f * u, cy + 22.5f * u)
+                    quadraticTo(cx - 9f * u, cy + 22.5f * u, cx - 9f * u, cy + 20f * u)
+                    lineTo(cx - 9f * u, cy - 1.5f * u)
+                    quadraticTo(cx - 5f * u, cy - 2f * u, cx - 5f * u, cy - 7f * u)
+                    lineTo(cx - 5f * u, cy - 21f * u)
+                }
+                drawPath(fork, accentColor, style = thin)
+                drawLine(accentColor, Offset(cx - 13.7f * u, cy - 21f * u), Offset(cx - 13.7f * u, cy - 9f * u), thin.width, StrokeCap.Round)
+                drawLine(accentColor, Offset(cx - 9.3f * u, cy - 21f * u), Offset(cx - 9.3f * u, cy - 9f * u), thin.width, StrokeCap.Round)
+                val knife = Path().apply {
+                    moveTo(cx + 9f * u, cy + 20f * u)
+                    lineTo(cx + 9f * u, cy - 21f * u)
+                    quadraticTo(cx + 19.5f * u, cy - 13f * u, cx + 18.5f * u, cy - 3f * u)
+                    quadraticTo(cx + 18f * u, cy + 1f * u, cx + 14f * u, cy + 1.5f * u)
+                    lineTo(cx + 14f * u, cy + 20f * u)
+                    quadraticTo(cx + 14f * u, cy + 22.5f * u, cx + 11.5f * u, cy + 22.5f * u)
+                    quadraticTo(cx + 9f * u, cy + 22.5f * u, cx + 9f * u, cy + 20f * u)
+                    close()
+                }
+                drawPath(knife, accentColor, style = thin)
+            }
+            Set3NeonGlyph.SAVED_PLACE -> {
+                val starCy = cy + 1.6f * u
+                val outerR = 23f * u
+                val innerR = 10f * u
+                val star = Path()
+                for (i in 0 until 10) {
+                    val angleRad = Math.toRadians((-90 + i * 36).toDouble())
+                    val rad = if (i % 2 == 0) outerR else innerR
+                    val x = cx + (kotlin.math.cos(angleRad) * rad).toFloat()
+                    val y = starCy + (kotlin.math.sin(angleRad) * rad).toFloat()
+                    if (i == 0) star.moveTo(x, y) else star.lineTo(x, y)
+                }
+                star.close()
+                drawPath(
+                    star,
+                    accentColor,
+                    style = Stroke(
+                        width = 1.9.dp.toPx(),
+                        cap = StrokeCap.Round,
+                        join = StrokeJoin.Round,
+                        pathEffect = PathEffect.cornerPathEffect(2.8f * u),
+                    ),
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun CheckeredFinishFlagBadge(large: Boolean) {
-    val sz = if (large) 34.dp else 28.dp
+    val sz = if (large) 42.dp else 36.dp
+    val accent = Color(0xFFE2E8F0)
     Surface(
         shape = CircleShape,
-        color = Color(0xFF0B1220),
-        border = BorderStroke(1.6.dp, Color(0xFFE2E8F0)),
+        color = Color(0xFF15243A).copy(alpha = 0.78f),
+        border = BorderStroke(1.8.dp, accent),
         shadowElevation = 4.dp,
-        modifier = Modifier.size(sz),
+        modifier = Modifier
+            .size(sz)
+            .drawBehind {
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(accent.copy(alpha = 0.34f), Color.Transparent),
+                        radius = size.minDimension * 0.64f,
+                    ),
+                    radius = size.minDimension * 0.64f,
+                )
+            },
     ) {
-        Box(contentAlignment = Alignment.Center) {
-            Icon(
-                imageVector = Icons.Outlined.Flag,
-                contentDescription = "Finish",
-                tint = Color(0xFFF8FAFC),
-                modifier = Modifier.size(if (large) 20.dp else 16.dp),
+        Canvas(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(accent.copy(alpha = 0.14f))
+                .padding(if (large) 8.dp else 7.dp),
+        ) {
+            val w = size.width
+            val h = size.height
+            val poleX = w * 0.16f
+            drawLine(
+                color = accent,
+                start = Offset(poleX, h * 0.10f),
+                end = Offset(poleX, h * 0.94f),
+                strokeWidth = 2.dp.toPx(),
+                cap = StrokeCap.Round,
             )
+            val cols = 4
+            val rows = 3
+            val flagStartX = poleX + 1.5.dp.toPx()
+            val flagW = w * 0.74f
+            val flagH = h * 0.56f
+            val cellW = flagW / cols
+            val cellH = flagH / rows
+            fun waveY(colFraction: Float): Float =
+                (kotlin.math.sin(colFraction * Math.PI * 1.45) * h * 0.06).toFloat()
+
+            for (r in 0 until rows) {
+                for (c in 0 until cols) {
+                    if ((r + c) % 2 == 0) {
+                        val f0 = c.toFloat() / cols
+                        val f1 = (c + 1).toFloat() / cols
+                        val x0 = flagStartX + c * cellW
+                        val x1 = x0 + cellW
+                        val y0Top = h * 0.14f + r * cellH + waveY(f0)
+                        val y1Top = h * 0.14f + r * cellH + waveY(f1)
+                        val cell = Path().apply {
+                            moveTo(x0, y0Top)
+                            lineTo(x1, y1Top)
+                            lineTo(x1, y1Top + cellH)
+                            lineTo(x0, y0Top + cellH)
+                            close()
+                        }
+                        drawPath(cell, accent)
+                    }
+                }
+            }
+            val outline = Path().apply {
+                moveTo(flagStartX, h * 0.14f + waveY(0f))
+                for (i in 1..8) {
+                    val f = i / 8f
+                    lineTo(flagStartX + flagW * f, h * 0.14f + waveY(f))
+                }
+                for (i in 8 downTo 0) {
+                    val f = i / 8f
+                    lineTo(flagStartX + flagW * f, h * 0.14f + flagH + waveY(f))
+                }
+                close()
+            }
+            drawPath(outline, accent, style = Stroke(width = 1.4.dp.toPx(), join = StrokeJoin.Round))
         }
     }
 }
@@ -5482,67 +5860,104 @@ private fun TomTomCorridorBadge(
     if (item.type == CorridorItemType.BORDER && fromCode != null && toCode != null) {
         val placement = BorderCrossingOrientation.forRouteBar(fromCode, toCode)
         Surface(
-            shape = RoundedCornerShape(10.dp),
-            color = Color(0xFF0B1220),
-            border = BorderStroke(if (isSelected) 2.2.dp else 1.4.dp, if (isSelected) Color(0xFF38BDF8) else Color(0xFF7DD3FC)),
+            shape = RoundedCornerShape(12.dp),
+            color = Color(0xFF15243A).copy(alpha = 0.84f),
+            border = BorderStroke(if (isSelected) 2.2.dp else 1.5.dp, if (isSelected) Color(0xFF38BDF8) else Color(0xFF7DD3FC)),
             shadowElevation = 4.dp,
         ) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier.padding(horizontal = if (large) 7.dp else 5.dp, vertical = 2.dp),
+                modifier = Modifier.padding(horizontal = if (large) 7.dp else 5.dp, vertical = 3.dp),
             ) {
                 Text(
                     text = countryFlagEmoji(placement.firstCountryCode),
                     fontSize = if (large) 13.sp else 11.sp,
                     lineHeight = if (large) 14.sp else 12.sp,
                 )
+                Text(
+                    text = placement.firstCountryCode,
+                    fontSize = if (large) 8.sp else 7.sp,
+                    lineHeight = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color(0xFFE2E8F0),
+                )
                 HorizontalDivider(
-                    color = Color(0xFF7DD3FC).copy(alpha = 0.45f),
-                    modifier = Modifier.width(if (large) 18.dp else 14.dp),
+                    color = Color(0xFF94A3B8).copy(alpha = 0.45f),
+                    modifier = Modifier
+                        .padding(vertical = 1.dp)
+                        .width(if (large) 20.dp else 16.dp),
                 )
                 Text(
                     text = countryFlagEmoji(placement.secondCountryCode),
                     fontSize = if (large) 13.sp else 11.sp,
                     lineHeight = if (large) 14.sp else 12.sp,
                 )
+                Text(
+                    text = placement.secondCountryCode,
+                    fontSize = if (large) 8.sp else 7.sp,
+                    lineHeight = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color(0xFFE2E8F0),
+                )
             }
         }
         return
     }
 
-    val (icon, accentColor) = when (item.type) {
-        CorridorItemType.FUEL -> Pair(Icons.Outlined.LocalGasStation, Color(0xFF38BDF8))
-        CorridorItemType.PARKING -> Pair(Icons.Outlined.LocalParking, Color(0xFF38BDF8))
-        CorridorItemType.TOLL -> Pair(Icons.Outlined.EuroSymbol, Color(0xFFFBBF24))
-        CorridorItemType.TUNNEL -> Pair(Icons.Outlined.Public, Color(0xFF7DD3FC))
-        CorridorItemType.CAR_TRAIN -> Pair(Icons.Outlined.Train, Color(0xFF818CF8))
-        CorridorItemType.FERRY -> Pair(Icons.Outlined.DirectionsBoat, Color(0xFF38BDF8))
-        CorridorItemType.TRAFFIC -> Pair(Icons.Outlined.WarningAmber, Color(0xFFF87171))
-        CorridorItemType.CLOSED_LANE -> Pair(Icons.Outlined.RemoveRoad, Color(0xFFF87171))
-        CorridorItemType.DIVERSION -> Pair(Icons.AutoMirrored.Filled.AltRoute, Color(0xFF34D399))
-        CorridorItemType.BORDER -> Pair(Icons.Outlined.Public, Color(0xFF7DD3FC))
+    val (glyph, accentColor) = when (item.type) {
+        CorridorItemType.FUEL -> Set3NeonGlyph.FUEL to Color(0xFF38BDF8)
+        CorridorItemType.PARKING -> Set3NeonGlyph.PARKING to Color(0xFF38BDF8)
+        CorridorItemType.TOLL -> Set3NeonGlyph.TOLL to Color(0xFFFBBF24)
+        CorridorItemType.TUNNEL -> Set3NeonGlyph.TUNNEL to Color(0xFFCBD5E1)
+        CorridorItemType.CAR_TRAIN -> Set3NeonGlyph.CAR_TRAIN to Color(0xFF818CF8)
+        CorridorItemType.FERRY -> null to Color(0xFF38BDF8)
+        CorridorItemType.TRAFFIC -> Set3NeonGlyph.TRAFFIC_HAZARD to Color(0xFFF87171)
+        CorridorItemType.CLOSED_LANE -> Set3NeonGlyph.CLOSED_LANE to Color(0xFFF87171)
+        CorridorItemType.DIVERSION -> null to Color(0xFF34D399)
+        CorridorItemType.BORDER -> null to Color(0xFF7DD3FC)
     }
 
+    val badgeSize = if (large) 42.dp else 36.dp
     Surface(
         shape = CircleShape,
-        color = Color(0xFF0B1220),
-        border = BorderStroke(if (isSelected) 2.2.dp else 1.6.dp, if (isSelected) Color(0xFF38BDF8) else accentColor),
+        color = Color(0xFF15243A).copy(alpha = 0.78f),
+        border = BorderStroke(if (isSelected) 2.4.dp else 1.8.dp, if (isSelected) Color(0xFF38BDF8) else accentColor),
         shadowElevation = 4.dp,
-        modifier = Modifier.size(if (large) 36.dp else 30.dp),
+        modifier = Modifier
+            .size(badgeSize)
+            .drawBehind {
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(accentColor.copy(alpha = 0.34f), Color.Transparent),
+                        radius = size.minDimension * 0.64f,
+                    ),
+                    radius = size.minDimension * 0.64f,
+                )
+            },
     ) {
-        Box(contentAlignment = Alignment.Center) {
-            if (item.type == CorridorItemType.TUNNEL) {
-                TunnelPortalIcon(
-                    modifier = Modifier.size(if (large) 20.dp else 16.dp),
-                    portalColor = accentColor,
-                    interiorColor = Color(0xFF0B1220),
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .fillMaxSize()
+                .background(accentColor.copy(alpha = 0.16f)),
+        ) {
+            if (glyph != null) {
+                Set3NeonGlyphCanvas(
+                    glyph = glyph,
+                    accentColor = accentColor,
+                    modifier = Modifier.size(if (large) 28.dp else 24.dp),
                 )
             } else {
+                val fallbackIcon = when (item.type) {
+                    CorridorItemType.FERRY -> Icons.Outlined.DirectionsBoat
+                    CorridorItemType.DIVERSION -> Icons.AutoMirrored.Filled.AltRoute
+                    else -> Icons.Outlined.Public
+                }
                 Icon(
-                    imageVector = icon,
+                    imageVector = fallbackIcon,
                     contentDescription = item.label,
                     tint = accentColor,
-                    modifier = Modifier.size(if (large) 20.dp else 16.dp),
+                    modifier = Modifier.size(if (large) 22.dp else 18.dp),
                 )
             }
         }
@@ -5782,39 +6197,49 @@ private fun formatShortKm(meters: Double): String =
 @Composable
 private fun PoiSemanticBadge(
     category: PoiCategory,
-    sizeDp: Int = 40,
+    sizeDp: Int = 44,
 ) {
-    val accentColor = when (category) {
-        PoiCategory.PARKING -> Color(0xFF38BDF8)
-        PoiCategory.FUEL -> Color(0xFF38BDF8)
-        PoiCategory.REST_AREA -> Color(0xFF34D399)
-        PoiCategory.RESTAURANT -> Color(0xFFC084FC)
-        PoiCategory.CAMPING -> Color(0xFF34D399)
-        PoiCategory.EV_CHARGING -> Color(0xFF22D3EE)
-        PoiCategory.CITY_CENTER -> Color(0xFF94A3B8)
-    }
-    val icon = when (category) {
-        PoiCategory.PARKING -> Icons.Outlined.LocalParking
-        PoiCategory.FUEL -> Icons.Outlined.LocalGasStation
-        PoiCategory.REST_AREA -> Icons.Outlined.Park
-        PoiCategory.RESTAURANT -> Icons.Outlined.Restaurant
-        PoiCategory.CAMPING -> Icons.Outlined.Cabin
-        PoiCategory.EV_CHARGING -> Icons.Outlined.EvStation
-        PoiCategory.CITY_CENTER -> Icons.Outlined.LocationCity
+    val (glyph, accentColor) = when (category) {
+        PoiCategory.PARKING -> Set3NeonGlyph.PARKING to Color(0xFF38BDF8)
+        PoiCategory.FUEL -> Set3NeonGlyph.FUEL to Color(0xFF38BDF8)
+        PoiCategory.REST_AREA -> Set3NeonGlyph.REST_AREA to Color(0xFF34D399)
+        PoiCategory.RESTAURANT -> Set3NeonGlyph.RESTAURANT to Color(0xFFC4B5FD)
+        PoiCategory.CAMPING -> Set3NeonGlyph.CAMPING to Color(0xFF4ADE80)
+        PoiCategory.EV_CHARGING -> Set3NeonGlyph.EV_CHARGING to Color(0xFF22D3EE)
+        PoiCategory.CITY_CENTER -> null to Color(0xFF94A3B8)
     }
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
             .size(sizeDp.dp)
-            .background(Color(0xFF0B1220), CircleShape)
-            .border(1.6.dp, accentColor, CircleShape),
+            .drawBehind {
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(accentColor.copy(alpha = 0.34f), Color.Transparent),
+                        radius = size.minDimension * 0.64f,
+                    ),
+                    radius = size.minDimension * 0.64f,
+                )
+            }
+            .clip(CircleShape)
+            .background(Color(0xFF15243A).copy(alpha = 0.78f))
+            .background(accentColor.copy(alpha = 0.16f))
+            .border(1.8.dp, accentColor, CircleShape),
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = category.name,
-            tint = accentColor,
-            modifier = Modifier.size((sizeDp * 0.56f).dp),
-        )
+        if (glyph != null) {
+            Set3NeonGlyphCanvas(
+                glyph = glyph,
+                accentColor = accentColor,
+                modifier = Modifier.size((sizeDp * 0.66f).dp),
+            )
+        } else {
+            Icon(
+                imageVector = Icons.Outlined.LocationCity,
+                contentDescription = category.name,
+                tint = accentColor,
+                modifier = Modifier.size((sizeDp * 0.54f).dp),
+            )
+        }
     }
 }
 
@@ -5866,18 +6291,29 @@ private fun MapTapActionMenu(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (tappedSavedPlace != null) {
+                    val amber = Color(0xFFFBBF24)
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .size(40.dp)
-                            .background(Color(0xFFF59E0B), CircleShape)
-                            .border(2.dp, Color.White, CircleShape),
+                            .drawBehind {
+                                drawCircle(
+                                    brush = Brush.radialGradient(
+                                        colors = listOf(amber.copy(alpha = 0.34f), Color.Transparent),
+                                        radius = size.minDimension * 0.64f,
+                                    ),
+                                    radius = size.minDimension * 0.64f,
+                                )
+                            }
+                            .clip(CircleShape)
+                            .background(Color(0xFF15243A).copy(alpha = 0.78f))
+                            .background(amber.copy(alpha = 0.16f))
+                            .border(1.8.dp, amber, CircleShape),
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Star,
-                            contentDescription = "Saved Place",
-                            tint = Color.White,
-                            modifier = Modifier.size(22.dp),
+                        Set3NeonGlyphCanvas(
+                            glyph = Set3NeonGlyph.SAVED_PLACE,
+                            accentColor = amber,
+                            modifier = Modifier.size(26.dp),
                         )
                     }
                 } else if (tappedPoi != null) {

@@ -54,11 +54,13 @@ import kotlinx.coroutines.flow.StateFlow
 import com.veyo.nav.domain.model.NavigationCameraPolicy
 import com.veyo.nav.domain.model.Poi
 import com.veyo.nav.domain.model.PoiCategory
+import com.veyo.nav.domain.model.PoiTapSnapPolicy
 import com.veyo.nav.domain.model.PositionSource
 import com.veyo.nav.domain.model.Route
 import com.veyo.nav.domain.model.RouteGeometry
 import com.veyo.nav.domain.model.RouteLodTier
 import com.veyo.nav.domain.model.SavedPlace
+import com.veyo.nav.domain.model.TapSnapCandidate
 import com.veyo.nav.domain.model.TrafficIncident
 import com.veyo.nav.domain.model.TrafficSeverity
 import com.veyo.nav.domain.model.TunnelMeshGeometry
@@ -141,7 +143,8 @@ private const val PINS_SOURCE_ID = "veyo-pins-source"
 private const val ORIGIN_LAYER_ID = "veyo-origin-layer"
 private const val WAYPOINT_LAYER_ID = "veyo-waypoint-layer"
 private const val DEST_LAYER_ID = "veyo-dest-layer"
-private const val TAPPED_LAYER_ID = "veyo-tapped-layer"
+private const val TAPPED_POI_ENLARGED_SOURCE_ID = "veyo-tapped-poi-enlarged-source"
+private const val TAPPED_POI_ENLARGED_LAYER_ID = "veyo-tapped-poi-enlarged-layer"
 private const val VEHICLE_CURSOR_SOURCE_ID = "veyo-vehicle-cursor-source"
 private const val VEHICLE_CURSOR_LAYER_ID = "veyo-vehicle-cursor-layer"
 private const val IMG_VEHICLE_CURSOR_GNSS = "veyo-vehicle-cursor-gnss"
@@ -193,6 +196,8 @@ fun MapLibreCanvas(
     destination: GeoPoint?,
     intermediateWaypoints: List<GeoPoint>,
     pendingMapTap: GeoPoint?,
+    pendingMapTapPoi: Poi? = null,
+    pendingMapTapSavedPlace: SavedPlace? = null,
     activeRoute: Route?,
     alternativeRoutes: List<Route>,
     trafficIncidents: List<TrafficIncident>,
@@ -297,7 +302,8 @@ fun MapLibreCanvas(
     val uiFrameTimesNs = remember { LongArray(64) }
     val uiFrameMeta = remember { intArrayOf(0, 0) } // [writeIdx, count]
     val incidentHitRadiusPx = with(density) { 26.dp.toPx() }
-    val poiSnapRadiusPx = with(density) { 42.dp.toPx() }
+    val searchPreviewHitRadiusPx = with(density) { 42.dp.toPx() }
+    val poiQueryRadiusPx = with(density) { PoiTapSnapPolicy.ISOLATION_QUERY_RADIUS_DP.dp.toPx() }
 
     remember { MapLibre.getInstance(context.applicationContext) }
 
@@ -377,6 +383,8 @@ fun MapLibreCanvas(
                 showPanPois = panPois.isNotEmpty(),
                 activeRoute = activeRoute,
                 vehiclePosition = vehiclePosition,
+                excludePoiId = pendingMapTapPoi?.id,
+                excludeSavedPlaceId = pendingMapTapSavedPlace?.id,
                 poiCullRadiusMeters = initialHorizonCfg.poiCullRadiusMeters,
                 showNonRoutePois = initialHorizonCfg.showNonRoutePois,
             )
@@ -386,6 +394,8 @@ fun MapLibreCanvas(
                 destination = destination,
                 intermediateWaypoints = intermediateWaypoints,
                 pendingMapTap = pendingMapTap,
+                pendingMapTapPoi = pendingMapTapPoi,
+                pendingMapTapSavedPlace = pendingMapTapSavedPlace,
                 activeRoute = activeRoute,
                 selectedCorridorItem = selectedCorridorItem,
                 selectedMapIncident = selectedMapIncident,
@@ -482,6 +492,8 @@ fun MapLibreCanvas(
         panPois,
         savedPlaces,
         activeRoute,
+        pendingMapTapPoi?.id,
+        pendingMapTapSavedPlace?.id,
         horizonConfig.poiCullRadiusMeters,
         horizonConfig.showNonRoutePois,
     ) {
@@ -494,6 +506,8 @@ fun MapLibreCanvas(
             showPanPois = panPois.isNotEmpty(),
             activeRoute = activeRoute,
             vehiclePosition = latestVehiclePosition,
+            excludePoiId = pendingMapTapPoi?.id,
+            excludeSavedPlaceId = pendingMapTapSavedPlace?.id,
             poiCullRadiusMeters = horizonConfig.poiCullRadiusMeters,
             showNonRoutePois = horizonConfig.showNonRoutePois,
         )
@@ -506,6 +520,8 @@ fun MapLibreCanvas(
         destination,
         intermediateWaypoints,
         pendingMapTap,
+        pendingMapTapPoi,
+        pendingMapTapSavedPlace,
         activeRoute,
         selectedCorridorItem,
         selectedMapIncident,
@@ -519,6 +535,8 @@ fun MapLibreCanvas(
             destination = destination,
             intermediateWaypoints = intermediateWaypoints,
             pendingMapTap = pendingMapTap,
+            pendingMapTapPoi = pendingMapTapPoi,
+            pendingMapTapSavedPlace = pendingMapTapSavedPlace,
             activeRoute = activeRoute,
             selectedCorridorItem = selectedCorridorItem,
             selectedMapIncident = selectedMapIncident,
@@ -1089,16 +1107,22 @@ fun MapLibreCanvas(
                         screenPt.x + incidentHitRadiusPx,
                         screenPt.y + incidentHitRadiusPx,
                     )
-                    val poiSnapBox = RectF(
-                        screenPt.x - poiSnapRadiusPx,
-                        screenPt.y - poiSnapRadiusPx,
-                        screenPt.x + poiSnapRadiusPx,
-                        screenPt.y + poiSnapRadiusPx,
+                    val searchPreviewBox = RectF(
+                        screenPt.x - searchPreviewHitRadiusPx,
+                        screenPt.y - searchPreviewHitRadiusPx,
+                        screenPt.x + searchPreviewHitRadiusPx,
+                        screenPt.y + searchPreviewHitRadiusPx,
+                    )
+                    val poiQueryBox = RectF(
+                        screenPt.x - poiQueryRadiusPx,
+                        screenPt.y - poiQueryRadiusPx,
+                        screenPt.x + poiQueryRadiusPx,
+                        screenPt.y + poiQueryRadiusPx,
                     )
                     val hitSearchPreview = if (latestPreviewedSearchPoi != null) {
                         runCatching {
                             map.queryRenderedFeatures(
-                                poiSnapBox,
+                                searchPreviewBox,
                                 SEARCH_PREVIEW_DOT_LAYER_ID,
                                 SEARCH_PREVIEW_HALO_LAYER_ID,
                                 SEARCH_PREVIEW_LABEL_LAYER_ID,
@@ -1124,76 +1148,97 @@ fun MapLibreCanvas(
                         latestOnTrafficIncidentClick(hitIncidentId)
                         return@addOnMapClickListener true
                     }
+                    val densityPx = density.density.toDouble().coerceAtLeast(1.0)
+                    val dedupedCandidates = linkedMapOf<String, TapSnapCandidate<MapTapTarget>>()
                     val renderedSaved = if (latestSavedPlaces.isNotEmpty()) {
                         runCatching {
-                            map.queryRenderedFeatures(poiSnapBox, SAVED_PLACES_SYMBOL_LAYER_ID, SAVED_PLACES_LABEL_LAYER_ID)
-                                .filter { it.hasProperty("savedId") && it.hasProperty("lat") && it.hasProperty("lon") }
+                            map.queryRenderedFeatures(
+                                poiQueryBox,
+                                SAVED_PLACES_SYMBOL_LAYER_ID,
+                                SAVED_PLACES_LABEL_LAYER_ID,
+                                TAPPED_POI_ENLARGED_LAYER_ID,
+                            ).filter { it.hasProperty("savedId") && it.hasProperty("lat") && it.hasProperty("lon") }
                         }.getOrElse { emptyList() }
                     } else {
                         emptyList()
                     }
-                    val nearestSaved = renderedSaved.minByOrNull { feat ->
+                    renderedSaved.forEach { feat ->
+                        val savedId = feat.getStringProperty("savedId")
+                        val matchedSaved = latestSavedPlaces.firstOrNull { it.id == savedId } ?: return@forEach
                         val fLat = feat.getNumberProperty("lat").toDouble()
                         val fLon = feat.getNumberProperty("lon").toDouble()
                         val fScreen = map.projection.toScreenLocation(LatLng(fLat, fLon))
-                        kotlin.math.hypot(
+                        val distDp = kotlin.math.hypot(
                             (fScreen.x - screenPt.x).toDouble(),
                             (fScreen.y - screenPt.y).toDouble(),
-                        )
-                    }
-                    if (nearestSaved != null) {
-                        val savedId = nearestSaved.getStringProperty("savedId")
-                        val matchedSaved = latestSavedPlaces.firstOrNull { it.id == savedId }
-                        if (matchedSaved != null) {
-                            latestOnSavedPlaceClick(matchedSaved)
-                            return@addOnMapClickListener true
+                        ) / densityPx
+                        val key = "saved:$savedId"
+                        val existing = dedupedCandidates[key]
+                        if (existing == null || distDp < existing.distanceDp) {
+                            dedupedCandidates[key] = TapSnapCandidate(
+                                item = MapTapTarget.Saved(matchedSaved),
+                                distanceDp = distDp,
+                                isSavedPlace = true,
+                            )
                         }
                     }
                     val renderedPois = if (latestPanPois.isNotEmpty()) {
                         runCatching {
-                            map.queryRenderedFeatures(poiSnapBox, PAN_POI_SYMBOL_LAYER_ID, PAN_POI_LABEL_LAYER_ID)
-                                .filter { it.hasProperty("name") && it.hasProperty("lat") && it.hasProperty("lon") }
+                            map.queryRenderedFeatures(
+                                poiQueryBox,
+                                PAN_POI_SYMBOL_LAYER_ID,
+                                PAN_POI_LABEL_LAYER_ID,
+                                TAPPED_POI_ENLARGED_LAYER_ID,
+                            ).filter {
+                                it.hasProperty("name") &&
+                                    !it.hasProperty("savedId") &&
+                                    it.hasProperty("lat") &&
+                                    it.hasProperty("lon")
+                            }
                         }.getOrElse { emptyList() }
                     } else {
                         emptyList()
                     }
-                    val nearestRendered = renderedPois.minByOrNull { feat ->
+                    renderedPois.forEach { feat ->
+                        val poiId = if (feat.hasProperty("poiId")) feat.getStringProperty("poiId") else null
                         val fLat = feat.getNumberProperty("lat").toDouble()
                         val fLon = feat.getNumberProperty("lon").toDouble()
+                        val fName = feat.getStringProperty("name")
+                        val key = "poi:${poiId ?: "$fName@$fLat,$fLon"}"
                         val fScreen = map.projection.toScreenLocation(LatLng(fLat, fLon))
-                        kotlin.math.hypot(
+                        val distDp = kotlin.math.hypot(
                             (fScreen.x - screenPt.x).toDouble(),
                             (fScreen.y - screenPt.y).toDouble(),
-                        )
-                    }
-                    if (nearestRendered != null) {
-                        val poiId = if (nearestRendered.hasProperty("poiId")) {
-                            nearestRendered.getStringProperty("poiId")
-                        } else {
-                            null
-                        }
-                        val matchedPoi = poiId?.let { id -> latestPanPois.firstOrNull { it.id == id } }
-                            ?: run {
-                                val fLat = nearestRendered.getNumberProperty("lat").toDouble()
-                                val fLon = nearestRendered.getNumberProperty("lon").toDouble()
-                                val fName = nearestRendered.getStringProperty("name")
-                                val fCat = if (nearestRendered.hasProperty("category")) {
-                                    runCatching {
-                                        PoiCategory.valueOf(nearestRendered.getStringProperty("category"))
-                                    }.getOrDefault(PoiCategory.CITY_CENTER)
-                                } else {
-                                    PoiCategory.CITY_CENTER
+                        ) / densityPx
+                        val existing = dedupedCandidates[key]
+                        if (existing == null || distDp < existing.distanceDp) {
+                            val matchedPoi = poiId?.let { id -> latestPanPois.firstOrNull { it.id == id } }
+                                ?: run {
+                                    val fCat = if (feat.hasProperty("category")) {
+                                        runCatching {
+                                            PoiCategory.valueOf(feat.getStringProperty("category"))
+                                        }.getOrDefault(PoiCategory.CITY_CENTER)
+                                    } else {
+                                        PoiCategory.CITY_CENTER
+                                    }
+                                    Poi(
+                                        id = poiId ?: "map-poi-$fLat-$fLon",
+                                        name = fName,
+                                        category = fCat,
+                                        centroid = GeoPoint(fLat, fLon),
+                                    )
                                 }
-                                Poi(
-                                    id = poiId ?: "map-poi-$fLat-$fLon",
-                                    name = fName,
-                                    category = fCat,
-                                    centroid = GeoPoint(fLat, fLon),
-                                )
-                            }
-                        latestOnMapPoiClick(matchedPoi)
-                    } else {
-                        latestOnMapClick(GeoPoint(latLng.latitude, latLng.longitude))
+                            dedupedCandidates[key] = TapSnapCandidate(
+                                item = MapTapTarget.MapPoi(matchedPoi),
+                                distanceDp = distDp,
+                                isSavedPlace = false,
+                            )
+                        }
+                    }
+                    when (val selected = PoiTapSnapPolicy.selectCandidate(dedupedCandidates.values.toList())) {
+                        is MapTapTarget.Saved -> latestOnSavedPlaceClick(selected.place)
+                        is MapTapTarget.MapPoi -> latestOnMapPoiClick(selected.poi)
+                        null -> latestOnMapClick(GeoPoint(latLng.latitude, latLng.longitude))
                     }
                     true
                 }
@@ -1749,7 +1794,7 @@ private fun ensureOverlayLayers(style: Style, isNightTheme: Boolean) {
         style.addLayer(
             SymbolLayer(ROUTE_BORDERS_LAYER_ID, ROUTE_BORDERS_SOURCE_ID).withProperties(
                 PropertyFactory.iconImage(Expression.get("icon")),
-                PropertyFactory.iconSize(0.76f),
+                PropertyFactory.iconSize(0.84f),
                 PropertyFactory.iconAllowOverlap(true),
                 PropertyFactory.iconIgnorePlacement(true),
             ),
@@ -1944,7 +1989,7 @@ private fun ensureOverlayLayers(style: Style, isNightTheme: Boolean) {
         style.addLayer(
             SymbolLayer(TRAFFIC_BADGE_LAYER_ID, TRAFFIC_BADGE_SOURCE_ID).withProperties(
                 PropertyFactory.iconImage(Expression.get("icon")),
-                PropertyFactory.iconSize(0.72f),
+                PropertyFactory.iconSize(0.68f),
                 PropertyFactory.iconAllowOverlap(false),
                 PropertyFactory.iconIgnorePlacement(false),
             ),
@@ -1984,14 +2029,18 @@ private fun ensureOverlayLayers(style: Style, isNightTheme: Boolean) {
             ).withFilter(Expression.eq(Expression.get("kind"), Expression.literal("destination"))),
         )
     }
-    if (style.getLayer(TAPPED_LAYER_ID) == null) {
+    if (style.getSource(TAPPED_POI_ENLARGED_SOURCE_ID) == null) {
+        style.addSource(GeoJsonSource(TAPPED_POI_ENLARGED_SOURCE_ID))
+    }
+    if (style.getLayer(TAPPED_POI_ENLARGED_LAYER_ID) == null) {
         style.addLayer(
-            CircleLayer(TAPPED_LAYER_ID, PINS_SOURCE_ID).withProperties(
-                PropertyFactory.circleColor(Color.parseColor("#A855F7")),
-                PropertyFactory.circleRadius(8.5f),
-                PropertyFactory.circleStrokeColor(Color.WHITE),
-                PropertyFactory.circleStrokeWidth(2.5f),
-            ).withFilter(Expression.eq(Expression.get("kind"), Expression.literal("tapped"))),
+            SymbolLayer(TAPPED_POI_ENLARGED_LAYER_ID, TAPPED_POI_ENLARGED_SOURCE_ID).withProperties(
+                PropertyFactory.iconImage(Expression.get("icon")),
+                PropertyFactory.iconSize(Expression.get("scale")),
+                PropertyFactory.iconAnchor(Property.ICON_ANCHOR_BOTTOM),
+                PropertyFactory.iconAllowOverlap(true),
+                PropertyFactory.iconIgnorePlacement(true),
+            ),
         )
     }
 
@@ -2312,6 +2361,21 @@ private fun updateTrafficOverlay(
     }
 }
 
+private sealed interface MapTapTarget {
+    data class Saved(val place: SavedPlace) : MapTapTarget
+    data class MapPoi(val poi: Poi) : MapTapTarget
+}
+
+private fun poiCategoryIconId(category: PoiCategory): String = when (category) {
+    PoiCategory.PARKING -> IMG_POI_PARKING
+    PoiCategory.FUEL -> IMG_POI_FUEL
+    PoiCategory.REST_AREA -> IMG_POI_REST_AREA
+    PoiCategory.RESTAURANT -> IMG_POI_RESTAURANT
+    PoiCategory.CAMPING -> IMG_POI_CAMPING
+    PoiCategory.EV_CHARGING -> IMG_POI_EV
+    PoiCategory.CITY_CENTER -> IMG_POI_CITY
+}
+
 private fun updatePoisAndSavedOverlay(
     style: Style,
     panPois: List<Poi>,
@@ -2319,6 +2383,8 @@ private fun updatePoisAndSavedOverlay(
     showPanPois: Boolean,
     activeRoute: Route?,
     vehiclePosition: GeoPoint,
+    excludePoiId: String? = null,
+    excludeSavedPlaceId: String? = null,
     poiCullRadiusMeters: Double? = null,
     showNonRoutePois: Boolean = true,
 ) {
@@ -2327,6 +2393,7 @@ private fun updatePoisAndSavedOverlay(
     val panPoiSource = style.getSourceAs<GeoJsonSource>(PAN_POI_SOURCE_ID)
     if (showPanPois && panPois.isNotEmpty()) {
         val poiFeatures = panPois.mapNotNull { poi ->
+            if (excludePoiId != null && poi.id == excludePoiId) return@mapNotNull null
             val pt = poi.accessPoints.firstOrNull()?.location ?: poi.centroid
             val isOnRoute = activeRoute != null &&
                 activeRoute.geometry.size >= 2 &&
@@ -2338,15 +2405,16 @@ private fun updatePoisAndSavedOverlay(
                     return@mapNotNull null
                 }
             }
-            val (iconId, dayHex, nightHex) = when (poi.category) {
-                PoiCategory.PARKING -> Triple(IMG_POI_PARKING, "#0284C7", "#7DD3FC")
-                PoiCategory.FUEL -> Triple(IMG_POI_FUEL, "#0EA5E9", "#7DD3FC")
-                PoiCategory.REST_AREA -> Triple(IMG_POI_REST_AREA, "#059669", "#6EE7B7")
-                PoiCategory.RESTAURANT -> Triple(IMG_POI_RESTAURANT, "#9333EA", "#D8B4FE")
-                PoiCategory.CAMPING -> Triple(IMG_POI_CAMPING, "#10B981", "#6EE7B7")
-                PoiCategory.EV_CHARGING -> Triple(IMG_POI_EV, "#06B6D4", "#67E8F9")
-                PoiCategory.CITY_CENTER -> Triple(IMG_POI_CITY, "#475569", "#CBD5E1")
+            val (dayHex, nightHex) = when (poi.category) {
+                PoiCategory.PARKING -> "#0284C7" to "#7DD3FC"
+                PoiCategory.FUEL -> "#0EA5E9" to "#7DD3FC"
+                PoiCategory.REST_AREA -> "#059669" to "#6EE7B7"
+                PoiCategory.RESTAURANT -> "#9333EA" to "#D8B4FE"
+                PoiCategory.CAMPING -> "#10B981" to "#6EE7B7"
+                PoiCategory.EV_CHARGING -> "#06B6D4" to "#67E8F9"
+                PoiCategory.CITY_CENTER -> "#475569" to "#CBD5E1"
             }
+            val iconId = poiCategoryIconId(poi.category)
             val shortLabel = poi.name.substringBefore(",").trim().ifEmpty { poi.name }
             Feature.fromGeometry(Point.fromLngLat(pt.longitude, pt.latitude)).apply {
                 addStringProperty("poiId", poi.id)
@@ -2369,7 +2437,8 @@ private fun updatePoisAndSavedOverlay(
     // 4b. Locally saved favorite places (always rendered across all zoom levels)
     val savedSource = style.getSourceAs<GeoJsonSource>(SAVED_PLACES_SOURCE_ID)
     if (savedPlaces.isNotEmpty()) {
-        val savedFeatures = savedPlaces.map { place ->
+        val savedFeatures = savedPlaces.mapNotNull { place ->
+            if (excludeSavedPlaceId != null && place.id == excludeSavedPlaceId) return@mapNotNull null
             Feature.fromGeometry(Point.fromLngLat(place.location.longitude, place.location.latitude)).apply {
                 addStringProperty("savedId", place.id)
                 addStringProperty("name", place.name)
@@ -2430,13 +2499,15 @@ private fun updatePinsAndSelectionsOverlay(
     destination: GeoPoint?,
     intermediateWaypoints: List<GeoPoint>,
     pendingMapTap: GeoPoint?,
+    pendingMapTapPoi: Poi?,
+    pendingMapTapSavedPlace: SavedPlace?,
     activeRoute: Route?,
     selectedCorridorItem: CorridorTimelineItem?,
     selectedMapIncident: TrafficIncident?,
     previewedSearchPoi: Poi?,
     cameraBearingDegrees: Double = 0.0,
 ) {
-    // 5. Origin / Waypoints / Destination / Tapped markers
+    // 5. Origin / Waypoints / Destination markers
     val pinFeatures = mutableListOf<Feature>()
     pinFeatures += Feature.fromGeometry(Point.fromLngLat(origin.longitude, origin.latitude)).apply {
         addStringProperty("kind", "origin")
@@ -2451,13 +2522,53 @@ private fun updatePinsAndSelectionsOverlay(
             addStringProperty("kind", "destination")
         }
     }
-    if (pendingMapTap != null) {
-        pinFeatures += Feature.fromGeometry(Point.fromLngLat(pendingMapTap.longitude, pendingMapTap.latitude)).apply {
-            addStringProperty("kind", "tapped")
-        }
-    }
     style.getSourceAs<GeoJsonSource>(PINS_SOURCE_ID)
         ?.setGeoJson(FeatureCollection.fromFeatures(pinFeatures))
+
+    // 5b. Tapped POI / Saved Place shown as its own enlarged Set 3 icon (plain tap shows cyan teardrop pin)
+    val tappedEnlargedSource = style.getSourceAs<GeoJsonSource>(TAPPED_POI_ENLARGED_SOURCE_ID)
+    when {
+        pendingMapTapSavedPlace != null -> {
+            val loc = pendingMapTapSavedPlace.location
+            tappedEnlargedSource?.setGeoJson(
+                Feature.fromGeometry(Point.fromLngLat(loc.longitude, loc.latitude)).apply {
+                    addStringProperty("icon", IMG_POI_SAVED)
+                    addNumberProperty("scale", 1.24)
+                    addStringProperty("savedId", pendingMapTapSavedPlace.id)
+                    addStringProperty("name", pendingMapTapSavedPlace.name)
+                    addNumberProperty("lat", loc.latitude)
+                    addNumberProperty("lon", loc.longitude)
+                },
+            )
+        }
+        pendingMapTapPoi != null -> {
+            val pt = pendingMapTapPoi.accessPoints.firstOrNull()?.location ?: pendingMapTapPoi.centroid
+            tappedEnlargedSource?.setGeoJson(
+                Feature.fromGeometry(Point.fromLngLat(pt.longitude, pt.latitude)).apply {
+                    addStringProperty("icon", poiCategoryIconId(pendingMapTapPoi.category))
+                    addNumberProperty("scale", 1.24)
+                    addStringProperty("poiId", pendingMapTapPoi.id)
+                    addStringProperty("category", pendingMapTapPoi.category.name)
+                    addStringProperty("name", pendingMapTapPoi.name)
+                    addNumberProperty("lat", pt.latitude)
+                    addNumberProperty("lon", pt.longitude)
+                },
+            )
+        }
+        pendingMapTap != null -> {
+            tappedEnlargedSource?.setGeoJson(
+                Feature.fromGeometry(Point.fromLngLat(pendingMapTap.longitude, pendingMapTap.latitude)).apply {
+                    addStringProperty("icon", IMG_SEARCH_PIN)
+                    addNumberProperty("scale", 0.92)
+                    addNumberProperty("lat", pendingMapTap.latitude)
+                    addNumberProperty("lon", pendingMapTap.longitude)
+                },
+            )
+        }
+        else -> {
+            tappedEnlargedSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
+        }
+    }
 
     // 6. Selected Route Overview / Route Bar Event OR Clicked Live Map Incident full-stretch highlight
     val selStretchSource = style.getSourceAs<GeoJsonSource>(SELECTED_STRETCH_SOURCE_ID)
@@ -2652,7 +2763,7 @@ private fun ensurePoiBadgeImages(style: Style) {
         style.addImage(IMG_POI_RESTAURANT, createPoiBadgeBitmap("#C084FC", PoiCategory.RESTAURANT))
     }
     if (style.getImage(IMG_POI_CAMPING) == null) {
-        style.addImage(IMG_POI_CAMPING, createPoiBadgeBitmap("#34D399", PoiCategory.CAMPING))
+        style.addImage(IMG_POI_CAMPING, createPoiBadgeBitmap("#4ADE80", PoiCategory.CAMPING))
     }
     if (style.getImage(IMG_POI_EV) == null) {
         style.addImage(IMG_POI_EV, createPoiBadgeBitmap("#22D3EE", PoiCategory.EV_CHARGING))
@@ -2697,7 +2808,7 @@ private fun ensurePoiBadgeImages(style: Style) {
         style.addImage(IMG_EVENT_TOLL, createSimpleEventCircleBitmap("#FBBF24", "€"))
     }
     if (style.getImage(IMG_EVENT_CAR_TRAIN) == null) {
-        style.addImage(IMG_EVENT_CAR_TRAIN, createSimpleEventCircleBitmap("#818CF8", "🚆"))
+        style.addImage(IMG_EVENT_CAR_TRAIN, createSimpleEventCircleBitmap("#818CF8", "TRAIN"))
     }
     if (style.getImage(IMG_EVENT_FERRY) == null) {
         style.addImage(IMG_EVENT_FERRY, createSimpleEventCircleBitmap("#38BDF8", "⛴"))
@@ -3103,48 +3214,110 @@ private fun iso2ToFlagEmoji(iso2: String): String {
 }
 
 /**
- * Set 3 — Minimalist Neon Vector teardrop target pin for search results, anchored at bottom tip.
+ * Builds a single continuous closed teardrop contour with a very subtle rounded tip at the bottom
+ * (zero internal chord line, zero clunky triangle).
+ */
+private fun buildSeamlessTeardropPath(cx: Float, cy: Float, r: Float, tipDrop: Float): Path {
+    val startRad = Math.toRadians(114.0)
+    val endRad = Math.toRadians(66.0)
+    val startX = cx + (r * kotlin.math.cos(startRad)).toFloat()
+    val startY = cy + (r * kotlin.math.sin(startRad)).toFloat()
+    val endX = cx + (r * kotlin.math.cos(endRad)).toFloat()
+    val endY = cy + (r * kotlin.math.sin(endRad)).toFloat()
+    val tipY = cy + r + tipDrop
+    return Path().apply {
+        moveTo(startX, startY)
+        arcTo(RectF(cx - r, cy - r, cx + r, cy + r), 114f, 312f, false)
+        cubicTo(endX - 4f, endY + tipDrop * 0.45f, cx + 4.5f, tipY - 2f, cx, tipY)
+        cubicTo(cx - 4.5f, tipY - 2f, startX + 4f, startY + tipDrop * 0.45f, startX, startY)
+        close()
+    }
+}
+
+/**
+ * Draws the pale translucent accent-tinted smoked-glass backdrop + soft outer neon bloom +
+ * crisp luminous neon outline matching Set 3 Minimalist Neon Vector faithfully.
+ */
+private fun drawPaleNeonBackdrop(
+    canvas: AndroidCanvas,
+    path: Path,
+    cx: Float,
+    cy: Float,
+    r: Float,
+    accentColor: Int,
+) {
+    val ar = Color.red(accentColor)
+    val ag = Color.green(accentColor)
+    val ab = Color.blue(accentColor)
+    val centerFill = Color.argb(
+        182,
+        (26 * 0.70f + ar * 0.30f).toInt().coerceIn(0, 255),
+        (43 * 0.70f + ag * 0.30f).toInt().coerceIn(0, 255),
+        (69 * 0.70f + ab * 0.30f).toInt().coerceIn(0, 255),
+    )
+    val edgeFill = Color.argb(
+        165,
+        (20 * 0.84f + ar * 0.16f).toInt().coerceIn(0, 255),
+        (34 * 0.84f + ag * 0.16f).toInt().coerceIn(0, 255),
+        (56 * 0.84f + ab * 0.16f).toInt().coerceIn(0, 255),
+    )
+
+    canvas.drawPath(
+        path,
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(135, ar, ag, ab)
+            style = Paint.Style.STROKE
+            strokeWidth = 10f
+            strokeJoin = Paint.Join.ROUND
+            maskFilter = BlurMaskFilter(7.5f, BlurMaskFilter.Blur.NORMAL)
+        },
+    )
+    canvas.drawPath(
+        path,
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = RadialGradient(
+                cx,
+                cy - r * 0.15f,
+                r * 1.15f,
+                intArrayOf(centerFill, edgeFill),
+                null,
+                Shader.TileMode.CLAMP,
+            )
+            style = Paint.Style.FILL
+        },
+    )
+    canvas.drawPath(
+        path,
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = accentColor
+            style = Paint.Style.STROKE
+            strokeWidth = 3.5f
+            strokeJoin = Paint.Join.ROUND
+        },
+    )
+}
+
+/**
+ * Set 3 — Minimalist Neon Vector teardrop target pin for search results, anchored at subtle tip.
  */
 private fun createSearchPinBitmap(): Bitmap {
-    val w = 88
-    val h = 104
+    val w = 128
+    val h = 136
     val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
     val canvas = AndroidCanvas(bmp)
     val cx = w / 2f
-    val circleCy = 40f
-    val r = 29f
+    val cy = 60f
+    val r = 46f
     val cyan = Color.parseColor("#38BDF8")
+    val pinPath = buildSeamlessTeardropPath(cx, cy, r, tipDrop = 10f)
+    drawPaleNeonBackdrop(canvas, pinPath, cx, cy, r, cyan)
 
-    val pinPath = Path().apply {
-        addCircle(cx, circleCy, r, Path.Direction.CW)
-        moveTo(cx - r * 0.72f, circleCy + r * 0.56f)
-        lineTo(cx, h - 8f)
-        lineTo(cx + r * 0.72f, circleCy + r * 0.56f)
-        close()
-    }
-    canvas.drawPath(pinPath, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(120, 56, 189, 248)
-        style = Paint.Style.STROKE
-        strokeWidth = 8f
-        strokeJoin = Paint.Join.ROUND
-        maskFilter = BlurMaskFilter(6f, BlurMaskFilter.Blur.NORMAL)
-    })
-    canvas.drawPath(pinPath, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#0B1220")
-        style = Paint.Style.FILL
-    })
-    canvas.drawPath(pinPath, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    canvas.drawCircle(cx, cy, 18f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = cyan
         style = Paint.Style.STROKE
-        strokeWidth = 3.2f
-        strokeJoin = Paint.Join.ROUND
+        strokeWidth = 3.4f
     })
-    canvas.drawCircle(cx, circleCy, 12f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = cyan
-        style = Paint.Style.STROKE
-        strokeWidth = 3f
-    })
-    canvas.drawCircle(cx, circleCy, 4.5f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    canvas.drawCircle(cx, cy, 6.5f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#E0F2FE")
         style = Paint.Style.FILL
     })
@@ -3152,190 +3325,205 @@ private fun createSearchPinBitmap(): Bitmap {
 }
 
 private fun createSavedPlaceBadgeBitmap(): Bitmap {
-    val w = 88
-    val h = 104
+    val w = 128
+    val h = 136
     val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
     val canvas = AndroidCanvas(bmp)
     val cx = w / 2f
-    val cy = 40f
-    val r = 29f
+    val cy = 60f
+    val r = 46f
     val amber = Color.parseColor("#FBBF24")
-
-    val pinPath = Path().apply {
-        addCircle(cx, cy, r, Path.Direction.CW)
-        moveTo(cx - r * 0.72f, cy + r * 0.56f)
-        lineTo(cx, h - 8f)
-        lineTo(cx + r * 0.72f, cy + r * 0.56f)
-        close()
-    }
-    canvas.drawPath(pinPath, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(120, 251, 191, 36)
-        style = Paint.Style.STROKE
-        strokeWidth = 8f
-        strokeJoin = Paint.Join.ROUND
-        maskFilter = BlurMaskFilter(6f, BlurMaskFilter.Blur.NORMAL)
-    })
-    canvas.drawPath(pinPath, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#0B1220")
-        style = Paint.Style.FILL
-    })
-    canvas.drawPath(pinPath, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = amber
-        style = Paint.Style.STROKE
-        strokeWidth = 3.2f
-        strokeJoin = Paint.Join.ROUND
-    })
+    val pinPath = buildSeamlessTeardropPath(cx, cy, r, tipDrop = 10f)
+    drawPaleNeonBackdrop(canvas, pinPath, cx, cy, r, amber)
 
     val starPath = Path()
-    val outerR = 16.5f
-    val innerR = 7.2f
+    val starCy = cy + 1.8f
+    val outerR = 25f
+    val innerR = 11f
     for (i in 0 until 10) {
         val angleRad = Math.toRadians((-90 + i * 36).toDouble())
         val rad = if (i % 2 == 0) outerR else innerR
         val x = cx + (kotlin.math.cos(angleRad) * rad).toFloat()
-        val y = cy + (kotlin.math.sin(angleRad) * rad).toFloat()
+        val y = starCy + (kotlin.math.sin(angleRad) * rad).toFloat()
         if (i == 0) starPath.moveTo(x, y) else starPath.lineTo(x, y)
     }
     starPath.close()
     canvas.drawPath(starPath, Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = amber
         style = Paint.Style.STROKE
-        strokeWidth = 3.0f
+        strokeWidth = 3.2f
         strokeJoin = Paint.Join.ROUND
+        pathEffect = CornerPathEffect(3.5f)
     })
     return bmp
 }
 
 private fun createTunnelEventBadgeBitmap(): Bitmap {
-    val size = 84
+    val size = 128
     val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
     val canvas = AndroidCanvas(bmp)
     val cx = size / 2f
     val cy = size / 2f
-    val r = 34f
-    val accent = Color.parseColor("#7DD3FC")
+    val r = 48f
+    val accent = Color.parseColor("#CBD5E1")
+    val circle = Path().apply { addCircle(cx, cy, r, Path.Direction.CW) }
+    drawPaleNeonBackdrop(canvas, circle, cx, cy, r, accent)
 
-    canvas.drawCircle(cx, cy, r, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(105, 125, 211, 252)
-        style = Paint.Style.STROKE
-        strokeWidth = 7f
-        maskFilter = BlurMaskFilter(5f, BlurMaskFilter.Blur.NORMAL)
-    })
-    canvas.drawCircle(cx, cy, r, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#0B1220")
-        style = Paint.Style.FILL
-    })
-    canvas.drawCircle(cx, cy, r, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = accent
         style = Paint.Style.STROKE
-        strokeWidth = 3.0f
-    })
-
-    val archStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = accent
-        style = Paint.Style.STROKE
-        strokeWidth = 2.8f
+        strokeWidth = 3.2f
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
     val outer = Path().apply {
-        moveTo(cx - 16f, cy + 14f)
-        lineTo(cx - 16f, cy - 2f)
-        cubicTo(cx - 16f, cy - 19f, cx + 16f, cy - 19f, cx + 16f, cy - 2f)
-        lineTo(cx + 16f, cy + 14f)
+        moveTo(cx - 24f, cy + 22f)
+        lineTo(cx - 24f, cy - 2f)
+        cubicTo(cx - 24f, cy - 28f, cx + 24f, cy - 28f, cx + 24f, cy - 2f)
+        lineTo(cx + 24f, cy + 22f)
     }
     val inner = Path().apply {
-        moveTo(cx - 9f, cy + 14f)
-        lineTo(cx - 9f, cy + 1f)
-        cubicTo(cx - 9f, cy - 10f, cx + 9f, cy - 10f, cx + 9f, cy + 1f)
-        lineTo(cx + 9f, cy + 14f)
+        moveTo(cx - 14f, cy + 22f)
+        lineTo(cx - 14f, cy + 2f)
+        cubicTo(cx - 14f, cy - 16f, cx + 14f, cy - 16f, cx + 14f, cy + 2f)
+        lineTo(cx + 14f, cy + 22f)
     }
-    canvas.drawPath(outer, archStroke)
-    canvas.drawPath(inner, archStroke)
+    canvas.drawPath(outer, stroke)
+    canvas.drawPath(inner, stroke)
+    // Crisp horizontal baseline under tunnel arch feet
+    canvas.drawLine(cx - 27f, cy + 22f, cx + 27f, cy + 22f, stroke)
+    // Converging perspective road lines inside tunnel mouth
+    canvas.drawLine(cx - 8f, cy + 22f, cx - 3f, cy + 4f, stroke)
+    canvas.drawLine(cx + 8f, cy + 22f, cx + 3f, cy + 4f, stroke)
     return bmp
 }
 
 private fun createBorderFlagBadgeBitmap(placement: BorderFlagPlacement): Bitmap {
     val isHorizontal = placement.layout == BorderCrossingLayout.LEFT_RIGHT
-    val w = if (isHorizontal) 108 else 76
-    val h = if (isHorizontal) 70 else 104
+    val w = if (isHorizontal) 136 else 96
+    val h = if (isHorizontal) 88 else 128
     val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
     val canvas = AndroidCanvas(bmp)
-    val rect = RectF(8f, 8f, w - 8f, h - 8f)
+    val rect = RectF(10f, 10f, w - 10f, h - 10f)
     val accent = Color.parseColor("#7DD3FC")
 
-    canvas.drawRoundRect(rect, 20f, 20f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(100, 125, 211, 252)
+    canvas.drawRoundRect(rect, 22f, 22f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(105, 125, 211, 252)
         style = Paint.Style.STROKE
-        strokeWidth = 6f
-        maskFilter = BlurMaskFilter(5f, BlurMaskFilter.Blur.NORMAL)
+        strokeWidth = 7f
+        maskFilter = BlurMaskFilter(6f, BlurMaskFilter.Blur.NORMAL)
     })
-    canvas.drawRoundRect(rect, 20f, 20f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#0B1220")
+    canvas.drawRoundRect(rect, 22f, 22f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(215, 24, 36, 56)
         style = Paint.Style.FILL
     })
-    canvas.drawRoundRect(rect, 20f, 20f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    canvas.drawRoundRect(rect, 22f, 22f, Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = accent
         style = Paint.Style.STROKE
         strokeWidth = 2.8f
     })
 
     val dividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(120, 125, 211, 252)
+        color = Color.argb(130, 148, 163, 184)
         strokeWidth = 2.0f
     }
-    val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    val flagPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-        textSize = 26f
+        textSize = 29f
         textAlign = Paint.Align.CENTER
     }
-    val fm = textPaint.fontMetrics
-    val textOffsetY = -(fm.ascent + fm.descent) / 2f
+    val codePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#E2E8F0")
+        textSize = 16f
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textAlign = Paint.Align.CENTER
+    }
 
     if (isHorizontal) {
         canvas.drawLine(w / 2f, 20f, w / 2f, h - 20f, dividerPaint)
-        canvas.drawText(iso2ToFlagEmoji(placement.firstCountryCode), w * 0.30f, h / 2f + textOffsetY, textPaint)
-        canvas.drawText(iso2ToFlagEmoji(placement.secondCountryCode), w * 0.70f, h / 2f + textOffsetY, textPaint)
+        canvas.drawText(iso2ToFlagEmoji(placement.firstCountryCode), w * 0.30f, h * 0.48f, flagPaint)
+        canvas.drawText(placement.firstCountryCode, w * 0.30f, h * 0.76f, codePaint)
+        canvas.drawText(iso2ToFlagEmoji(placement.secondCountryCode), w * 0.70f, h * 0.48f, flagPaint)
+        canvas.drawText(placement.secondCountryCode, w * 0.70f, h * 0.76f, codePaint)
     } else {
-        canvas.drawLine(20f, h / 2f, w - 20f, h / 2f, dividerPaint)
-        canvas.drawText(iso2ToFlagEmoji(placement.firstCountryCode), w / 2f, h * 0.31f + textOffsetY, textPaint)
-        canvas.drawText(iso2ToFlagEmoji(placement.secondCountryCode), w / 2f, h * 0.69f + textOffsetY, textPaint)
+        canvas.drawLine(22f, h / 2f, w - 22f, h / 2f, dividerPaint)
+        canvas.drawText(iso2ToFlagEmoji(placement.firstCountryCode), w / 2f, h * 0.31f, flagPaint)
+        canvas.drawText(placement.firstCountryCode, w / 2f, h * 0.44f, codePaint)
+        canvas.drawText(iso2ToFlagEmoji(placement.secondCountryCode), w / 2f, h * 0.71f, flagPaint)
+        canvas.drawText(placement.secondCountryCode, w / 2f, h * 0.84f, codePaint)
     }
     return bmp
 }
 
 private fun createSimpleEventCircleBitmap(accentHex: String, glyph: String): Bitmap {
-    val size = 84
+    val size = 128
     val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
     val canvas = AndroidCanvas(bmp)
     val cx = size / 2f
     val cy = size / 2f
-    val r = 34f
+    val r = 48f
     val accent = Color.parseColor(accentHex)
+    val circle = Path().apply { addCircle(cx, cy, r, Path.Direction.CW) }
+    drawPaleNeonBackdrop(canvas, circle, cx, cy, r, accent)
 
-    canvas.drawCircle(cx, cy, r, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(105, Color.red(accent), Color.green(accent), Color.blue(accent))
-        style = Paint.Style.STROKE
-        strokeWidth = 7f
-        maskFilter = BlurMaskFilter(5f, BlurMaskFilter.Blur.NORMAL)
-    })
-    canvas.drawCircle(cx, cy, r, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#0B1220")
-        style = Paint.Style.FILL
-    })
-    canvas.drawCircle(cx, cy, r, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = accent
         style = Paint.Style.STROKE
-        strokeWidth = 3.0f
-    })
-    val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = accent
-        textSize = 34f
-        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        textAlign = Paint.Align.CENTER
+        strokeWidth = 3.2f
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
     }
-    val fm = tp.fontMetrics
-    canvas.drawText(glyph, cx, cy - (fm.ascent + fm.descent) / 2f, tp)
+    when (glyph) {
+        "€" -> {
+            // Pure geometric monoline Euro symbol mathematically centered inside concentric inner ring
+            canvas.drawCircle(cx, cy, 30f, Paint(stroke).apply { strokeWidth = 2.6f })
+            val euroCx = cx + 2.5f
+            val er = 16.5f
+            val oval = RectF(euroCx - er, cy - er, euroCx + er, cy + er)
+            canvas.drawArc(oval, 46f, 268f, false, stroke)
+            canvas.drawLine(cx - 17.5f, cy - 4.2f, cx + 6.5f, cy - 4.2f, stroke)
+            canvas.drawLine(cx - 17.5f, cy + 4.2f, cx + 3.5f, cy + 4.2f, stroke)
+        }
+        "TRAIN" -> {
+            // Streamlined side-profile car-train shuttle with cab windshield, windows, stripe & rail
+            val body = Path().apply {
+                moveTo(cx - 28f, cy + 7f)
+                lineTo(cx - 28f, cy - 11f)
+                quadTo(cx - 28f, cy - 16f, cx - 22f, cy - 16f)
+                lineTo(cx + 8f, cy - 16f)
+                quadTo(cx + 16f, cy - 16f, cx + 21f, cy - 9f)
+                lineTo(cx + 29f, cy + 1f)
+                quadTo(cx + 31f, cy + 7f, cx + 24f, cy + 7f)
+                close()
+            }
+            canvas.drawPath(body, stroke)
+            val thin = Paint(stroke).apply { strokeWidth = 2.5f }
+            canvas.drawRoundRect(RectF(cx - 22f, cy - 11f, cx - 11f, cy - 3f), 1.8f, 1.8f, thin)
+            canvas.drawRoundRect(RectF(cx - 7f, cy - 11f, cx + 4f, cy - 3f), 1.8f, 1.8f, thin)
+            val cab = Path().apply {
+                moveTo(cx + 8f, cy - 11f)
+                lineTo(cx + 15f, cy - 11f)
+                lineTo(cx + 21f, cy - 3f)
+                lineTo(cx + 8f, cy - 3f)
+                close()
+            }
+            canvas.drawPath(cab, thin)
+            canvas.drawLine(cx - 27f, cy + 1.5f, cx + 27f, cy + 1.5f, thin)
+            canvas.drawLine(cx - 31f, cy + 14.5f, cx + 31f, cy + 14.5f, stroke)
+            canvas.drawCircle(cx - 16f, cy + 11f, 2.6f, thin)
+            canvas.drawCircle(cx + 14f, cy + 11f, 2.6f, thin)
+        }
+        else -> {
+            val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = accent
+                textSize = 48f
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                textAlign = Paint.Align.CENTER
+            }
+            val fm = tp.fontMetrics
+            canvas.drawText(glyph, cx, cy - (fm.ascent + fm.descent) / 2f, tp)
+        }
+    }
     return bmp
 }
 
@@ -3412,94 +3600,56 @@ private fun createTrafficBadgeBitmap(
     isClosed: Boolean,
     darkText: Boolean,
 ): Bitmap {
-    val size = 76
+    val size = 116
     val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
     val canvas = AndroidCanvas(bmp)
     val cx = size / 2f
     val cy = size / 2f
-    val r = 30f
+    val r = 44f
     val accent = Color.parseColor(accentHex)
-
-    canvas.drawCircle(cx, cy, r, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(110, Color.red(accent), Color.green(accent), Color.blue(accent))
-        style = Paint.Style.STROKE
-        strokeWidth = 6.5f
-        maskFilter = BlurMaskFilter(5f, BlurMaskFilter.Blur.NORMAL)
-    })
-    canvas.drawCircle(cx, cy, r, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#0B1220")
-        style = Paint.Style.FILL
-    })
-    canvas.drawCircle(cx, cy, r, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = accent
-        style = Paint.Style.STROKE
-        strokeWidth = 3.0f
-    })
+    val circle = Path().apply { addCircle(cx, cy, r, Path.Direction.CW) }
+    drawPaleNeonBackdrop(canvas, circle, cx, cy, r, accent)
 
     val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = accent
         style = Paint.Style.STROKE
-        strokeWidth = 3.2f
+        strokeWidth = 3.8f
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
     if (isClosed) {
-        canvas.drawLine(cx - 14f, cy, cx + 14f, cy, stroke)
+        canvas.drawRoundRect(RectF(cx - 21f, cy - 5.5f, cx + 21f, cy + 5.5f), 4f, 4f, stroke)
     } else {
         val tri = Path().apply {
-            moveTo(cx, cy - 16f)
-            lineTo(cx + 16f, cy + 12f)
-            lineTo(cx - 16f, cy + 12f)
+            moveTo(cx, cy - 23f)
+            lineTo(cx + 24f, cy + 17f)
+            lineTo(cx - 24f, cy + 17f)
             close()
         }
-        canvas.drawPath(tri, stroke)
-        canvas.drawLine(cx, cy - 6f, cx, cy + 3f, stroke)
-        canvas.drawCircle(cx, cy + 8f, 2.2f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = accent })
+        canvas.drawPath(tri, Paint(stroke).apply { pathEffect = CornerPathEffect(4f) })
+        canvas.drawLine(cx, cy - 8f, cx, cy + 5f, stroke)
+        canvas.drawCircle(cx, cy + 11.5f, 2.8f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = accent })
     }
     return bmp
 }
 
 private fun createPoiBadgeBitmap(accentHex: String, category: PoiCategory): Bitmap {
-    val w = 88
-    val h = 104
+    val w = 128
+    val h = 136
     val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
     val canvas = AndroidCanvas(bmp)
     val cx = w / 2f
-    val cy = 40f
-    val r = 29f
+    val cy = 60f
+    val r = 46f
     val accent = Color.parseColor(accentHex)
 
-    val pinPath = Path().apply {
-        addCircle(cx, cy, r, Path.Direction.CW)
-        moveTo(cx - r * 0.72f, cy + r * 0.56f)
-        lineTo(cx, h - 8f)
-        lineTo(cx + r * 0.72f, cy + r * 0.56f)
-        close()
-    }
-
-    // Soft semantic outer neon glow + matte obsidian teardrop body + thin glowing rim
-    canvas.drawPath(pinPath, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(115, Color.red(accent), Color.green(accent), Color.blue(accent))
-        style = Paint.Style.STROKE
-        strokeWidth = 7.5f
-        strokeJoin = Paint.Join.ROUND
-        maskFilter = BlurMaskFilter(5.5f, BlurMaskFilter.Blur.NORMAL)
-    })
-    canvas.drawPath(pinPath, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#0B1220")
-        style = Paint.Style.FILL
-    })
-    canvas.drawPath(pinPath, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = accent
-        style = Paint.Style.STROKE
-        strokeWidth = 3.0f
-        strokeJoin = Paint.Join.ROUND
-    })
+    val pinPath = buildSeamlessTeardropPath(cx, cy, r, tipDrop = 10f)
+    drawPaleNeonBackdrop(canvas, pinPath, cx, cy, r, accent)
 
     val fgStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = accent
         style = Paint.Style.STROKE
-        strokeWidth = 2.8f
+        strokeWidth = 3.2f
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
@@ -3510,106 +3660,163 @@ private fun createPoiBadgeBitmap(accentHex: String, category: PoiCategory): Bitm
 
     when (category) {
         PoiCategory.PARKING -> {
-            val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = accent
-                textSize = 36f
-                typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
-                textAlign = Paint.Align.CENTER
+            // Pure analytical geometric hollow double-outlined P (zero font artifacts)
+            val xL = cx - 18f
+            val yT = cy - 23f
+            val yB = cy + 23f
+            val stemW = 10.5f
+            val stemR = xL + stemW
+            val yMid = cy + 5f
+            val outerR = (yMid - yT) / 2f // 14f
+            val arcCx = cx + 4.5f
+            val outerP = Path().apply {
+                moveTo(xL, yB)
+                lineTo(xL, yT)
+                lineTo(arcCx, yT)
+                arcTo(RectF(arcCx - outerR, yT, arcCx + outerR, yMid), -90f, 180f, false)
+                lineTo(stemR, yMid)
+                lineTo(stemR, yB)
+                close()
             }
-            val fm = textPaint.fontMetrics
-            val baseline = cy - (fm.ascent + fm.descent) / 2f
-            canvas.drawText("P", cx, baseline, textPaint)
+            val inset = 8.0f
+            val inT = yT + inset
+            val inB = yMid - inset
+            val inR = (inB - inT) / 2f // 6f
+            val innerD = Path().apply {
+                moveTo(stemR, inB)
+                lineTo(stemR, inT)
+                lineTo(arcCx, inT)
+                arcTo(RectF(arcCx - inR, inT, arcCx + inR, inB), -90f, 180f, false)
+                close()
+            }
+            val pPaint = Paint(fgStroke).apply {
+                strokeWidth = 3.0f
+                pathEffect = CornerPathEffect(2.0f)
+            }
+            canvas.drawPath(outerP, pPaint)
+            canvas.drawPath(innerD, pPaint)
         }
 
         PoiCategory.FUEL -> {
-            canvas.drawRoundRect(RectF(cx - 13f, cy - 15f, cx + 4f, cy + 16f), 3f, 3f, fgStroke)
-            canvas.drawLine(cx - 16f, cy + 16f, cx + 7f, cy + 16f, fgStroke)
-            canvas.drawRoundRect(RectF(cx - 9f, cy - 11f, cx, cy - 3f), 1.5f, 1.5f, fgStroke)
+            canvas.drawRoundRect(RectF(cx - 19f, cy - 22f, cx + 6f, cy + 23f), 4f, 4f, fgStroke)
+            canvas.drawLine(cx - 24f, cy + 23f, cx + 11f, cy + 23f, fgStroke)
+            canvas.drawRoundRect(RectF(cx - 13f, cy - 16f, cx, cy - 4f), 2f, 2f, fgStroke)
             val hose = Path().apply {
-                moveTo(cx + 4f, cy - 6f)
-                lineTo(cx + 12f, cy - 6f)
-                lineTo(cx + 12f, cy + 10f)
-                quadTo(cx + 12f, cy + 14f, cx + 8f, cy + 14f)
-                lineTo(cx + 4f, cy + 14f)
+                moveTo(cx + 6f, cy - 8f)
+                lineTo(cx + 17f, cy - 8f)
+                lineTo(cx + 17f, cy + 14f)
+                quadTo(cx + 17f, cy + 19f, cx + 12f, cy + 19f)
+                lineTo(cx + 6f, cy + 19f)
             }
             canvas.drawPath(hose, fgStroke)
-            canvas.drawLine(cx + 9f, cy - 13f, cx + 15f, cy - 8f, fgStroke)
+            canvas.drawLine(cx + 13f, cy - 18f, cx + 22f, cy - 11f, fgStroke)
         }
 
         PoiCategory.REST_AREA -> {
-            canvas.drawLine(cx - 16f, cy + 3f, cx - 1f, cy + 3f, fgStroke)
-            canvas.drawLine(cx - 19f, cy + 9f, cx + 1f, cy + 9f, fgStroke)
-            canvas.drawLine(cx - 13f, cy + 3f, cx - 16f, cy + 16f, fgStroke)
-            canvas.drawLine(cx - 4f, cy + 3f, cx - 1f, cy + 16f, fgStroke)
-            val topTri = Path().apply {
-                moveTo(cx + 10f, cy - 17f)
-                lineTo(cx + 3f, cy - 3f)
-                lineTo(cx + 17f, cy - 3f)
+            // Left: Single continuous stepped 3-tier pine silhouette (no internal crossing lines)
+            val tx = cx - 15f
+            val pine = Path().apply {
+                moveTo(tx, cy - 24f)
+                lineTo(tx + 9f, cy - 11f)
+                lineTo(tx + 4.5f, cy - 11f)
+                lineTo(tx + 12f, cy + 1f)
+                lineTo(tx + 6.5f, cy + 1f)
+                lineTo(tx + 14.5f, cy + 13f)
+                lineTo(tx - 14.5f, cy + 13f)
+                lineTo(tx - 6.5f, cy + 1f)
+                lineTo(tx - 12f, cy + 1f)
+                lineTo(tx - 4.5f, cy - 11f)
+                lineTo(tx - 9f, cy - 11f)
                 close()
             }
-            val botTri = Path().apply {
-                moveTo(cx + 10f, cy - 8f)
-                lineTo(cx + 2f, cy + 8f)
-                lineTo(cx + 18f, cy + 8f)
-                close()
-            }
-            canvas.drawPath(topTri, fgStroke)
-            canvas.drawPath(botTri, fgStroke)
-            canvas.drawLine(cx + 10f, cy + 8f, cx + 10f, cy + 16f, fgStroke)
+            canvas.drawPath(pine, fgStroke)
+            canvas.drawLine(tx, cy + 13f, tx, cy + 22f, fgStroke)
+            // Right: Clean park bench (2 backrest slats + seat + legs)
+            canvas.drawLine(cx + 4f, cy + 1f, cx + 25f, cy + 1f, fgStroke)
+            canvas.drawLine(cx + 4f, cy + 7f, cx + 25f, cy + 7f, fgStroke)
+            canvas.drawLine(cx + 2f, cy + 13f, cx + 27f, cy + 13f, fgStroke)
+            canvas.drawLine(cx + 6f, cy + 1f, cx + 6f, cy + 22f, fgStroke)
+            canvas.drawLine(cx + 23f, cy + 1f, cx + 23f, cy + 22f, fgStroke)
         }
 
         PoiCategory.RESTAURANT -> {
-            canvas.drawLine(cx - 8f, cy - 4f, cx - 8f, cy + 16f, fgStroke)
-            canvas.drawLine(cx - 13f, cy - 15f, cx - 13f, cy - 4f, fgStroke)
-            canvas.drawLine(cx - 8f, cy - 15f, cx - 8f, cy - 4f, fgStroke)
-            canvas.drawLine(cx - 3f, cy - 15f, cx - 3f, cy - 4f, fgStroke)
-            canvas.drawLine(cx - 13f, cy - 4f, cx - 3f, cy - 4f, fgStroke)
-            val blade = Path().apply {
-                moveTo(cx + 8f, cy - 16f)
-                quadTo(cx + 15f, cy - 8f, cx + 10f, cy + 1f)
-                lineTo(cx + 8f, cy + 1f)
+            // Sleek thin outlined silhouettes: 3-tine fork (left) + curved dining knife (right)
+            val cStroke = Paint(fgStroke).apply { strokeWidth = 2.6f }
+            val fork = Path().apply {
+                moveTo(cx - 19f, cy - 22f)
+                lineTo(cx - 19f, cy - 7f)
+                quadTo(cx - 19f, cy - 2f, cx - 14.5f, cy - 1.5f)
+                lineTo(cx - 14.5f, cy + 21f)
+                quadTo(cx - 14.5f, cy + 23.5f, cx - 12f, cy + 23.5f)
+                quadTo(cx - 9.5f, cy + 23.5f, cx - 9.5f, cy + 21f)
+                lineTo(cx - 9.5f, cy - 1.5f)
+                quadTo(cx - 5f, cy - 2f, cx - 5f, cy - 7f)
+                lineTo(cx - 5f, cy - 22f)
+            }
+            canvas.drawPath(fork, cStroke)
+            canvas.drawLine(cx - 14.3f, cy - 22f, cx - 14.3f, cy - 10f, cStroke)
+            canvas.drawLine(cx - 9.7f, cy - 22f, cx - 9.7f, cy - 10f, cStroke)
+            val knife = Path().apply {
+                moveTo(cx + 9.5f, cy + 21f)
+                lineTo(cx + 9.5f, cy - 22f)
+                quadTo(cx + 20f, cy - 14f, cx + 19f, cy - 3f)
+                quadTo(cx + 18.5f, cy + 1f, cx + 14.5f, cy + 1.5f)
+                lineTo(cx + 14.5f, cy + 21f)
+                quadTo(cx + 14.5f, cy + 23.5f, cx + 12f, cy + 23.5f)
+                quadTo(cx + 9.5f, cy + 23.5f, cx + 9.5f, cy + 21f)
                 close()
             }
-            canvas.drawPath(blade, fgStroke)
-            canvas.drawLine(cx + 8f, cy + 1f, cx + 8f, cy + 16f, fgStroke)
+            canvas.drawPath(knife, cStroke)
         }
 
         PoiCategory.CAMPING -> {
+            // Left: A-frame tent with crossed apex poles & clean open doorway triangle
             val tent = Path().apply {
-                moveTo(cx, cy - 15f)
-                lineTo(cx + 17f, cy + 13f)
-                lineTo(cx - 17f, cy + 13f)
+                moveTo(cx - 8f, cy - 18f)
+                lineTo(cx + 12f, cy + 18f)
+                lineTo(cx - 28f, cy + 18f)
                 close()
             }
             val door = Path().apply {
-                moveTo(cx, cy + 1f)
-                lineTo(cx + 6f, cy + 13f)
-                lineTo(cx - 6f, cy + 13f)
+                moveTo(cx - 15f, cy + 18f)
+                lineTo(cx - 8f, cy + 2f)
+                lineTo(cx - 1f, cy + 18f)
             }
             canvas.drawPath(tent, fgStroke)
             canvas.drawPath(door, fgStroke)
-            canvas.drawLine(cx - 19f, cy + 14f, cx + 19f, cy + 14f, fgStroke)
+            canvas.drawLine(cx - 12f, cy - 24f, cx - 4f, cy - 14f, fgStroke)
+            canvas.drawLine(cx - 4f, cy - 24f, cx - 12f, cy - 14f, fgStroke)
+            // Right: Outlined campfire flame & crossed logs
+            val flame = Path().apply {
+                moveTo(cx + 20f, cy - 10f)
+                quadTo(cx + 28f, cy + 1f, cx + 20f, cy + 8f)
+                quadTo(cx + 12f, cy + 1f, cx + 20f, cy - 10f)
+                close()
+            }
+            canvas.drawPath(flame, fgStroke)
+            canvas.drawLine(cx + 14f, cy + 15f, cx + 26f, cy + 19f, fgStroke)
+            canvas.drawLine(cx + 26f, cy + 15f, cx + 14f, cy + 19f, fgStroke)
         }
 
         PoiCategory.EV_CHARGING -> {
             val bolt = Path().apply {
-                moveTo(cx + 3f, cy - 17f)
-                lineTo(cx - 10f, cy + 1f)
-                lineTo(cx - 1f, cy + 1f)
-                lineTo(cx - 4f, cy + 17f)
-                lineTo(cx + 10f, cy - 1f)
-                lineTo(cx + 1f, cy - 1f)
+                moveTo(cx + 5f, cy - 25f)
+                lineTo(cx - 15f, cy + 2f)
+                lineTo(cx - 1f, cy + 2f)
+                lineTo(cx - 6f, cy + 25f)
+                lineTo(cx + 15f, cy - 2f)
+                lineTo(cx + 1f, cy - 2f)
                 close()
             }
             canvas.drawPath(bolt, fgStroke)
         }
 
         PoiCategory.CITY_CENTER -> {
-            canvas.drawRect(cx - 15f, cy - 1f, cx - 7f, cy + 14f, fgStroke)
-            canvas.drawRect(cx - 5f, cy - 14f, cx + 5f, cy + 14f, fgStroke)
-            canvas.drawRect(cx + 7f, cy - 7f, cx + 15f, cy + 14f, fgStroke)
-            canvas.drawCircle(cx, cy - 8f, 1.5f, fgFill)
-            canvas.drawCircle(cx, cy - 2f, 1.5f, fgFill)
+            canvas.drawRect(cx - 22f, cy - 2f, cx - 10f, cy + 20f, fgStroke)
+            canvas.drawRect(cx - 7f, cy - 21f, cx + 7f, cy + 20f, fgStroke)
+            canvas.drawRect(cx + 10f, cy - 10f, cx + 22f, cy + 20f, fgStroke)
+            canvas.drawCircle(cx, cy - 12f, 2f, fgFill)
+            canvas.drawCircle(cx, cy - 3f, 2f, fgFill)
         }
     }
 
