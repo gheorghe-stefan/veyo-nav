@@ -37,11 +37,15 @@ data class AvoidedRouteSection(
     val label: String,
     val type: CorridorItemType,
     val excludePoints: List<GeoPoint>,
+    val isAutoAvoided: Boolean = false,
+    val lengthMeters: Double = 0.0,
 ) {
     init {
         require(id.isNotBlank()) { "AvoidedRouteSection id must not be blank" }
         require(label.isNotBlank()) { "AvoidedRouteSection label must not be blank" }
-        require(excludePoints.isNotEmpty()) { "AvoidedRouteSection requires at least one excludePoint" }
+        require(excludePoints.isNotEmpty() || type == CorridorItemType.CAR_TRAIN || type == CorridorItemType.FERRY) {
+            "AvoidedRouteSection requires at least one excludePoint"
+        }
     }
 }
 

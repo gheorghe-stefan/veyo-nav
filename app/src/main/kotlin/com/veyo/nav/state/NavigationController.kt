@@ -1877,24 +1877,58 @@ class NavigationController(
                             blocking.forEach { autoAvoidedClosureIds += it.id }
                             autoClosureRerouteAttempts++
                             val previousAvoided = state.avoidedRouteSections
-                            val newSections = blocking.map { inc ->
-                                AvoidedRouteSection(
-                                    id = inc.id,
-                                    label = inc.description.takeIf { it.isNotBlank() }?.take(36) ?: "Road Closed",
-                                    type = CorridorItemType.CLOSED_LANE,
-                                    excludePoints = interiorSamplePoints(inc),
-                                )
+                            val groupedNewSections = blocking
+                                .groupBy { cleanClosureLabel(it.description).lowercase() }
+                                .values
+                                .map { group ->
+                                    val first = group.first()
+                                    val label = cleanClosureLabel(first.description)
+                                    val totalLen = group.sumOf { inc ->
+                                        when {
+                                            inc.lengthMeters > 0.0 -> inc.lengthMeters
+                                            inc.geometry.size >= 2 -> RouteGeometry.polylineLengthMeters(inc.geometry)
+                                            else -> 0.0
+                                        }
+                                    }
+                                    val mergedExcludePts = group
+                                        .flatMap { interiorSamplePoints(it) }
+                                        .distinct()
+                                        .take(6)
+                                    AvoidedRouteSection(
+                                        id = first.id,
+                                        label = label,
+                                        type = CorridorItemType.CLOSED_LANE,
+                                        excludePoints = mergedExcludePts,
+                                        isAutoAvoided = true,
+                                        lengthMeters = totalLen,
+                                    )
+                                }
+                            val updatedAvoided = previousAvoided.toMutableList()
+                            for (sec in groupedNewSections) {
+                                val secKey = sec.label.lowercase()
+                                val existingIdx = updatedAvoided.indexOfFirst { prev ->
+                                    prev.id == sec.id ||
+                                        (prev.isAutoAvoided &&
+                                            prev.type == CorridorItemType.CLOSED_LANE &&
+                                            prev.label.lowercase() == secKey)
+                                }
+                                if (existingIdx >= 0) {
+                                    val prev = updatedAvoided[existingIdx]
+                                    updatedAvoided[existingIdx] = prev.copy(
+                                        excludePoints = (prev.excludePoints + sec.excludePoints).distinct().take(6),
+                                        lengthMeters = prev.lengthMeters + sec.lengthMeters,
+                                    )
+                                } else {
+                                    updatedAvoided += sec
+                                }
                             }
-                            val updatedAvoided = (
-                                previousAvoided.filterNot { prev -> newSections.any { it.id == prev.id } } +
-                                    newSections
-                                )
                             onLogEvent(
                                 "AUTO_AVOID_ROAD_CLOSURE",
                                 mapOf(
                                     "count" to blocking.size,
+                                    "merged" to groupedNewSections.size,
                                     "attempt" to autoClosureRerouteAttempts,
-                                    "labels" to blocking.joinToString(" | ") { it.description.take(40) },
+                                    "labels" to groupedNewSections.joinToString(" | ") { it.label },
                                 ),
                             )
                             _uiState.update { cur ->
@@ -1903,7 +1937,7 @@ class NavigationController(
                                     statusBanner = "Road closed ahead — rerouting...",
                                 )
                             }
-                            val firstLabel = newSections.first().label
+                            val firstLabel = groupedNewSections.first().label
                             calculateRouteTo(
                                 destination = dest,
                                 intermediateWaypoints = state.intermediateWaypoints,
@@ -1935,6 +1969,27 @@ class NavigationController(
                 }
             }
         }
+    }
+
+    private fun cleanClosureLabel(description: String): String {
+        var cleaned = description.trim()
+        val prefixes = listOf(
+            "Road Closed • ",
+            "Road Closed: ",
+            "Road closed - ",
+            "Road Closed - ",
+            "Road Closed ",
+            "Road Closed",
+            "Closed: ",
+            "Closed - ",
+        )
+        for (p in prefixes) {
+            if (cleaned.startsWith(p, ignoreCase = true)) {
+                cleaned = cleaned.substring(p.length).trim()
+                break
+            }
+        }
+        return cleaned.takeIf { it.isNotBlank() }?.take(28) ?: "Closed Road"
     }
 
     private fun interiorSamplePoints(incident: TrafficIncident): List<GeoPoint> {
@@ -2080,11 +2135,10 @@ class NavigationController(
                             id = "closed-crossing-${item.id}",
                             label = "${cleanName.take(24)} (closed til ${next.departureTimeLocal})",
                             type = item.type,
-                            excludePoints = if (item.type == CorridorItemType.CAR_TRAIN) {
-                                emptyList()
-                            } else {
-                                listOfNotNull(item.location)
-                            },
+                            excludePoints = listOfNotNull(
+                                item.location ?: RouteGeometry.sampleAlongRoute(route, item.routeDistanceMeters).location,
+                            ),
+                            isAutoAvoided = true,
                         )
                         onLogEvent(
                             "AUTO_AVOID_CLOSED_CROSSING",

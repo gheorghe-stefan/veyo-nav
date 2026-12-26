@@ -4013,9 +4013,28 @@ private fun RoutePanel(
             }
         }
 
-        // User-avoided individual sections (tap chip to restore)
+        // Avoided sections: always show avoided car trains/ferries & manual avoidances + top 3 longest auto-avoided closed roads
         if (state.avoidedRouteSections.isNotEmpty()) {
             item {
+                var showAllAvoidedClosures by remember(route.id) { mutableStateOf(false) }
+                val avoidedCrossings = state.avoidedRouteSections.filter {
+                    it.type == CorridorItemType.CAR_TRAIN || it.type == CorridorItemType.FERRY
+                }
+                val autoClosedRoads = state.avoidedRouteSections
+                    .filter { it.isAutoAvoided && it.type == CorridorItemType.CLOSED_LANE }
+                    .sortedByDescending { it.lengthMeters }
+                val otherAvoided = state.avoidedRouteSections.filter {
+                    it.type != CorridorItemType.CAR_TRAIN &&
+                        it.type != CorridorItemType.FERRY &&
+                        !(it.isAutoAvoided && it.type == CorridorItemType.CLOSED_LANE)
+                }
+                val visibleClosedRoads = if (showAllAvoidedClosures) {
+                    autoClosedRoads
+                } else {
+                    autoClosedRoads.take(3)
+                }
+                val hiddenClosedCount = (autoClosedRoads.size - visibleClosedRoads.size).coerceAtLeast(0)
+
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -4043,13 +4062,51 @@ private fun RoutePanel(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        state.avoidedRouteSections.forEach { avoided ->
+                        avoidedCrossings.forEach { avoided ->
+                            val chipColor = if (avoided.type == CorridorItemType.CAR_TRAIN) {
+                                Color(0xFF4F46E5)
+                            } else {
+                                Color(0xFF0284C7)
+                            }
+                            VeyoChoicePill(
+                                label = "${avoided.label} ✕",
+                                selected = true,
+                                activeColor = chipColor,
+                                showCheckWhenSelected = false,
+                                onClick = { controller.removeAvoidedSection(avoided.id) },
+                                compact = true,
+                            )
+                        }
+                        otherAvoided.forEach { avoided ->
                             VeyoChoicePill(
                                 label = "${avoided.label} ✕",
                                 selected = true,
                                 activeColor = Color(0xFFDC2626),
                                 showCheckWhenSelected = false,
                                 onClick = { controller.removeAvoidedSection(avoided.id) },
+                                compact = true,
+                            )
+                        }
+                        visibleClosedRoads.forEach { avoided ->
+                            val lenSuffix = if (avoided.lengthMeters >= 1_000.0) {
+                                " (${formatDistance(avoided.lengthMeters)})"
+                            } else {
+                                ""
+                            }
+                            VeyoChoicePill(
+                                label = "⛔ ${avoided.label}$lenSuffix ✕",
+                                selected = true,
+                                activeColor = Color(0xFFDC2626),
+                                showCheckWhenSelected = false,
+                                onClick = { controller.removeAvoidedSection(avoided.id) },
+                                compact = true,
+                            )
+                        }
+                        if (autoClosedRoads.size > 3) {
+                            VeyoChoicePill(
+                                label = if (showAllAvoidedClosures) "Show less ▴" else "+$hiddenClosedCount more ▾",
+                                selected = false,
+                                onClick = { showAllAvoidedClosures = !showAllAvoidedClosures },
                                 compact = true,
                             )
                         }
