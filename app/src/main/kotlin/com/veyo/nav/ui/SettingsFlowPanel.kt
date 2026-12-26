@@ -32,6 +32,7 @@ import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AirportShuttle
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DirectionsBoat
 import androidx.compose.material.icons.filled.DirectionsCar
@@ -109,6 +110,7 @@ import com.veyo.nav.domain.model.FerryPreference
 import com.veyo.nav.domain.model.GeoPoint
 import com.veyo.nav.domain.model.MapProviderId
 import com.veyo.nav.domain.model.MapThemeMode
+import com.veyo.nav.domain.model.PackDownloadState
 import com.veyo.nav.domain.model.PoiCategory
 import com.veyo.nav.domain.model.RouteGeometry
 import com.veyo.nav.domain.model.RouteOptimization
@@ -408,6 +410,7 @@ fun SettingsFlowPanel(
     onSelectSavedPlace: (SavedPlace) -> Unit = {},
     onRenameSavedPlace: (String, String) -> Unit = { _, _ -> },
     onDeleteSavedPlace: (String) -> Unit = {},
+    onOpenOfflinePacks: () -> Unit = {},
     onApplyDraft: (SettingsDraft) -> Unit,
     onCancelAll: () -> Unit,
 ) {
@@ -555,10 +558,12 @@ fun SettingsFlowPanel(
         ) {
             when (currentScreen) {
                 SettingsScreen.HUB -> SettingsHubScreen(
+                    state = state,
                     draft = draft,
                     baseDraft = baseDraft,
                     powerSnapshot = powerSnapshot,
                     onOpen = ::pushScreen,
+                    onOpenOfflinePacks = onOpenOfflinePacks,
                 )
                 SettingsScreen.PLANNING -> PlanningCriteriaScreen(
                     draft = draft,
@@ -697,10 +702,12 @@ fun SettingsFlowPanel(
 
 @Composable
 private fun SettingsHubScreen(
+    state: NavigationUiState,
     draft: SettingsDraft,
     baseDraft: SettingsDraft,
     powerSnapshot: PowerDiagnosticsSnapshot,
     onOpen: (SettingsScreen) -> Unit,
+    onOpenOfflinePacks: () -> Unit,
 ) {
     val planningChanged = draft.routeOptimization != baseDraft.routeOptimization ||
         draft.tollHandling != baseDraft.tollHandling ||
@@ -767,6 +774,23 @@ private fun SettingsHubScreen(
         add(if (draft.autoZoomEnabled) "Auto-Zoom ON" else "Fixed Zoom")
     }.joinToString(" • ")
 
+    val mapReadyCount = state.offlinePacks.count { it.state is PackDownloadState.Installed }
+    val routingReadyCount = state.routingPacks.count { it.state is PackDownloadState.Installed }
+    val hasDownloadingPacks = state.offlinePacks.any { it.state is PackDownloadState.Downloading } ||
+        state.routingPacks.any { it.state is PackDownloadState.Downloading }
+    val hasPausedPacks = state.offlinePacks.any {
+        it.state is PackDownloadState.Paused || it.state is PackDownloadState.Failed
+    } || state.routingPacks.any {
+        it.state is PackDownloadState.Paused || it.state is PackDownloadState.Failed
+    }
+    val offlineSubtitle = buildList {
+        add("$mapReadyCount map • $routingReadyCount routing packs")
+        when {
+            hasDownloadingPacks -> add("Downloading...")
+            hasPausedPacks -> add("Paused")
+        }
+    }.joinToString(" • ")
+
     val servicesSubtitle = buildList {
         add("Live Status")
         add(if (draft.tomTomApiKey.isNotBlank()) "TomTom ✓" else "TomTom off")
@@ -815,6 +839,16 @@ private fun SettingsHubScreen(
                 subtitle = mapSubtitle,
                 modified = mapChanged,
                 onClick = { onOpen(SettingsScreen.MAP_DISPLAY) },
+            )
+        }
+        item {
+            SettingsMenuCard(
+                icon = Icons.Outlined.CloudDownload,
+                accentColor = if (hasPausedPacks) Color(0xFFF59E0B) else ACCENT_SKY,
+                title = "Offline Maps & Routing",
+                subtitle = offlineSubtitle,
+                modified = hasPausedPacks || hasDownloadingPacks,
+                onClick = onOpenOfflinePacks,
             )
         }
         item {

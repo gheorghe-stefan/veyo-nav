@@ -98,6 +98,29 @@ import androidx.compose.material.icons.filled.TurnSlightLeft
 import androidx.compose.material.icons.filled.TurnSlightRight
 import androidx.compose.material.icons.filled.UTurnLeft
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.outlined.AirportShuttle
+import androidx.compose.material.icons.outlined.Cabin
+import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material.icons.outlined.DarkMode
+import androidx.compose.material.icons.outlined.DirectionsBoat
+import androidx.compose.material.icons.outlined.DirectionsCar
+import androidx.compose.material.icons.outlined.EuroSymbol
+import androidx.compose.material.icons.outlined.EvStation
+import androidx.compose.material.icons.outlined.Flag
+import androidx.compose.material.icons.outlined.LightMode
+import androidx.compose.material.icons.outlined.LocalGasStation
+import androidx.compose.material.icons.outlined.LocalParking
+import androidx.compose.material.icons.outlined.LocationCity
+import androidx.compose.material.icons.outlined.MyLocation
+import androidx.compose.material.icons.outlined.Park
+import androidx.compose.material.icons.outlined.Public
+import androidx.compose.material.icons.outlined.RemoveRoad
+import androidx.compose.material.icons.outlined.Restaurant
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.StarBorder
+import androidx.compose.material.icons.outlined.Train
+import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -150,6 +173,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.veyo.nav.diagnostics.PowerDiagnosticsSnapshot
 import com.veyo.nav.domain.model.AccessPointResolver
+import com.veyo.nav.domain.model.BorderCrossingOrientation
 import com.veyo.nav.domain.model.CameraMode
 import com.veyo.nav.domain.model.CorridorItemType
 import com.veyo.nav.domain.model.CorridorProximityPreset
@@ -186,9 +210,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.util.Locale
 
-private val VeyoHudGlassBg = Color(0xFF0C1526).copy(alpha = 0.86f)
-private val VeyoHudGlassOrb = Color(0xFF152238).copy(alpha = 0.90f)
-private val VeyoHudGlassBorder = Color(0xFF60A5FA).copy(alpha = 0.30f)
+private val VeyoHudGlassBg = Color(0xFF0B1220).copy(alpha = 0.88f)
+private val VeyoHudGlassOrb = Color(0xFF101A2E).copy(alpha = 0.92f)
+private val VeyoHudGlassBorder = Color(0xFF38BDF8).copy(alpha = 0.24f)
 private val VeyoHudCyanGlow = Color(0xFF38BDF8)
 private val VeyoHudEmeraldTop = Color(0xFF126158)
 private val VeyoHudEmeraldBottom = Color(0xFF0A3D38)
@@ -1510,13 +1534,9 @@ private fun BottomRightThumbActionCluster(
                     modifier = Modifier
                         .size(width = 74.dp, height = 46.dp)
                         .clip(RoundedCornerShape(23.dp))
-                        .background(
-                            Brush.verticalGradient(
-                                colors = listOf(VeyoHudCrimsonTop, VeyoHudCrimsonBottom),
-                            ),
-                        )
+                        .background(Color(0xFFB91C1C).copy(alpha = 0.85f))
                         .border(
-                            BorderStroke(1.2.dp, Color(0xFFFCA5A5).copy(alpha = 0.45f)),
+                            BorderStroke(1.5.dp, Color(0xFFF87171)),
                             RoundedCornerShape(23.dp),
                         )
                         .clickable {
@@ -1603,12 +1623,12 @@ private fun BottomRightThumbActionCluster(
             }
 
             Surface(
-                shape = CircleShape,
+                shape = RoundedCornerShape(13.dp),
                 color = VeyoHudGlassOrb,
-                border = BorderStroke(1.dp, VeyoHudGlassBorder),
+                border = BorderStroke(1.dp, Color(0xFF334155)),
                 modifier = Modifier
-                    .size(44.dp)
-                    .clip(CircleShape)
+                    .size(42.dp)
+                    .clip(RoundedCornerShape(13.dp))
                     .clickable(onClick = onClearRoute),
             ) {
                 Box(contentAlignment = Alignment.Center) {
@@ -1818,126 +1838,84 @@ private fun QuickMapActionButtons(
     state: NavigationUiState,
     controller: NavigationController,
 ) {
-    val orbBorder = Color(0xFF60A5FA).copy(alpha = 0.24f)
+    val keyShape = RoundedCornerShape(13.dp)
+    val orbBorder = Color(0xFF334155)
     val orbTint = Color(0xFFE2E8F0)
 
     Surface(
-        shape = CircleShape,
+        shape = keyShape,
         color = VeyoHudGlassOrb,
         contentColor = orbTint,
         border = BorderStroke(
-            1.dp,
-            if (state.activePanel == NavPanel.SEARCH) VeyoHudCyanGlow.copy(alpha = 0.8f) else orbBorder,
+            if (state.activePanel == NavPanel.SEARCH) 1.4.dp else 1.dp,
+            if (state.activePanel == NavPanel.SEARCH) VeyoHudCyanGlow else orbBorder,
         ),
-        shadowElevation = 4.dp,
     ) {
         IconButton(
             onClick = { controller.togglePanel(NavPanel.SEARCH) },
-            modifier = Modifier.size(44.dp),
+            modifier = Modifier.size(42.dp),
         ) {
             Icon(
-                imageVector = Icons.Default.Search,
+                imageVector = Icons.Outlined.Search,
                 contentDescription = "Search POIs",
-                modifier = Modifier.size(24.dp),
+                modifier = Modifier.size(22.dp),
                 tint = if (state.activePanel == NavPanel.SEARCH) VeyoHudCyanGlow else orbTint,
             )
         }
     }
     val hasSavedOrActive = state.savedPlaces.isNotEmpty() || state.activePanel == NavPanel.SAVED_PLACES
     Surface(
-        shape = CircleShape,
-        color = if (hasSavedOrActive) Color(0xFFF59E0B).copy(alpha = 0.24f) else VeyoHudGlassOrb,
+        shape = keyShape,
+        color = if (hasSavedOrActive) Color(0xFFF59E0B).copy(alpha = 0.14f) else VeyoHudGlassOrb,
         contentColor = orbTint,
         border = BorderStroke(
             if (hasSavedOrActive) 1.4.dp else 1.dp,
-            if (hasSavedOrActive) VeyoHudAmberGlow.copy(alpha = 0.72f) else orbBorder,
+            if (hasSavedOrActive) VeyoHudAmberGlow else orbBorder,
         ),
-        shadowElevation = 4.dp,
     ) {
         IconButton(
             onClick = { controller.togglePanel(NavPanel.SAVED_PLACES) },
-            modifier = Modifier.size(44.dp),
+            modifier = Modifier.size(42.dp),
         ) {
             Icon(
-                imageVector = if (hasSavedOrActive) Icons.Default.Star else Icons.Default.StarBorder,
+                imageVector = Icons.Outlined.StarBorder,
                 contentDescription = "Saved Places",
-                modifier = Modifier.size(24.dp),
+                modifier = Modifier.size(23.dp),
                 tint = if (hasSavedOrActive) VeyoHudAmberGlow else orbTint,
             )
         }
     }
-    val hasPausedPacks = state.offlinePacks.any {
-        it.state is PackDownloadState.Paused || it.state is PackDownloadState.Failed
-    }
-    val hasActiveDownloads = state.offlinePacks.any { it.state is PackDownloadState.Downloading }
     Surface(
-        shape = CircleShape,
-        color = when {
-            hasPausedPacks -> Color(0xFFF59E0B).copy(alpha = 0.24f)
-            hasActiveDownloads -> Color(0xFF0EA5E9).copy(alpha = 0.26f)
-            else -> VeyoHudGlassOrb
-        },
-        contentColor = orbTint,
-        border = BorderStroke(
-            if (hasPausedPacks || hasActiveDownloads) 1.4.dp else 1.dp,
-            when {
-                hasPausedPacks -> VeyoHudAmberGlow.copy(alpha = 0.8f)
-                hasActiveDownloads -> VeyoHudCyanGlow.copy(alpha = 0.85f)
-                else -> orbBorder
-            },
-        ),
-        shadowElevation = 4.dp,
-    ) {
-        IconButton(
-            onClick = { controller.togglePanel(NavPanel.PACKS) },
-            modifier = Modifier.size(44.dp),
-        ) {
-            Icon(
-                imageVector = Icons.Default.CloudDownload,
-                contentDescription = "Offline Packs",
-                modifier = Modifier.size(24.dp),
-                tint = when {
-                    hasPausedPacks -> VeyoHudAmberGlow
-                    hasActiveDownloads -> VeyoHudCyanGlow
-                    state.activePanel == NavPanel.PACKS -> VeyoHudCyanGlow
-                    else -> orbTint
-                },
-            )
-        }
-    }
-    Surface(
-        shape = CircleShape,
+        shape = keyShape,
         color = VeyoHudGlassOrb,
         contentColor = orbTint,
         border = BorderStroke(1.dp, orbBorder),
-        shadowElevation = 4.dp,
     ) {
         IconButton(
             onClick = controller::toggleDayNightQuick,
-            modifier = Modifier.size(44.dp),
+            modifier = Modifier.size(42.dp),
         ) {
             Icon(
                 imageVector = if (state.activeStyle.effectiveTheme == MapThemeMode.NIGHT) {
-                    Icons.Default.LightMode
+                    Icons.Outlined.LightMode
                 } else {
-                    Icons.Default.DarkMode
+                    Icons.Outlined.DarkMode
                 },
                 contentDescription = "Toggle Day/Night",
-                modifier = Modifier.size(24.dp),
+                modifier = Modifier.size(22.dp),
                 tint = orbTint,
             )
         }
     }
     Surface(
-        shape = CircleShape,
+        shape = keyShape,
         color = VeyoHudGlassOrb,
         contentColor = orbTint,
         border = BorderStroke(1.dp, orbBorder),
-        shadowElevation = 4.dp,
     ) {
         IconButton(
             onClick = controller::cycleVoiceGuidanceMode,
-            modifier = Modifier.size(44.dp),
+            modifier = Modifier.size(42.dp),
         ) {
             VoiceModeIcon(
                 mode = state.voiceGuidanceMode,
@@ -1949,64 +1927,37 @@ private fun QuickMapActionButtons(
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .size(width = 50.dp, height = 42.dp)
-                .clip(RoundedCornerShape(16.dp))
-                .background(
-                    Brush.verticalGradient(
-                        colors = listOf(
-                            Color(0xFF0EA5E9).copy(alpha = 0.42f),
-                            Color(0xFF0369A1).copy(alpha = 0.30f),
-                        ),
-                    ),
-                )
-                .border(BorderStroke(1.8.dp, VeyoHudCyanGlow), RoundedCornerShape(16.dp))
+                .size(width = 48.dp, height = 42.dp)
+                .clip(keyShape)
+                .background(Color(0xFF0EA5E9).copy(alpha = 0.22f))
+                .border(BorderStroke(1.6.dp, VeyoHudCyanGlow), keyShape)
                 .clickable(onClick = controller::toggleCameraMode),
         ) {
             Text(
                 text = "3D",
                 fontSize = 14.sp,
-                fontWeight = FontWeight.ExtraBold,
+                fontWeight = FontWeight.Bold,
                 color = Color(0xFFE0F2FE),
             )
         }
     } else {
         Surface(
-            shape = CircleShape,
+            shape = keyShape,
             color = VeyoHudGlassOrb,
             contentColor = orbTint,
             border = BorderStroke(1.dp, orbBorder),
-            shadowElevation = 4.dp,
         ) {
             IconButton(
                 onClick = controller::toggleCameraMode,
-                modifier = Modifier.size(44.dp),
+                modifier = Modifier.size(42.dp),
             ) {
                 Text(
                     text = "2D",
                     fontSize = 14.sp,
-                    fontWeight = FontWeight.ExtraBold,
+                    fontWeight = FontWeight.Bold,
                     color = orbTint,
                 )
             }
-        }
-    }
-    Surface(
-        shape = CircleShape,
-        color = VeyoHudGlassOrb,
-        contentColor = orbTint,
-        border = BorderStroke(1.dp, orbBorder),
-        shadowElevation = 4.dp,
-    ) {
-        IconButton(
-            onClick = controller::requestCenterOnVehicle,
-            modifier = Modifier.size(44.dp),
-        ) {
-            Icon(
-                imageVector = Icons.Default.MyLocation,
-                contentDescription = "Center map",
-                modifier = Modifier.size(24.dp),
-                tint = orbTint,
-            )
         }
     }
 }
@@ -2747,7 +2698,7 @@ private fun MinimalIconBar(
     compact: Boolean = false,
 ) {
     val isCamper = vehicleType == VehicleType.CAMPER
-    val vehicleIcon = if (isCamper) Icons.Default.AirportShuttle else Icons.Default.DirectionsCar
+    val vehicleIcon = if (isCamper) Icons.Outlined.AirportShuttle else Icons.Outlined.DirectionsCar
     val vehicleLabel = if (isCamper) "Camper" else "Car"
 
     Surface(
@@ -2770,7 +2721,7 @@ private fun MinimalIconBar(
             IconBarItem(vehicleIcon, vehicleLabel, activePanel == NavPanel.VEHICLE, compact) {
                 onSelect(NavPanel.VEHICLE)
             }
-            IconBarItem(Icons.Default.Settings, "Settings", activePanel == NavPanel.SETTINGS, compact) {
+            IconBarItem(Icons.Outlined.Settings, "Settings", activePanel == NavPanel.SETTINGS, compact) {
                 onSelect(NavPanel.SETTINGS)
             }
             IconBarItem(Icons.Default.KeyboardArrowDown, "Hide", false, compact) {
@@ -2790,21 +2741,21 @@ private fun LandscapeInlineMenuPill(
     modifier: Modifier = Modifier,
 ) {
     val vehicleIcon = if (vehicleType == VehicleType.CAMPER) {
-        Icons.Default.AirportShuttle
+        Icons.Outlined.AirportShuttle
     } else {
-        Icons.Default.DirectionsCar
+        Icons.Outlined.DirectionsCar
     }
 
     if (!expanded) {
         Surface(
-            shape = CircleShape,
+            shape = RoundedCornerShape(13.dp),
             color = VeyoHudGlassBg,
             contentColor = Color(0xFFE2E8F0),
             border = BorderStroke(1.2.dp, VeyoHudGlassBorder),
             shadowElevation = 8.dp,
             modifier = modifier
                 .size(44.dp)
-                .clip(CircleShape)
+                .clip(RoundedCornerShape(13.dp))
                 .clickable(onClick = onToggleExpanded),
         ) {
             Box(contentAlignment = Alignment.Center) {
@@ -2820,7 +2771,7 @@ private fun LandscapeInlineMenuPill(
     }
 
     Surface(
-        shape = RoundedCornerShape(24.dp),
+        shape = RoundedCornerShape(20.dp),
         color = VeyoHudGlassBg,
         contentColor = Color(0xFFE2E8F0),
         border = BorderStroke(1.2.dp, VeyoHudGlassBorder),
@@ -2838,7 +2789,7 @@ private fun LandscapeInlineMenuPill(
             IconBarItem(vehicleIcon, "Vehicle", activePanel == NavPanel.VEHICLE, compact = true) {
                 onSelect(NavPanel.VEHICLE)
             }
-            IconBarItem(Icons.Default.Settings, "Settings", activePanel == NavPanel.SETTINGS, compact = true) {
+            IconBarItem(Icons.Outlined.Settings, "Settings", activePanel == NavPanel.SETTINGS, compact = true) {
                 onSelect(NavPanel.SETTINGS)
             }
             Surface(
@@ -3251,6 +3202,7 @@ private fun FullScreenPanelModal(
                         onSelectSavedPlace = { controller.onSavedPlaceClicked(it, centerCamera = true) },
                         onRenameSavedPlace = controller::renameSavedPlace,
                         onDeleteSavedPlace = controller::deleteSavedPlace,
+                        onOpenOfflinePacks = { controller.togglePanel(NavPanel.PACKS) },
                         onApplyDraft = controller::applySettingsDraft,
                         onCancelAll = onClose,
                     )
@@ -5500,29 +5452,21 @@ private fun CorridorRailOverlay(
 
 @Composable
 private fun CheckeredFinishFlagBadge(large: Boolean) {
-    val w = if (large) 34.dp else 26.dp
-    val h = if (large) 20.dp else 16.dp
+    val sz = if (large) 34.dp else 28.dp
     Surface(
-        shape = RoundedCornerShape(5.dp),
-        border = BorderStroke(1.5.dp, Color.White),
-        shadowElevation = 3.dp,
-        modifier = Modifier.size(width = w, height = h),
+        shape = CircleShape,
+        color = Color(0xFF0B1220),
+        border = BorderStroke(1.6.dp, Color(0xFFE2E8F0)),
+        shadowElevation = 4.dp,
+        modifier = Modifier.size(sz),
     ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val cols = 6
-            val rows = 3
-            val cellW = size.width / cols
-            val cellH = size.height / rows
-            for (r in 0 until rows) {
-                for (c in 0 until cols) {
-                    val isBlack = (r + c) % 2 == 0
-                    drawRect(
-                        color = if (isBlack) Color(0xFF0F172A) else Color.White,
-                        topLeft = Offset(c * cellW, r * cellH),
-                        size = Size(cellW + 0.5f, cellH + 0.5f),
-                    )
-                }
-            }
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = Icons.Outlined.Flag,
+                contentDescription = "Finish",
+                tint = Color(0xFFF8FAFC),
+                modifier = Modifier.size(if (large) 20.dp else 16.dp),
+            )
         }
     }
 }
@@ -5533,20 +5477,14 @@ private fun TomTomCorridorBadge(
     isSelected: Boolean,
     large: Boolean = false,
 ) {
-    val ringBorder = if (isSelected) {
-        BorderStroke(2.5.dp, Color(0xFF38BDF8))
-    } else {
-        BorderStroke(1.5.dp, Color.White)
-    }
-
     val fromCode = item.fromCountryCode
     val toCode = item.toCountryCode
     if (item.type == CorridorItemType.BORDER && fromCode != null && toCode != null) {
-        // Vertical driving order along the upward spine: entering flag on TOP, leaving flag on BOTTOM
+        val placement = BorderCrossingOrientation.forRouteBar(fromCode, toCode)
         Surface(
             shape = RoundedCornerShape(10.dp),
-            color = Color(0xFF0F172A),
-            border = ringBorder,
+            color = Color(0xFF0B1220),
+            border = BorderStroke(if (isSelected) 2.2.dp else 1.4.dp, if (isSelected) Color(0xFF38BDF8) else Color(0xFF7DD3FC)),
             shadowElevation = 4.dp,
         ) {
             Column(
@@ -5554,16 +5492,16 @@ private fun TomTomCorridorBadge(
                 modifier = Modifier.padding(horizontal = if (large) 7.dp else 5.dp, vertical = 2.dp),
             ) {
                 Text(
-                    text = countryFlagEmoji(toCode),
+                    text = countryFlagEmoji(placement.firstCountryCode),
                     fontSize = if (large) 13.sp else 11.sp,
                     lineHeight = if (large) 14.sp else 12.sp,
                 )
                 HorizontalDivider(
-                    color = Color.White.copy(alpha = 0.35f),
+                    color = Color(0xFF7DD3FC).copy(alpha = 0.45f),
                     modifier = Modifier.width(if (large) 18.dp else 14.dp),
                 )
                 Text(
-                    text = countryFlagEmoji(fromCode),
+                    text = countryFlagEmoji(placement.secondCountryCode),
                     fontSize = if (large) 13.sp else 11.sp,
                     lineHeight = if (large) 14.sp else 12.sp,
                 )
@@ -5572,39 +5510,39 @@ private fun TomTomCorridorBadge(
         return
     }
 
-    val (icon, bgColor, iconTint) = when (item.type) {
-        CorridorItemType.FUEL -> Triple(Icons.Default.LocalGasStation, Color(0xFF0EA5E9), Color.White)
-        CorridorItemType.PARKING -> Triple(Icons.Default.LocalParking, Color(0xFF0284C7), Color.White)
-        CorridorItemType.TOLL -> Triple(Icons.Default.EuroSymbol, Color(0xFFD97706), Color.White)
-        CorridorItemType.TUNNEL -> Triple(Icons.Default.Subway, Color(0xFF0EA5E9), Color.White)
-        CorridorItemType.CAR_TRAIN -> Triple(Icons.Default.Train, Color(0xFF4F46E5), Color.White)
-        CorridorItemType.FERRY -> Triple(Icons.Default.DirectionsBoat, Color(0xFF0284C7), Color.White)
-        CorridorItemType.TRAFFIC -> Triple(Icons.Default.Warning, Color(0xFFDC2626), Color.White)
-        CorridorItemType.CLOSED_LANE -> Triple(Icons.Default.RemoveRoad, Color.White, Color(0xFF0F172A))
-        CorridorItemType.DIVERSION -> Triple(Icons.AutoMirrored.Filled.AltRoute, Color(0xFF10B981), Color.White)
-        CorridorItemType.BORDER -> Triple(Icons.Default.Public, Color(0xFF0284C7), Color.White)
+    val (icon, accentColor) = when (item.type) {
+        CorridorItemType.FUEL -> Pair(Icons.Outlined.LocalGasStation, Color(0xFF38BDF8))
+        CorridorItemType.PARKING -> Pair(Icons.Outlined.LocalParking, Color(0xFF38BDF8))
+        CorridorItemType.TOLL -> Pair(Icons.Outlined.EuroSymbol, Color(0xFFFBBF24))
+        CorridorItemType.TUNNEL -> Pair(Icons.Outlined.Public, Color(0xFF7DD3FC))
+        CorridorItemType.CAR_TRAIN -> Pair(Icons.Outlined.Train, Color(0xFF818CF8))
+        CorridorItemType.FERRY -> Pair(Icons.Outlined.DirectionsBoat, Color(0xFF38BDF8))
+        CorridorItemType.TRAFFIC -> Pair(Icons.Outlined.WarningAmber, Color(0xFFF87171))
+        CorridorItemType.CLOSED_LANE -> Pair(Icons.Outlined.RemoveRoad, Color(0xFFF87171))
+        CorridorItemType.DIVERSION -> Pair(Icons.AutoMirrored.Filled.AltRoute, Color(0xFF34D399))
+        CorridorItemType.BORDER -> Pair(Icons.Outlined.Public, Color(0xFF7DD3FC))
     }
 
     Surface(
         shape = CircleShape,
-        color = bgColor,
-        border = ringBorder,
+        color = Color(0xFF0B1220),
+        border = BorderStroke(if (isSelected) 2.2.dp else 1.6.dp, if (isSelected) Color(0xFF38BDF8) else accentColor),
         shadowElevation = 4.dp,
         modifier = Modifier.size(if (large) 36.dp else 30.dp),
     ) {
         Box(contentAlignment = Alignment.Center) {
             if (item.type == CorridorItemType.TUNNEL) {
                 TunnelPortalIcon(
-                    modifier = Modifier.size(if (large) 22.dp else 18.dp),
-                    portalColor = Color.White,
-                    interiorColor = Color(0xFF0EA5E9),
+                    modifier = Modifier.size(if (large) 20.dp else 16.dp),
+                    portalColor = accentColor,
+                    interiorColor = Color(0xFF0B1220),
                 )
             } else {
                 Icon(
                     imageVector = icon,
                     contentDescription = item.label,
-                    tint = iconTint,
-                    modifier = Modifier.size(if (large) 21.dp else 17.dp),
+                    tint = accentColor,
+                    modifier = Modifier.size(if (large) 20.dp else 16.dp),
                 )
             }
         }
@@ -5846,35 +5784,35 @@ private fun PoiSemanticBadge(
     category: PoiCategory,
     sizeDp: Int = 40,
 ) {
-    val bgColor = when (category) {
-        PoiCategory.PARKING -> Color(0xFF0284C7)
-        PoiCategory.FUEL -> Color(0xFF0EA5E9)
-        PoiCategory.REST_AREA -> Color(0xFF059669)
-        PoiCategory.RESTAURANT -> Color(0xFF9333EA)
-        PoiCategory.CAMPING -> Color(0xFF10B981)
-        PoiCategory.EV_CHARGING -> Color(0xFF06B6D4)
-        PoiCategory.CITY_CENTER -> Color(0xFF475569)
+    val accentColor = when (category) {
+        PoiCategory.PARKING -> Color(0xFF38BDF8)
+        PoiCategory.FUEL -> Color(0xFF38BDF8)
+        PoiCategory.REST_AREA -> Color(0xFF34D399)
+        PoiCategory.RESTAURANT -> Color(0xFFC084FC)
+        PoiCategory.CAMPING -> Color(0xFF34D399)
+        PoiCategory.EV_CHARGING -> Color(0xFF22D3EE)
+        PoiCategory.CITY_CENTER -> Color(0xFF94A3B8)
     }
     val icon = when (category) {
-        PoiCategory.PARKING -> Icons.Default.LocalParking
-        PoiCategory.FUEL -> Icons.Default.LocalGasStation
-        PoiCategory.REST_AREA -> Icons.Default.Park
-        PoiCategory.RESTAURANT -> Icons.Default.Restaurant
-        PoiCategory.CAMPING -> Icons.Default.Cabin
-        PoiCategory.EV_CHARGING -> Icons.Default.EvStation
-        PoiCategory.CITY_CENTER -> Icons.Default.LocationCity
+        PoiCategory.PARKING -> Icons.Outlined.LocalParking
+        PoiCategory.FUEL -> Icons.Outlined.LocalGasStation
+        PoiCategory.REST_AREA -> Icons.Outlined.Park
+        PoiCategory.RESTAURANT -> Icons.Outlined.Restaurant
+        PoiCategory.CAMPING -> Icons.Outlined.Cabin
+        PoiCategory.EV_CHARGING -> Icons.Outlined.EvStation
+        PoiCategory.CITY_CENTER -> Icons.Outlined.LocationCity
     }
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
             .size(sizeDp.dp)
-            .background(bgColor, CircleShape)
-            .border(2.dp, Color.White, CircleShape),
+            .background(Color(0xFF0B1220), CircleShape)
+            .border(1.6.dp, accentColor, CircleShape),
     ) {
         Icon(
             imageVector = icon,
             contentDescription = category.name,
-            tint = Color.White,
+            tint = accentColor,
             modifier = Modifier.size((sizeDp * 0.56f).dp),
         )
     }

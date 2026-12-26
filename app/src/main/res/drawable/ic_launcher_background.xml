@@ -5,6 +5,8 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+
+    <!-- Smoked-obsidian dark-navy base gradient -->
     <path android:pathData="M0,0h108v108h-108z">
         <aapt:attr name="android:fillColor">
             <gradient
@@ -14,12 +16,44 @@
                 android:startY="0"
                 android:type="linear">
                 <item
-                    android:color="#FF0A2522"
+                    android:color="#FF080E1A"
                     android:offset="0.0" />
                 <item
-                    android:color="#FF134E4A"
+                    android:color="#FF0F1B30"
                     android:offset="1.0" />
             </gradient>
         </aapt:attr>
     </path>
+
+    <!-- Subtle ambient radial cyan glow behind the navigation chevron -->
+    <path android:pathData="M54,52 m-46,0 a46,46 0 1,0 92,0 a46,46 0 1,0 -92,0">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="54"
+                android:centerY="52"
+                android:gradientRadius="46"
+                android:type="radial">
+                <item
+                    android:color="#3D38BDF8"
+                    android:offset="0.0" />
+                <item
+                    android:color="#0038BDF8"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Delicate alpine topographic contour lines -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M0,30 C24,22 44,38 68,26 C84,18 96,24 108,20"
+        android:strokeAlpha="0.14"
+        android:strokeColor="#FF38BDF8"
+        android:strokeWidth="1.2" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M0,80 C28,68 48,86 78,72 C92,65 100,70 108,66"
+        android:strokeAlpha="0.14"
+        android:strokeColor="#FF38BDF8"
+        android:strokeWidth="1.2" />
 </vector>
