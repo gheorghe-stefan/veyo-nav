@@ -61,6 +61,12 @@ android {
         compose = true
         buildConfig = true
     }
+
+    testOptions {
+        unitTests.all {
+            it.useJUnitPlatform()
+        }
+    }
 }
 
 dependencies {
@@ -80,4 +86,9 @@ dependencies {
     implementation(libs.androidx.graphics.path)
     implementation(libs.maplibre.android.sdk)
     implementation(libs.valhalla.mobile)
+
+    testImplementation(libs.junit.jupiter.api)
+    testRuntimeOnly(libs.junit.jupiter.engine)
+    testRuntimeOnly(libs.junit.platform.launcher)
+    testImplementation(libs.kotlinx.coroutines.test)
 }

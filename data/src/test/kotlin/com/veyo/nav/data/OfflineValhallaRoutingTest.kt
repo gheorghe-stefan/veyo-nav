@@ -689,6 +689,45 @@ class OfflineValhallaRoutingTest {
         assertEquals(false, eurotunnel.isClosedAtArrival)
     }
 
+    @Test
+    fun buildRequestPayloadIncludesOriginHeadingAndToleranceWhenProvided() {
+        val engine = ValhallaOnlineRoutingEngine(
+            transport = object : ValhallaTransport {
+                override val isOffline: Boolean = true
+                override suspend fun route(requestJson: String): String = minimalValhallaRouteJson
+                override suspend fun traceAttributes(requestJson: String): String = "{}"
+            },
+        )
+        val payload = engine.buildRequestPayload(
+            RouteRequest(
+                vehicleProfile = VehicleProfile.defaultCar(),
+                waypoints = listOf(Waypoint(altstaetten, "Home"), Waypoint(bregenz, "Bregenz")),
+                originHeadingDegrees = 185.4,
+            ),
+        )
+        assertTrue(payload.contains("\"heading\":185"))
+        assertTrue(payload.contains("\"heading_tolerance\":60"))
+    }
+
+    @Test
+    fun sessionRepositoryPersistsAndRestoresPreferred3dTiltAcrossReinstalls() = runTest {
+        val tempFile = Files.createTempFile("veyo-session-tilt-", ".props").toFile()
+        try {
+            val writer = AtomicFileSessionRepository(tempFile)
+            writer.save(
+                NavigationSessionSnapshot(
+                    origin = altstaetten,
+                    preferred3dTiltDegrees = 43.5,
+                ),
+            )
+            val reader = AtomicFileSessionRepository(tempFile)
+            val loaded = reader.load()
+            assertEquals(43.5, loaded!!.preferred3dTiltDegrees, 0.01)
+        } finally {
+            tempFile.delete()
+        }
+    }
+
     private fun sampleRequest(): RouteRequest =
         RouteRequest(
             vehicleProfile = VehicleProfile.defaultCar(),

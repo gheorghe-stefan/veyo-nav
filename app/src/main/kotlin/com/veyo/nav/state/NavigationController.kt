@@ -44,6 +44,7 @@ import com.veyo.nav.domain.model.RouteRequest
 import com.veyo.nav.domain.model.RoutingEngineSource
 import com.veyo.nav.domain.model.SavedPlace
 import com.veyo.nav.domain.model.TollHandling
+import com.veyo.nav.domain.model.TrafficAvoidancePolicy
 import com.veyo.nav.domain.model.TrafficIncident
 import com.veyo.nav.domain.model.TrafficSeverity
 import com.veyo.nav.domain.model.TurnInstruction
@@ -170,6 +171,17 @@ data class SettingsDraft(
             tollHandling != base.tollHandling
 }
 
+/**
+ * Lightweight 30 Hz motion snapshot separated from [NavigationUiState] so high-frequency
+ * vehicle cursor & camera updates never trigger full-screen Jetpack Compose recompositions.
+ */
+data class VehicleMotionFrame(
+    val position: GeoPoint = NavigationUiState.DEFAULT_HOME_ORIGIN,
+    val bearingDegrees: Double = 0.0,
+    val alongTrackMeters: Double = 0.0,
+    val positionSource: PositionSource = PositionSource.GNSS,
+)
+
 data class NavigationUiState(
     val origin: GeoPoint = DEFAULT_HOME_ORIGIN,
     val destination: GeoPoint? = null,
@@ -239,6 +251,7 @@ data class NavigationUiState(
     val mapTheme: MapThemeMode = MapThemeMode.AUTO,
     val terrainHillshadeEnabled: Boolean = true,
     val autoZoomEnabled: Boolean = true,
+    val preferred3dTiltDegrees: Double = 58.0,
     val preferredProvider: MapProviderId = MapProviderId.MAPTILER,
     val mapTilerApiKey: String = "",
     val tomTomApiKey: String = "",
@@ -266,20 +279,13 @@ data class NavigationUiState(
     val isOriginRoutingCoveredOffline: Boolean = false,
     val isNetworkOffline: Boolean = false,
     val preferredPacksTab: Int = 0,
+    val cachedManeuverArrow: ManeuverArrowOverlay? = null,
 ) {
     val isActivelyNavigating: Boolean
         get() = isDemoDriving || (activeRoute != null && isLiveDrivingActive)
 
     val upcomingManeuverArrow: ManeuverArrowOverlay?
-        get() {
-            val route = activeRoute ?: return null
-            if (!isActivelyNavigating) return null
-            return RouteGeometry.upcomingManeuverArrow(
-                route = route,
-                currentDistanceMeters = demoProgressMeters,
-                maxLookaheadMeters = 650.0,
-            )
-        }
+        get() = cachedManeuverArrow
 
     fun toSettingsDraft(): SettingsDraft = SettingsDraft(
         activeVehicleType = vehicleProfile.type,
@@ -378,6 +384,8 @@ class NavigationController(
     private val corridorLandmarks: List<CorridorLandmark> = EuropeanCorridorCatalog.allLandmarks,
     private val onSpeakInstruction: (TurnInstruction) -> Unit = {},
     private val onLogEvent: (String, Map<String, Any?>) -> Unit = { _, _ -> },
+    private val clockMs: () -> Long = System::currentTimeMillis,
+    private val onRecordGnssTrace: (FusedPosition) -> Unit = {},
     private val simulator: SimulatedPositioningEngine = SimulatedPositioningEngine(),
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
 ) {
@@ -395,6 +403,20 @@ class NavigationController(
         ),
     )
     val uiState: StateFlow<NavigationUiState> = _uiState.asStateFlow()
+
+    private val _motionFrame = MutableStateFlow(VehicleMotionFrame())
+    val motionFrame: StateFlow<VehicleMotionFrame> = _motionFrame.asStateFlow()
+
+    private val trafficPolicy = TrafficAvoidancePolicy()
+    private val autoEvaluatedTrafficJamIds = LinkedHashSet<String>()
+    private var trafficDetourEvalJob: Job? = null
+    private var bannerDismissJob: Job? = null
+    private var lastArrowStepDistM: Double = -1_000.0
+    private var lastArrowRouteId: String? = null
+    private var lastHudSmoothSyncDistM: Double = -1_000.0
+    private var lastHudSmoothSyncMs: Long = 0L
+    private var lastDrGuidanceEvalMs: Long = 0L
+    private var lastSimEvalMs: Long = 0L
 
     private var lastPersistedProgressMeters: Double = 0.0
     private var lastRequestedDestination: GeoPoint? = null
@@ -429,9 +451,69 @@ class NavigationController(
         refreshOriginWeather()
     }
 
+    private fun publishMotionFrame(
+        position: GeoPoint,
+        bearingDegrees: Double,
+        alongTrackMeters: Double,
+        positionSource: PositionSource,
+    ) {
+        _motionFrame.value = VehicleMotionFrame(
+            position = position,
+            bearingDegrees = bearingDegrees,
+            alongTrackMeters = alongTrackMeters,
+            positionSource = positionSource,
+        )
+    }
+
+    private fun computeCachedArrow(route: Route?, progressMeters: Double, navigating: Boolean): ManeuverArrowOverlay? {
+        if (route == null || !navigating) {
+            lastArrowRouteId = null
+            lastArrowStepDistM = -1_000.0
+            return null
+        }
+        val currentCached = _uiState.value.cachedManeuverArrow
+        if (route.id == lastArrowRouteId && kotlin.math.abs(progressMeters - lastArrowStepDistM) < 40.0) {
+            return currentCached
+        }
+        lastArrowRouteId = route.id
+        lastArrowStepDistM = progressMeters
+        return RouteGeometry.upcomingManeuverArrow(
+            route = route,
+            currentDistanceMeters = progressMeters,
+            maxLookaheadMeters = 650.0,
+        )
+    }
+
+    fun on3dTiltGestureChanged(tiltDegrees: Double) {
+        val clamped = tiltDegrees.coerceIn(
+            com.veyo.nav.domain.model.NavigationCameraPolicy.MIN_3D_TILT_DEGREES,
+            com.veyo.nav.domain.model.NavigationCameraPolicy.MAX_3D_TILT_DEGREES,
+        )
+        _uiState.update { state ->
+            state.copy(
+                preferred3dTiltDegrees = clamped,
+                isCameraFollowing = if (state.isActivelyNavigating && state.cameraMode == CameraMode.THREE_D) {
+                    true
+                } else {
+                    state.isCameraFollowing
+                },
+            )
+        }
+        persistCurrentState()
+    }
+
+    fun logPerfSample(sample: Map<String, Any?>) {
+        onLogEvent("PERF_SAMPLE", sample)
+    }
+
+    fun logPerfDowngrade(tier: Int, reason: String) {
+        onLogEvent("PERF_AUTO_DOWNGRADE", mapOf("tier" to tier, "reason" to reason))
+    }
+
     private fun observeSimulator() {
         scope.launch {
             var lastDemoCorridorDist = -1_000.0
+            var lastDemoUiSyncMs = 0L
             simulator.playbackState.collect { playback ->
                 if (playback == null) return@collect
                 if (playback.isFinished) {
@@ -443,7 +525,14 @@ class NavigationController(
                         offRouteDetector.reset()
                         lastPersistedProgressMeters = 0.0
                         lastDemoCorridorDist = -1_000.0
+                        lastDemoUiSyncMs = 0L
                         val startBearing = RouteGeometry.sampleAlongRoute(finishedRoute, 0.0).bearingDegrees
+                        publishMotionFrame(
+                            finishedRoute.geometry.first(),
+                            startBearing,
+                            0.0,
+                            PositionSource.GNSS,
+                        )
                         _uiState.update { state ->
                             state.copy(
                                 vehiclePosition = finishedRoute.geometry.first(),
@@ -453,6 +542,7 @@ class NavigationController(
                                 currentSpeedKmh = 0,
                                 currentSpeedLimitKmh = finishedRoute.speedLimitAt(0.0),
                                 activeInstruction = null,
+                                cachedManeuverArrow = null,
                                 statusBanner = "Demo finished — reset to start",
                             )
                         }
@@ -463,8 +553,19 @@ class NavigationController(
                 if (playback.distanceMeters < lastDemoCorridorDist) {
                     lastDemoCorridorDist = -1_000.0
                 }
+                val nowMs = System.currentTimeMillis()
+                val curState = _uiState.value
+                val activelyMovingDemo = simulator.isPlaying.value && !playback.isFinished
+                val needsHudSync = kotlin.math.abs(playback.distanceMeters - lastDemoCorridorDist) >= 25.0 ||
+                    (nowMs - lastDemoUiSyncMs) >= 250L ||
+                    activelyMovingDemo != curState.isDemoDriving ||
+                    playback.speedKmh.toInt() != curState.currentSpeedKmh ||
+                    curState.visibleCorridorItems.isEmpty()
+                if (!needsHudSync) return@collect
+                lastDemoUiSyncMs = nowMs
+
                 _uiState.update { state ->
-                    val needsCorridorRebuild = kotlin.math.abs(playback.distanceMeters - lastDemoCorridorDist) >= 20.0 ||
+                    val needsCorridorRebuild = kotlin.math.abs(playback.distanceMeters - lastDemoCorridorDist) >= 25.0 ||
                         state.visibleCorridorItems.isEmpty()
                     val window = if (needsCorridorRebuild) {
                         lastDemoCorridorDist = playback.distanceMeters
@@ -480,11 +581,15 @@ class NavigationController(
                     } else {
                         null
                     }
-                    val activelyMovingDemo = simulator.isPlaying.value && !playback.isFinished
                     state.copy(
                         currentSpeedKmh = if (activelyMovingDemo) playback.speedKmh.toInt() else 0,
                         currentSpeedLimitKmh = playback.speedLimitKmh,
                         demoProgressMeters = playback.distanceMeters,
+                        cachedManeuverArrow = computeCachedArrow(
+                            state.activeRoute,
+                            playback.distanceMeters,
+                            activelyMovingDemo,
+                        ),
                         corridorWindowStartMeters = window?.windowStartMeters ?: state.corridorWindowStartMeters,
                         corridorAdaptiveHorizonMeters = window?.horizonMeters ?: state.corridorAdaptiveHorizonMeters,
                         corridorReachesDestination = window?.reachesDestination ?: state.corridorReachesDestination,
@@ -532,9 +637,18 @@ class NavigationController(
 
         // Only evaluate turn guidance, speak audio instructions, and trigger off-route rerouting
         // when the user has explicitly entered active navigation (Start or Demo Drive) — NEVER in planning mode!
+        // In Demo Mode (60 Hz ticks), throttle full polyline projections to 4 Hz so the Main thread stays silky.
         val activelyNavigating = route != null && state.isActivelyNavigating
-        val instruction = if (activelyNavigating) {
+        val shouldEvalSim = !isSimulated ||
+            position.source != state.positionSource ||
+            (now - lastSimEvalMs) >= 250L
+        if (activelyNavigating && isSimulated && shouldEvalSim) {
+            lastSimEvalMs = now
+        }
+        val instruction = if (activelyNavigating && shouldEvalSim) {
             guidanceArbiter.evaluate(route, position, now)
+        } else if (activelyNavigating) {
+            state.activeInstruction
         } else {
             null
         }
@@ -550,6 +664,7 @@ class NavigationController(
         val speedKmh = (position.speedMps * 3.6).toInt()
         if (!isSimulated) {
             if (activelyNavigating) {
+                onRecordGnssTrace(position)
                 val smoothed = motionSmoother.onGnssFix(route, position, state.destination, now)
                 val destName = state.destinationLabel ?: "your destination"
                 if (smoothed.hasArrived) {
@@ -587,15 +702,24 @@ class NavigationController(
                     maxHorizonMeters = state.corridorLookaheadMeters,
                 )
 
+                publishMotionFrame(
+                    position = smoothed.location,
+                    bearingDegrees = smoothed.bearingDegrees,
+                    alongTrackMeters = progress,
+                    positionSource = smoothed.positionSource,
+                )
+                lastHudSmoothSyncDistM = progress
+                lastHudSmoothSyncMs = now
                 _uiState.update { cur ->
                     cur.copy(
                         vehiclePosition = smoothed.location,
                         vehicleBearingDegrees = smoothed.bearingDegrees,
-                        positionSource = position.source,
+                        positionSource = smoothed.positionSource,
                         positionConfidence = position.confidence,
                         currentSpeedKmh = speedKmh,
                         currentSpeedLimitKmh = route.speedLimitAt(progress),
                         activeInstruction = if (cur.isActivelyNavigating) instruction else null,
+                        cachedManeuverArrow = computeCachedArrow(route, progress, cur.isActivelyNavigating),
                         demoProgressMeters = progress,
                         corridorWindowStartMeters = window.windowStartMeters,
                         corridorAdaptiveHorizonMeters = window.horizonMeters,
@@ -610,6 +734,12 @@ class NavigationController(
                     )
                 }
             } else {
+                publishMotionFrame(
+                    position = position.location,
+                    bearingDegrees = if (speedKmh >= 5) position.bearingDegrees else state.vehicleBearingDegrees,
+                    alongTrackMeters = state.demoProgressMeters,
+                    positionSource = position.source,
+                )
                 _uiState.update { cur ->
                     cur.copy(
                         origin = if (cur.activeRoute == null) position.location else cur.origin,
@@ -620,24 +750,32 @@ class NavigationController(
                         currentSpeedKmh = speedKmh,
                         currentSpeedLimitKmh = null,
                         activeInstruction = null,
+                        cachedManeuverArrow = null,
                         isOriginCoveredOffline = offlinePackManager.isPointCoveredOffline(position.location),
                         isOriginRoutingCoveredOffline = routingPackManager.isPointCoveredOffline(position.location),
                     )
                 }
             }
         } else {
-            _uiState.update {
-                it.copy(
-                    vehiclePosition = position.location,
-                    vehicleBearingDegrees = position.bearingDegrees,
-                    positionSource = position.source,
-                    positionConfidence = position.confidence,
-                    activeInstruction = if (it.isActivelyNavigating) instruction else null,
-                )
+            publishMotionFrame(
+                position = position.location,
+                bearingDegrees = position.bearingDegrees,
+                alongTrackMeters = state.demoProgressMeters,
+                positionSource = position.source,
+            )
+            // Keep HUD state decoupled from 30 fps simulated ticks unless instruction or source changed
+            if (position.source != state.positionSource || instruction?.id != state.activeInstruction?.id) {
+                _uiState.update {
+                    it.copy(
+                        positionSource = position.source,
+                        positionConfidence = position.confidence,
+                        activeInstruction = if (it.isActivelyNavigating) instruction else null,
+                    )
+                }
             }
         }
 
-        if (activelyNavigating && !state.isRouting) {
+        if (activelyNavigating && !state.isRouting && shouldEvalSim) {
             val offRoute = offRouteDetector.evaluate(route, position, now)
             if (offRoute.shouldReroute) {
                 onLogEvent("OFF_ROUTE", mapOf("crossTrackM" to offRoute.crossTrackMeters.toInt()))
@@ -648,23 +786,71 @@ class NavigationController(
 
     private fun startSmoothMotionTicker() {
         smoothTickerJob?.cancel()
+        lastHudSmoothSyncDistM = -1_000.0
+        lastHudSmoothSyncMs = 0L
+        lastDrGuidanceEvalMs = 0L
         smoothTickerJob = scope.launch {
             while (true) {
-                delay(33L)
+                delay(16L)
                 val s = _uiState.value
                 if (!s.isLiveDrivingActive || s.isDemoDriving) break
                 val route = s.activeRoute ?: break
-                val out = motionSmoother.tick(route, System.currentTimeMillis()) ?: continue
-                _uiState.update { cur ->
-                    if (!cur.isLiveDrivingActive || cur.activeRoute?.id != route.id) {
-                        cur
-                    } else {
-                        cur.copy(
-                            vehiclePosition = out.location,
-                            vehicleBearingDegrees = out.bearingDegrees,
-                            demoProgressMeters = out.alongTrackMeters,
-                            currentSpeedLimitKmh = route.speedLimitAt(out.alongTrackMeters),
+                val now = clockMs()
+                val out = motionSmoother.tick(route, now) ?: continue
+
+                // Always drive the 30 Hz MapLibre cursor & camera via decoupled StateFlow (zero HUD recomposition!)
+                publishMotionFrame(
+                    position = out.location,
+                    bearingDegrees = out.bearingDegrees,
+                    alongTrackMeters = out.alongTrackMeters,
+                    positionSource = out.positionSource,
+                )
+
+                val newLimit = route.speedLimitAt(out.alongTrackMeters)
+                val needsHudSync = out.positionSource != s.positionSource ||
+                    newLimit != s.currentSpeedLimitKmh ||
+                    kotlin.math.abs(out.alongTrackMeters - lastHudSmoothSyncDistM) >= 25.0 ||
+                    (now - lastHudSmoothSyncMs) >= 500L
+
+                if (needsHudSync) {
+                    lastHudSmoothSyncDistM = out.alongTrackMeters
+                    lastHudSmoothSyncMs = now
+                    val drInstruction = if (out.positionSource != PositionSource.GNSS &&
+                        (now - lastDrGuidanceEvalMs) >= 950L
+                    ) {
+                        lastDrGuidanceEvalMs = now
+                        guidanceArbiter.evaluate(
+                            route = route,
+                            position = FusedPosition(
+                                location = out.location,
+                                speedMps = (s.currentSpeedKmh / 3.6).coerceAtLeast(0.0),
+                                bearingDegrees = out.bearingDegrees,
+                                accuracyMeters = 25.0,
+                                confidence = if (out.positionSource == PositionSource.DEAD_RECKONING) 0.5 else 0.2,
+                                source = out.positionSource,
+                                timestampEpochMs = now,
+                            ),
+                            nowEpochMs = now,
                         )
+                    } else {
+                        null
+                    }
+                    _uiState.update { cur ->
+                        if (!cur.isLiveDrivingActive || cur.activeRoute?.id != route.id) {
+                            cur
+                        } else {
+                            cur.copy(
+                                positionSource = out.positionSource,
+                                demoProgressMeters = out.alongTrackMeters,
+                                currentSpeedLimitKmh = newLimit,
+                                activeInstruction = drInstruction ?: cur.activeInstruction,
+                                cachedManeuverArrow = computeCachedArrow(
+                                    route,
+                                    out.alongTrackMeters,
+                                    cur.isActivelyNavigating,
+                                ),
+                            )
+                        }
                     }
                 }
             }
@@ -682,6 +868,22 @@ class NavigationController(
         val wasPlayingDemo = state.isDemoDriving
         val wasLiveNavi = state.isLiveDrivingActive
         simulator.setOffRouteDriftActive(false)
+
+        // Preserve known severe jams on the previous route so intentionally exiting onto a parallel
+        // secondary road (e.g. National 13 bypassing A13) does not pull the driver back into the jam!
+        val prevRoute = state.activeRoute
+        val preservedJamPoints = if (prevRoute != null) {
+            state.activeTrafficIncidents
+                .filter { it.severity == TrafficSeverity.SEVERE && trafficPolicy.isActionableJam(it, isHighway = true) }
+                .flatMap { interiorSamplePoints(it) }
+                .filter { pt -> RouteGeometry.distanceMeters(pt, fromLocation) > 250.0 }
+                .distinct()
+                .take(8)
+        } else {
+            emptyList()
+        }
+        val heading = if (state.currentSpeedKmh >= 10) state.vehicleBearingDegrees else null
+
         _uiState.update {
             it.copy(
                 origin = fromLocation,
@@ -693,8 +895,10 @@ class NavigationController(
             destination = dest,
             intermediateWaypoints = state.intermediateWaypoints,
             label = state.destinationLabel,
+            excludedLocations = preservedJamPoints,
             autoStartDemo = wasPlayingDemo,
             autoStartLiveNavi = wasLiveNavi,
+            originHeadingDegrees = heading,
         )
     }
 
@@ -871,6 +1075,10 @@ class NavigationController(
                     enabledCorridorTypes = saved.enabledCorridorTypes,
                     terrainHillshadeEnabled = saved.terrainHillshadeEnabled,
                     autoZoomEnabled = saved.autoZoomEnabled,
+                    preferred3dTiltDegrees = saved.preferred3dTiltDegrees.coerceIn(
+                        com.veyo.nav.domain.model.NavigationCameraPolicy.MIN_3D_TILT_DEGREES,
+                        com.veyo.nav.domain.model.NavigationCameraPolicy.MAX_3D_TILT_DEGREES,
+                    ),
                     mapTheme = saved.mapTheme,
                     preferredProvider = saved.preferredProvider,
                     mapTilerApiKey = apiKey,
@@ -1047,6 +1255,8 @@ class NavigationController(
         autoClosureRerouteAttempts = 0
         autoAvoidedCrossingKeys.clear()
         autoCrossingRerouteAttempts = 0
+        autoEvaluatedTrafficJamIds.clear()
+        trafficDetourEvalJob?.cancel()
         _uiState.update {
             it.copy(
                 pendingMapTap = null,
@@ -1385,14 +1595,17 @@ class NavigationController(
         autoStartLiveNavi: Boolean = false,
         postRouteStatusBanner: String? = null,
         rollbackAvoidedOnError: List<AvoidedRouteSection>? = null,
+        originHeadingDegrees: Double? = null,
     ) {
         routingJob?.cancel()
         detourCountdownJob?.cancel()
+        trafficDetourEvalJob?.cancel()
         if (lastRequestedDestination != null && lastRequestedDestination != destination) {
             autoAvoidedClosureIds.clear()
             autoClosureRerouteAttempts = 0
             autoAvoidedCrossingKeys.clear()
             autoCrossingRerouteAttempts = 0
+            autoEvaluatedTrafficJamIds.clear()
         }
         lastRequestedDestination = destination
         lastRequestedIntermediateWaypoints = intermediateWaypoints
@@ -1441,6 +1654,7 @@ class NavigationController(
                         allowRailFerries = baseAllowFerries && !avoidCarTrains,
                         excludedLocations = combinedExclusions,
                         optimization = state.routeOptimization,
+                        originHeadingDegrees = originHeadingDegrees,
                     ),
                 )
             } catch (err: OnlineRoutingServerException) {
@@ -1551,7 +1765,7 @@ class NavigationController(
             } else if (autoStartDemo) {
                 "Rerouted — resuming navigation"
             } else {
-                label?.let { "Route to $it" }
+                null
             }
 
             val isNavigatingNow = autoStartDemo || autoStartLiveNavi
@@ -1949,6 +2163,45 @@ class NavigationController(
                             )
                             return@collect
                         }
+
+                        // Evaluate severe (red) jams using city vs highway detour policy
+                        val actionableJam = incidents
+                            .asSequence()
+                            .filter { inc ->
+                                inc.severity == TrafficSeverity.SEVERE &&
+                                    inc.id !in autoEvaluatedTrafficJamIds
+                            }
+                            .mapNotNull { inc ->
+                                val pts = interiorSamplePoints(inc)
+                                val nearTerminal = pts.any { pt ->
+                                    RouteGeometry.distanceMeters(pt, state.origin) <= 250.0 ||
+                                        RouteGeometry.distanceMeters(pt, dest) <= 250.0
+                                }
+                                if (nearTerminal) return@mapNotNull null
+                                val along = pts.mapNotNull { pt ->
+                                    val proj = RouteGeometry.projectOntoRoute(route, pt)
+                                    if (proj.crossTrackMeters <= 60.0 &&
+                                        proj.alongTrackMeters >= (state.demoProgressMeters - 50.0)
+                                    ) {
+                                        proj.alongTrackMeters
+                                    } else {
+                                        null
+                                    }
+                                }.minOrNull() ?: return@mapNotNull null
+                                val isHighway = (route.speedLimitAt(along) ?: 100) >= 90
+                                if (trafficPolicy.isActionableJam(inc, isHighway)) {
+                                    Triple(inc, along, isHighway)
+                                } else {
+                                    null
+                                }
+                            }
+                            .minByOrNull { it.second }
+
+                        if (actionableJam != null && state.detourProposal == null) {
+                            val (jam, _, isHighway) = actionableJam
+                            autoEvaluatedTrafficJamIds += jam.id
+                            evaluateSevereJamDetour(route, jam, isHighway)
+                        }
                     }
                 }
             }.onFailure { err ->
@@ -1967,6 +2220,111 @@ class NavigationController(
                         liveTrafficSummary = "TomTom unavailable — using local corridor only",
                     )
                 }
+            }
+        }
+    }
+
+    private fun evaluateSevereJamDetour(
+        route: Route,
+        jam: TrafficIncident,
+        isHighway: Boolean,
+    ) {
+        trafficDetourEvalJob?.cancel()
+        trafficDetourEvalJob = scope.launch {
+            val state = _uiState.value
+            val dest = state.destination ?: return@launch
+            if (state.activeRoute?.id != route.id) return@launch
+
+            val jamExcludes = interiorSamplePoints(jam)
+            val existingExcludes = state.avoidedRouteSections
+                .filter { it.type != CorridorItemType.CAR_TRAIN }
+                .flatMap { it.excludePoints }
+            val startPt = if (state.isActivelyNavigating) state.vehiclePosition else state.origin
+            val detourResult = runCatching {
+                routingEngine.calculateRoutes(
+                    RouteRequest(
+                        vehicleProfile = state.vehicleProfile,
+                        waypoints = listOf(
+                            Waypoint(startPt, "Current"),
+                            Waypoint(dest, state.destinationLabel ?: "Destination"),
+                        ),
+                        jurisdictionPolicy = EuropeanJurisdictions.policyFor(
+                            defaultHandling = state.tollHandling,
+                            countryOverrides = state.countryTollOverrides,
+                        ),
+                        allowFerries = state.vehicleProfile.ferryPreference != FerryPreference.AVOID &&
+                            state.avoidedRouteSections.none { it.type == CorridorItemType.FERRY },
+                        allowRailFerries = state.vehicleProfile.ferryPreference != FerryPreference.AVOID &&
+                            state.avoidedRouteSections.none { it.type == CorridorItemType.CAR_TRAIN },
+                        excludedLocations = (existingExcludes + jamExcludes).distinct(),
+                        maxAlternatives = 0,
+                        optimization = state.routeOptimization,
+                        originHeadingDegrees = if (state.isActivelyNavigating && state.currentSpeedKmh >= 10) {
+                            state.vehicleBearingDegrees
+                        } else {
+                            null
+                        },
+                    ),
+                )
+            }.getOrNull() ?: return@launch
+
+            val cur = _uiState.value
+            if (cur.activeRoute?.id != route.id || cur.isRouting) return@launch
+
+            val remainingRatio = (cur.remainingDistanceMeters / route.totalDistanceMeters.coerceAtLeast(1.0))
+                .coerceIn(0.0, 1.0)
+            val remainingSec = (route.estimatedDurationSeconds * remainingRatio).toLong().coerceAtLeast(1L)
+            val jamDelaySec = trafficPolicy.effectiveDelaySeconds(jam)
+            val decision = trafficPolicy.evaluateDetour(
+                remainingRouteSec = remainingSec,
+                jamDelaySec = jamDelaySec,
+                detourDurationSec = detourResult.primary.estimatedDurationSeconds,
+                isHighway = isHighway,
+            )
+            if (!decision.shouldDetour) return@launch
+
+            onLogEvent(
+                "TRAFFIC_DETOUR_FOUND",
+                mapOf(
+                    "isHighway" to isHighway,
+                    "delaySec" to jamDelaySec,
+                    "savedSec" to decision.estimatedSavedSeconds,
+                    "label" to jam.description.take(40),
+                ),
+            )
+            val savedMin = (decision.estimatedSavedSeconds / 60L).coerceAtLeast(1L)
+            if (!cur.isActivelyNavigating) {
+                val previousAvoided = cur.avoidedRouteSections
+                val avoidedJam = AvoidedRouteSection(
+                    id = jam.id,
+                    label = "Jam: ${cleanClosureLabel(jam.description)}",
+                    type = CorridorItemType.TRAFFIC,
+                    excludePoints = jamExcludes,
+                    isAutoAvoided = true,
+                    lengthMeters = jam.lengthMeters,
+                )
+                _uiState.update { s ->
+                    s.copy(
+                        avoidedRouteSections = previousAvoided.filterNot { it.id == avoidedJam.id } + avoidedJam,
+                        statusBanner = "Heavy traffic ahead — bypassing (saves ~$savedMin min)",
+                    )
+                }
+                calculateRouteTo(
+                    destination = dest,
+                    intermediateWaypoints = cur.intermediateWaypoints,
+                    label = cur.destinationLabel,
+                    postRouteStatusBanner = "Bypassed traffic jam (saves ~$savedMin min)",
+                    rollbackAvoidedOnError = previousAvoided,
+                )
+            } else {
+                startDetourCountdown(
+                    DetourProposal(
+                        incident = jam,
+                        detourRoute = detourResult.primary,
+                        timeSavedSeconds = decision.estimatedSavedSeconds,
+                        remainingCountdownSeconds = 5,
+                    ),
+                )
             }
         }
     }
@@ -2068,7 +2426,7 @@ class NavigationController(
 
                 val fraction = (item.routeDistanceMeters / route.totalDistanceMeters.coerceAtLeast(1.0)).coerceIn(0.0, 1.0)
                 val etaSec = (route.estimatedDurationSeconds * fraction).toLong()
-                val arrivalEpochSec = (System.currentTimeMillis() / 1000L) + etaSec
+                val arrivalEpochSec = (clockMs() / 1000L) + etaSec
 
                 val next = runCatching {
                     provider.fetchNextDeparture(
@@ -2805,6 +3163,9 @@ class NavigationController(
         autoClosureRerouteAttempts = 0
         autoAvoidedCrossingKeys.clear()
         autoCrossingRerouteAttempts = 0
+        autoEvaluatedTrafficJamIds.clear()
+        trafficDetourEvalJob?.cancel()
+        bannerDismissJob?.cancel()
         lastPersistedProgressMeters = 0.0
         _uiState.update { state ->
             state.copy(
@@ -3605,6 +3966,7 @@ class NavigationController(
             enabledCorridorTypes = state.enabledCorridorTypes,
             terrainHillshadeEnabled = state.terrainHillshadeEnabled,
             autoZoomEnabled = state.autoZoomEnabled,
+            preferred3dTiltDegrees = state.preferred3dTiltDegrees,
             routeOptimization = state.routeOptimization,
             savedPlaces = state.savedPlaces,
             isLiveNavigationActive = state.isLiveDrivingActive,

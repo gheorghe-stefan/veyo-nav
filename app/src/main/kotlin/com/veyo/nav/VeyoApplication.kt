@@ -31,6 +31,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import org.maplibre.android.MapLibre
+import org.maplibre.android.offline.OfflineManager
 import java.io.File
 
 /**
@@ -57,6 +59,13 @@ class VeyoApplication : Application() {
 
         telemetryLogger = DriveTelemetryLogger(applicationContext).also {
             it.installCrashHandler()
+        }
+        // Keep downloaded Terrarium DEM terrain tiles cached persistently (256 MB) so Alpine
+        // hillshade stays available offline forever without re-downloading.
+        runCatching {
+            MapLibre.getInstance(applicationContext)
+            OfflineManager.getInstance(applicationContext)
+                .setMaximumAmbientCacheSize(256L * 1024L * 1024L, null)
         }
         liveGnssEngine = AndroidGnssPositioningEngine(applicationContext)
         val speaker = VoiceGuidanceSpeaker(applicationContext)
@@ -132,6 +141,9 @@ class VeyoApplication : Application() {
             defaultTomTomApiKey = BuildConfig.DEFAULT_TOMTOM_API_KEY,
             onSpeakInstruction = { instruction -> speaker.speak(instruction) },
             onLogEvent = { event, extras -> telemetryLogger.logEvent(event, extras) },
+            onRecordGnssTrace = { pos ->
+                telemetryLogger.recordGnssTrace(pos, liveGnssEngine.currentUsedSatellites)
+            },
             simulator = SimulatedPositioningEngine(kinematics = nativeKinematics),
         )
 

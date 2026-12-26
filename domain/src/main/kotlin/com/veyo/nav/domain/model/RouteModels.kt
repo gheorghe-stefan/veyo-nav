@@ -25,6 +25,7 @@ data class RouteRequest(
     val maxAlternatives: Int = MAX_ALTERNATIVES,
     val excludedLocations: List<GeoPoint> = emptyList(),
     val optimization: RouteOptimization = RouteOptimization.FASTEST,
+    val originHeadingDegrees: Double? = null,
 ) {
     init {
         require(waypoints.size >= 2) {

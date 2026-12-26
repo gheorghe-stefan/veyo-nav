@@ -13,10 +13,11 @@ class VehiclePrismGeometryTest {
     private val center = GeoPoint(47.377, 9.546)
 
     @Test
-    fun buildMeshGeneratesClosedSteppedSlicesAndSculptedHump() {
+    fun buildMeshGeneratesSleekFourSliceUniformHeightPrismWithGlowHalo() {
         val mesh = VehiclePrismGeometry.buildMesh(center, bearingDegrees = 0.0, zoom = 16.0, PositionSource.GNSS)
 
-        assertEquals(13, mesh.slices.size)
+        assertEquals(4, mesh.slices.size)
+        assertEquals("#38BDF8", mesh.haloColorHex)
         assertTrue(mesh.shadowRing.size >= 4)
         assertEquals(mesh.shadowRing.first(), mesh.shadowRing.last())
 
@@ -27,9 +28,13 @@ class VehiclePrismGeometryTest {
             assertTrue(slice.heightMeters > slice.baseMeters)
         }
 
+        // Left and right prism halves share identical uniform height (no stepped layers)
+        assertEquals(mesh.slices[1].baseMeters, mesh.slices[2].baseMeters, 1e-6)
+        assertEquals(mesh.slices[1].heightMeters, mesh.slices[2].heightMeters, 1e-6)
+
         val plinthHeight = mesh.slices.first().heightMeters
         val peakHeight = mesh.slices.maxOf { it.heightMeters }
-        assertTrue(peakHeight > plinthHeight * 5.0)
+        assertTrue(peakHeight > plinthHeight * 3.0)
     }
 
     @Test
@@ -54,13 +59,14 @@ class VehiclePrismGeometryTest {
     }
 
     @Test
-    fun positionSourcesUseDistinctColorPalettes() {
-        val gnssColor = VehiclePrismGeometry.buildMesh(center, 0.0, 16.0, PositionSource.GNSS).slices[1].colorHex
-        val drColor = VehiclePrismGeometry.buildMesh(center, 0.0, 16.0, PositionSource.DEAD_RECKONING).slices[1].colorHex
-        val lostColor = VehiclePrismGeometry.buildMesh(center, 0.0, 16.0, PositionSource.LOST).slices[1].colorHex
+    fun gnssUsesCyanGlowAndDrOrLostUseGrayPalette() {
+        val gnss = VehiclePrismGeometry.buildMesh(center, 0.0, 16.0, PositionSource.GNSS)
+        val dr = VehiclePrismGeometry.buildMesh(center, 0.0, 16.0, PositionSource.DEAD_RECKONING)
+        val lost = VehiclePrismGeometry.buildMesh(center, 0.0, 16.0, PositionSource.LOST)
 
-        assertNotEquals(gnssColor, drColor)
-        assertNotEquals(drColor, lostColor)
-        assertNotEquals(gnssColor, lostColor)
+        assertNotEquals(gnss.slices[1].colorHex, dr.slices[1].colorHex)
+        assertEquals(dr.slices[1].colorHex, lost.slices[1].colorHex)
+        assertEquals("#64748B", dr.haloColorHex)
+        assertEquals("#64748B", lost.haloColorHex)
     }
 }

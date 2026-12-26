@@ -21,6 +21,10 @@ data class CameraTargetState(
  */
 object NavigationCameraPolicy {
 
+    const val MIN_3D_TILT_DEGREES = 20.0
+    const val MAX_3D_TILT_DEGREES = 65.0
+    const val DEFAULT_3D_TILT_DEGREES = 58.0
+
     private val SPEED_KNOTS_KMH = doubleArrayOf(30.0, 50.0, 80.0, 100.0, 120.0)
     private val ZOOM_3D_KNOTS = doubleArrayOf(17.7, 17.1, 16.4, 15.8, 15.2)
     private val ZOOM_2D_KNOTS = doubleArrayOf(16.8, 16.2, 15.4, 14.8, 14.2)
@@ -37,12 +41,14 @@ object NavigationCameraPolicy {
         upcomingManeuver: ManeuverType?,
         distanceToManeuverMeters: Double?,
         autoZoomEnabled: Boolean = true,
+        preferred3dTiltDegrees: Double? = null,
     ): CameraTargetState {
         val is3d = cameraMode == CameraMode.THREE_D
+        val clampedPreferred = preferred3dTiltDegrees?.coerceIn(MIN_3D_TILT_DEGREES, MAX_3D_TILT_DEGREES)
         if (!autoZoomEnabled) {
             return CameraTargetState(
                 zoom = if (is3d) 16.9 else 15.9,
-                tiltDegrees = if (is3d) 60.0 else 0.0,
+                tiltDegrees = if (is3d) (clampedPreferred ?: 60.0) else 0.0,
             )
         }
 
@@ -53,7 +59,7 @@ object NavigationCameraPolicy {
             ys = if (is3d) ZOOM_3D_KNOTS else ZOOM_2D_KNOTS,
         )
         val baseTilt = if (is3d) {
-            interpolatePiecewise(clampedSpeed, SPEED_KNOTS_KMH, TILT_3D_KNOTS)
+            clampedPreferred ?: interpolatePiecewise(clampedSpeed, SPEED_KNOTS_KMH, TILT_3D_KNOTS)
         } else {
             0.0
         }
@@ -98,7 +104,8 @@ object NavigationCameraPolicy {
             baseZoom
         }
         val finalTilt = if (is3d) {
-            baseTilt + (maneuverTilt3d - baseTilt) * blend
+            val targetManeuverTilt = minOf(baseTilt, maneuverTilt3d)
+            baseTilt + (targetManeuverTilt - baseTilt) * blend
         } else {
             0.0
         }

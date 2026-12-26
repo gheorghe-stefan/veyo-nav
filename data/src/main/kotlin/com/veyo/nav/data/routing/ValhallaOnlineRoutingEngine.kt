@@ -365,11 +365,17 @@ class ValhallaOnlineRoutingEngine(
     ): String {
         val root = JsonObject()
         val locations = JsonArray()
-        request.waypoints.forEach { wp ->
+        request.waypoints.forEachIndexed { idx, wp ->
             locations.add(
                 JsonObject().apply {
                     addProperty("lat", wp.location.latitude)
                     addProperty("lon", wp.location.longitude)
+                    val heading = request.originHeadingDegrees
+                    if (idx == 0 && heading != null && heading.isFinite()) {
+                        val headingInt = ((heading.roundToLong().toInt() % 360) + 360) % 360
+                        addProperty("heading", headingInt)
+                        addProperty("heading_tolerance", 60)
+                    }
                 },
             )
         }

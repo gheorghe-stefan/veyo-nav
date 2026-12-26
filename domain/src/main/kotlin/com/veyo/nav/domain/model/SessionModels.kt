@@ -48,6 +48,7 @@ data class NavigationSessionSnapshot(
     val enabledCorridorTypes: Set<CorridorItemType> = CorridorItemType.entries.toSet(),
     val terrainHillshadeEnabled: Boolean = true,
     val autoZoomEnabled: Boolean = true,
+    val preferred3dTiltDegrees: Double = 58.0,
     val routeOptimization: RouteOptimization = RouteOptimization.FASTEST,
     val savedPlaces: List<SavedPlace> = emptyList(),
     val isLiveNavigationActive: Boolean = false,

@@ -142,4 +142,74 @@ class RouteMotionSmootherTest {
         assertNull(straightRoute.speedLimitAt(500.0))
         assertEquals(80, straightRoute.speedLimitAt(750.0))
     }
+
+    @Test
+    fun `tunnel dead reckoning continues smoothly past 3s and 30s without freezing`() {
+        val tunnelRoute = Route(
+            id = "tunnel-r1",
+            geometry = listOf(
+                GeoPoint(47.0000, 9.5000),
+                GeoPoint(47.0500, 9.5000), // ~5.5 km north
+            ),
+            totalDistanceMeters = 5_500.0,
+            estimatedDurationSeconds = 250L,
+            steps = emptyList(),
+            speedLimits = listOf(SpeedLimitSegment(0.0, 5_500.0, 80)),
+            dynamicCorridorItems = listOf(
+                CorridorTimelineItem(
+                    id = "tun-1",
+                    type = CorridorItemType.TUNNEL,
+                    routeDistanceMeters = 500.0,
+                    label = "Gotschnatunnel",
+                    lengthMeters = 4_200.0,
+                ),
+            ),
+        )
+        val smoother = RouteMotionSmoother()
+        val portalPt = RouteGeometry.sampleAlongRoute(tunnelRoute, 490.0).location
+        val portalFix = FusedPosition(
+            location = portalPt,
+            bearingDegrees = 0.0,
+            speedMps = 20.0, // 72 km/h
+            accuracyMeters = 5.0,
+            source = PositionSource.GNSS,
+            confidence = 1.0,
+            timestampEpochMs = 1_000L,
+        )
+        smoother.onGnssFix(tunnelRoute, portalFix, tunnelRoute.geometry.last(), 1_000L)
+
+        var lastAlong = 490.0
+        var lastOut: SmoothedMotionOutput? = null
+        // Simulate 30 s of complete GNSS dropout inside tunnel at 200 ms ticks
+        for (i in 1..150) {
+            val now = 1_000L + i * 200L
+            val out = smoother.tick(tunnelRoute, now)!!
+            assertTrue(out.alongTrackMeters > lastAlong)
+            lastAlong = out.alongTrackMeters
+            lastOut = out
+        }
+        assertEquals(PositionSource.DEAD_RECKONING, lastOut!!.positionSource)
+        assertTrue(lastAlong > 1_000.0)
+    }
+
+    @Test
+    fun `open-sky GPS dropout coasts briefly then switches to LOST`() {
+        val smoother = RouteMotionSmoother()
+        val fix = FusedPosition(
+            location = GeoPoint(47.3869, 9.5180),
+            bearingDegrees = 0.0,
+            speedMps = 10.0,
+            accuracyMeters = 5.0,
+            source = PositionSource.GNSS,
+            confidence = 1.0,
+            timestampEpochMs = 1_000L,
+        )
+        smoother.onGnssFix(straightRoute, fix, straightRoute.geometry.last(), 1_000L)
+
+        val drOut = smoother.tick(straightRoute, 5_000L)!!
+        assertEquals(PositionSource.DEAD_RECKONING, drOut.positionSource)
+
+        val lostOut = smoother.tick(straightRoute, 15_000L)!!
+        assertEquals(PositionSource.LOST, lostOut.positionSource)
+    }
 }

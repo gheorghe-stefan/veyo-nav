@@ -60,6 +60,7 @@ class DefaultGuidanceArbiter(
         }
 
         val text = formatInstruction(step, distanceToManeuver, stage, mergedHint)
+        val displayText = formatDisplayText(step, stage, mergedHint)
         val priority = when (stage) {
             PromptStage.ARRIVE -> GuidancePriority.CRITICAL
             PromptStage.ACTION_80M -> GuidancePriority.HIGH
@@ -87,6 +88,7 @@ class DefaultGuidanceArbiter(
             text = text,
             priority = priority,
             shouldSpeak = shouldSpeak,
+            displayText = displayText,
         )
     }
 
@@ -150,6 +152,21 @@ class DefaultGuidanceArbiter(
         } else {
             base
         }
+    }
+
+    private fun formatDisplayText(
+        step: RouteStep,
+        stage: PromptStage,
+        mergedSuffix: String?,
+    ): String {
+        if (stage == PromptStage.ARRIVE) return "Arrive at destination"
+        val core = step.instructionHint
+            ?.takeIf { it.isNotBlank() }
+            ?.replace(Regex("^In \\d+ (meters|m|km),\\s*", RegexOption.IGNORE_CASE), "")
+            ?.replace(Regex("\\.\\s*$"), "")
+            ?: shortPhrase(step)
+        val capitalized = core.replaceFirstChar { it.uppercaseChar() }
+        return if (mergedSuffix != null) "$capitalized, $mergedSuffix" else capitalized
     }
 
     private fun shortPhrase(step: RouteStep): String {

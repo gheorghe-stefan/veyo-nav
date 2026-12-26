@@ -35,7 +35,7 @@ class SimulatedPositioningEngine(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
     private val stepper: RoutePlaybackStepper = RoutePlaybackStepper(),
     kinematics: DeadReckoningKinematics = DefaultDeadReckoningKinematics,
-    private val tickIntervalMs: Long = 33L,
+    private val tickIntervalMs: Long = 16L,
 ) : IPositioningEngine {
 
     private val deadReckoningEngine = TunnelDeadReckoningEngine(kinematics = kinematics)
@@ -88,7 +88,7 @@ class SimulatedPositioningEngine(
         emitGnss(updated)
     }
 
-    private fun smoothBearing(targetDeg: Double, alpha: Double = 0.24): Double {
+    private fun smoothBearing(targetDeg: Double, alpha: Double = 0.14): Double {
         val prev = smoothedBearingDegrees
         if (prev == null) {
             val norm = ((targetDeg % 360.0) + 360.0) % 360.0

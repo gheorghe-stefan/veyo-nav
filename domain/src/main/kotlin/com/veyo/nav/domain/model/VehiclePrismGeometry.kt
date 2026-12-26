@@ -1,9 +1,7 @@
 package com.veyo.nav.domain.model
 
-import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.pow
-import kotlin.math.roundToInt
 import kotlin.math.sin
 
 data class VehiclePrismSlice(
@@ -16,16 +14,16 @@ data class VehiclePrismSlice(
 data class VehiclePrismMesh(
     val shadowRing: List<GeoPoint>,
     val slices: List<VehiclePrismSlice>,
+    val haloColorHex: String = "#38BDF8",
 )
 
 /**
- * Pure-Kotlin generator for a true 3D faceted TomTom-style chevron prism ("hump") cursor
- * rendered via MapLibre's GPU `FillExtrusionLayer`. Scales inversely with map zoom so the
- * cursor stays a consistent screen size while rising into a sculpted 3D ridge when tilted.
+ * Pure-Kotlin generator for a sleek, uniform-height 3D triangular/chevron prism cursor
+ * (no stepped wedding-cake layers) rendered via MapLibre's GPU `FillExtrusionLayer` with
+ * a glowing cyan road halo underneath (or cool metallic gray when GPS is lost).
  */
 object VehiclePrismGeometry {
-    private const val STEPS = 6
-    private const val DEFAULT_RADIUS_DP = 23.0
+    private const val DEFAULT_RADIUS_DP = 24.0
     private const val METERS_PER_DEGREE_LAT = 111_320.0
     private const val EQUATOR_METERS_PER_DP_Z0 = 78_271.517
 
@@ -56,119 +54,113 @@ object VehiclePrismGeometry {
             )
         }
 
-        // Ground drop shadow (slightly larger & offset to the bottom-right in local cursor space)
-        val shadowOffsetX = 0.10 * radius
-        val shadowOffsetY = -0.14 * radius
-        val shadowScale = 1.12 * radius
-        val shadowNose = toGeoPoint(shadowOffsetX, shadowOffsetY + 1.15 * shadowScale)
+        // Soft glowing road halo beneath the prism (1.28x radius, centered slightly aft)
+        val haloOffsetY = -0.06 * radius
+        val haloScale = 1.28 * radius
+        val haloNose = toGeoPoint(0.0, haloOffsetY + 1.15 * haloScale)
         val shadowRing = listOf(
-            shadowNose,
-            toGeoPoint(shadowOffsetX + 0.90 * shadowScale, shadowOffsetY - 0.84 * shadowScale),
-            toGeoPoint(shadowOffsetX, shadowOffsetY - 0.36 * shadowScale),
-            toGeoPoint(shadowOffsetX - 0.90 * shadowScale, shadowOffsetY - 0.84 * shadowScale),
-            shadowNose,
+            haloNose,
+            toGeoPoint(0.90 * haloScale, haloOffsetY - 0.84 * haloScale),
+            toGeoPoint(0.0, haloOffsetY - 0.36 * haloScale),
+            toGeoPoint(-0.90 * haloScale, haloOffsetY - 0.84 * haloScale),
+            haloNose,
         )
 
-        val (leftBase, leftPeak, rightBase, rightPeak) = paletteFor(positionSource)
+        val palette = paletteFor(positionSource)
 
-        val slices = ArrayList<VehiclePrismSlice>(1 + STEPS * 2)
+        val baseH = 0.12 * radius
+        val prismH = 0.44 * radius
+        val spineH = 0.48 * radius
 
-        // 1. Crisp white outer plinth for strong road contrast in day & night themes
-        val plinthNose = toGeoPoint(0.0, 1.18 * radius)
-        slices += VehiclePrismSlice(
-            ring = listOf(
-                plinthNose,
-                toGeoPoint(0.94 * radius, -0.86 * radius),
-                toGeoPoint(0.0, -0.36 * radius),
-                toGeoPoint(-0.94 * radius, -0.86 * radius),
-                plinthNose,
+        val plinthScale = 1.04 * radius
+        val plinthNose = toGeoPoint(0.0, 1.18 * plinthScale)
+        val plinthRing = listOf(
+            plinthNose,
+            toGeoPoint(0.92 * plinthScale, -0.84 * plinthScale),
+            toGeoPoint(0.0, -0.34 * plinthScale),
+            toGeoPoint(-0.92 * plinthScale, -0.84 * plinthScale),
+            plinthNose,
+        )
+
+        val nose = toGeoPoint(0.0, 1.15 * radius)
+        val notch = toGeoPoint(0.0, -0.36 * radius)
+        val leftWing = toGeoPoint(-0.88 * radius, -0.84 * radius)
+        val rightWing = toGeoPoint(0.88 * radius, -0.84 * radius)
+
+        val spineHalfW = 0.10 * radius
+        val spineNose = toGeoPoint(0.0, 1.02 * radius)
+        val spineNotch = toGeoPoint(0.0, -0.26 * radius)
+        val spineRing = listOf(
+            spineNose,
+            toGeoPoint(spineHalfW, 0.05 * radius),
+            spineNotch,
+            toGeoPoint(-spineHalfW, 0.05 * radius),
+            spineNose,
+        )
+
+        val slices = listOf(
+            // 0: Backlit base rim plinth
+            VehiclePrismSlice(
+                ring = plinthRing,
+                baseMeters = 0.0,
+                heightMeters = baseH,
+                colorHex = palette.plinthHex,
             ),
-            baseMeters = 0.0,
-            heightMeters = 0.12 * radius,
-            colorHex = "#FFFFFF",
+            // 1: Left sunlit uniform-height prism half
+            VehiclePrismSlice(
+                ring = listOf(nose, notch, leftWing, nose),
+                baseMeters = baseH,
+                heightMeters = prismH,
+                colorHex = palette.leftHex,
+            ),
+            // 2: Right shaded uniform-height prism half
+            VehiclePrismSlice(
+                ring = listOf(nose, rightWing, notch, nose),
+                baseMeters = baseH,
+                heightMeters = prismH,
+                colorHex = palette.rightHex,
+            ),
+            // 3: Subtle glowing center ridge highlight
+            VehiclePrismSlice(
+                ring = spineRing,
+                baseMeters = prismH,
+                heightMeters = spineH,
+                colorHex = palette.spineHex,
+            ),
         )
-
-        // 2. Stepped 3D convex hump facets (left sunlit crest + right shaded crest)
-        fun zAt(t: Double): Double = radius * (0.12 + 0.72 * sin(t * PI / 2.0))
-
-        for (k in 0 until STEPS) {
-            val t0 = k.toDouble() / STEPS
-            val t1 = (k + 1).toDouble() / STEPS
-            val tMid = (t0 + t1) * 0.5
-
-            val baseM = zAt(t0)
-            val heightM = zAt(t1)
-
-            val wingX = radius * (0.88 * (1.0 - t0).pow(0.92)).coerceAtLeast(0.03)
-            val noseY = radius * (1.15 - 0.97 * t0.pow(1.15))
-            val wingY = radius * (-0.84 + 0.44 * t0)
-            val notchY = radius * (-0.36 + 0.04 * t0)
-
-            val nosePt = toGeoPoint(0.0, noseY)
-            val notchPt = toGeoPoint(0.0, notchY)
-            val leftWingPt = toGeoPoint(-wingX, wingY)
-            val rightWingPt = toGeoPoint(wingX, wingY)
-
-            slices += VehiclePrismSlice(
-                ring = listOf(nosePt, notchPt, leftWingPt, nosePt),
-                baseMeters = baseM,
-                heightMeters = heightM,
-                colorHex = lerpHexColor(leftBase, leftPeak, tMid),
-            )
-            slices += VehiclePrismSlice(
-                ring = listOf(nosePt, rightWingPt, notchPt, nosePt),
-                baseMeters = baseM,
-                heightMeters = heightM,
-                colorHex = lerpHexColor(rightBase, rightPeak, tMid),
-            )
-        }
 
         return VehiclePrismMesh(
             shadowRing = shadowRing,
             slices = slices,
+            haloColorHex = palette.haloHex,
         )
     }
 
-    private data class FacetPalette(
-        val leftBase: Int,
-        val leftPeak: Int,
-        val rightBase: Int,
-        val rightPeak: Int,
+    private data class PrismPalette(
+        val plinthHex: String,
+        val leftHex: String,
+        val rightHex: String,
+        val spineHex: String,
+        val haloHex: String,
     )
 
-    private fun paletteFor(source: PositionSource): FacetPalette =
+    private fun paletteFor(source: PositionSource): PrismPalette =
         when (source) {
-            PositionSource.GNSS -> FacetPalette(
-                leftBase = 0x06B6D4,
-                leftPeak = 0xE0F2FE,
-                rightBase = 0x0369A1,
-                rightPeak = 0x38BDF8,
+            PositionSource.GNSS -> PrismPalette(
+                plinthHex = "#E0F2FE",
+                leftHex = "#38BDF8",
+                rightHex = "#0284C7",
+                spineHex = "#BAE6FD",
+                haloHex = "#38BDF8",
             )
-            PositionSource.DEAD_RECKONING -> FacetPalette(
-                leftBase = 0xFACC15,
-                leftPeak = 0xFEF9C3,
-                rightBase = 0xB45309,
-                rightPeak = 0xF59E0B,
-            )
-            PositionSource.LOST -> FacetPalette(
-                leftBase = 0xF87171,
-                leftPeak = 0xFEE2E2,
-                rightBase = 0x991B1B,
-                rightPeak = 0xEF4444,
+            PositionSource.DEAD_RECKONING,
+            PositionSource.LOST,
+            -> PrismPalette(
+                plinthHex = "#E2E8F0",
+                leftHex = "#94A3B8",
+                rightHex = "#475569",
+                spineHex = "#F1F5F9",
+                haloHex = "#64748B",
             )
         }
-
-    private fun lerpHexColor(startRgb: Int, endRgb: Int, fraction: Double): String {
-        val f = fraction.coerceIn(0.0, 1.0)
-        val r0 = (startRgb shr 16) and 0xFF
-        val g0 = (startRgb shr 8) and 0xFF
-        val b0 = startRgb and 0xFF
-        val r1 = (endRgb shr 16) and 0xFF
-        val g1 = (endRgb shr 8) and 0xFF
-        val b1 = endRgb and 0xFF
-        val r = (r0 + (r1 - r0) * f).roundToInt().coerceIn(0, 255)
-        val g = (g0 + (g1 - g0) * f).roundToInt().coerceIn(0, 255)
-        val b = (b0 + (b1 - b0) * f).roundToInt().coerceIn(0, 255)
-        return "#%02X%02X%02X".format(r, g, b)
-    }
 }

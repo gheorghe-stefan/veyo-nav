@@ -10,6 +10,9 @@ import android.net.TrafficStats
 import android.os.BatteryManager
 import android.os.Process
 import com.veyo.nav.data.network.NetworkTrafficTracker
+import com.veyo.nav.domain.model.DriveTraceCsvCodec
+import com.veyo.nav.domain.model.FusedPosition
+import com.veyo.nav.domain.model.RouteGeometry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -70,6 +73,10 @@ class DriveTelemetryLogger(
 
     private val sessionStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
     private val logFile = File(logDir, "drive_$sessionStamp.jsonl")
+    private val traceFile = File(logDir, "trace_$sessionStamp.csv")
+    private var traceInitialized = false
+    private var lastTracePosition: FusedPosition? = null
+    private var lastTraceSats: Int = -1
 
     private val _powerSnapshot = MutableStateFlow(PowerDiagnosticsSnapshot(logFileName = logFile.name))
     val powerSnapshot: StateFlow<PowerDiagnosticsSnapshot> = _powerSnapshot.asStateFlow()
@@ -243,6 +250,39 @@ class DriveTelemetryLogger(
             payload["cpuMs"] = snap.cpuElapsedMs
             payload.putAll(extras)
             appendJsonLine(payload)
+        }
+    }
+
+    /**
+     * Records a compact (~55 byte) CSV row to a separate rolling `trace_*.csv` file ONLY during
+     * active live drives. Deduplicates stationary points and retains only the 5 most recent drives.
+     */
+    fun recordGnssTrace(position: FusedPosition, satellitesUsed: Int = -1) {
+        val prev = lastTracePosition
+        if (prev != null &&
+            position.speedMps < 0.8 &&
+            prev.source == position.source &&
+            lastTraceSats == satellitesUsed &&
+            RouteGeometry.distanceMeters(prev.location, position.location) < 3.0
+        ) {
+            return
+        }
+        lastTracePosition = position
+        lastTraceSats = satellitesUsed
+        scope.launch {
+            runCatching {
+                if (!traceInitialized) {
+                    traceInitialized = true
+                    val existing = logDir.listFiles { f ->
+                        f.isFile && f.name.startsWith("trace_") && f.name.endsWith(".csv")
+                    }?.sortedByDescending { it.lastModified() }.orEmpty()
+                    existing.drop(4).forEach { old -> runCatching { old.delete() } }
+                    if (!traceFile.exists()) {
+                        traceFile.appendText("${DriveTraceCsvCodec.HEADER}\n")
+                    }
+                }
+                traceFile.appendText("${DriveTraceCsvCodec.formatRow(position, satellitesUsed)}\n")
+            }
         }
     }
 

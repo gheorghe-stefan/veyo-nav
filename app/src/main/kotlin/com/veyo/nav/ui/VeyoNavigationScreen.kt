@@ -12,7 +12,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -63,12 +65,14 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.EuroSymbol
 import androidx.compose.material.icons.filled.EvStation
 import androidx.compose.material.icons.filled.Flag
+import androidx.compose.material.icons.filled.GpsOff
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.LocalGasStation
 import androidx.compose.material.icons.filled.LocalParking
 import androidx.compose.material.icons.filled.LocationCity
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.OfflinePin
@@ -112,6 +116,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -181,6 +186,17 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.util.Locale
 
+private val VeyoHudGlassBg = Color(0xFF0C1526).copy(alpha = 0.86f)
+private val VeyoHudGlassOrb = Color(0xFF152238).copy(alpha = 0.90f)
+private val VeyoHudGlassBorder = Color(0xFF60A5FA).copy(alpha = 0.30f)
+private val VeyoHudCyanGlow = Color(0xFF38BDF8)
+private val VeyoHudEmeraldTop = Color(0xFF126158)
+private val VeyoHudEmeraldBottom = Color(0xFF0A3D38)
+private val VeyoHudEmeraldBorder = Color(0xFF2DD4BF).copy(alpha = 0.62f)
+private val VeyoHudCrimsonTop = Color(0xFFEF4444)
+private val VeyoHudCrimsonBottom = Color(0xFFDC2626)
+private val VeyoHudAmberGlow = Color(0xFFFBBF24)
+
 @Composable
 fun VeyoNavigationScreen(
     controller: NavigationController,
@@ -202,6 +218,7 @@ fun VeyoNavigationScreen(
     var renameDraftName by remember { mutableStateOf(TextFieldValue("")) }
     var placeToDelete by remember { mutableStateOf<SavedPlace?>(null) }
     var isBottomBarMinimized by remember { mutableStateOf(false) }
+    var liveMapFps by remember { mutableIntStateOf(0) }
     val hasModalPanel = !isInPipMode && state.activePanel != NavPanel.NONE
 
     LaunchedEffect(state.activePanel) {
@@ -247,6 +264,7 @@ fun VeyoNavigationScreen(
                 distanceToManeuverMeters = state.activeInstruction?.distanceToManeuverMeters
                     ?: state.upcomingManeuverArrow?.distanceAheadMeters,
                 autoZoomEnabled = state.autoZoomEnabled,
+                preferred3dTiltDegrees = state.preferred3dTiltDegrees,
                 maneuverArrow = state.upcomingManeuverArrow,
                 positionSource = state.positionSource,
                 isActivelyNavigating = state.isActivelyNavigating,
@@ -264,9 +282,41 @@ fun VeyoNavigationScreen(
                 onTrafficIncidentClick = controller::onTrafficIncidentSelected,
                 onViewportIdle = controller::onMapViewportIdle,
                 onUserPannedMap = controller::onUserPannedMap,
+                on3dTiltGestureChanged = controller::on3dTiltGestureChanged,
                 onStyleLoadFailed = controller::onStyleLoadFailed,
+                motionFrameFlow = controller.motionFrame,
+                onPerfSample = controller::logPerfSample,
+                onPerfTierChanged = controller::logPerfDowngrade,
+                onLiveFpsChanged = { liveMapFps = it },
                 modifier = Modifier.fillMaxSize(),
             )
+
+            if (!isInPipMode) {
+                val fpsColor = when {
+                    liveMapFps >= 30 -> Color(0xFF34D399)
+                    liveMapFps in 18..29 -> Color(0xFFFBBF24)
+                    liveMapFps in 1..17 -> Color(0xFFF87171)
+                    else -> Color(0xFF94A3B8)
+                }
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = Color(0xFF0F172A).copy(alpha = 0.72f),
+                    border = BorderStroke(0.5.dp, Color(0xFF475569).copy(alpha = 0.55f)),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .statusBarsPadding()
+                        .padding(top = 2.dp),
+                ) {
+                    Text(
+                        text = if (liveMapFps > 0) "$liveMapFps fps" else "-- fps",
+                        fontSize = 10.sp,
+                        lineHeight = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = fpsColor,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                    )
+                }
+            }
 
             if (isInPipMode) {
                 PipNavigationOverlay(state = state)
@@ -745,6 +795,10 @@ private fun PortraitHudOverlay(
     onRequestRenameSavedPlace: (SavedPlace) -> Unit,
     onRequestDeleteSavedPlace: (SavedPlace) -> Unit,
 ) {
+    var isToolsExpanded by rememberSaveable(state.isActivelyNavigating) {
+        mutableStateOf(!state.isActivelyNavigating)
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -752,7 +806,7 @@ private fun PortraitHudOverlay(
             .navigationBarsPadding()
             .imePadding(),
     ) {
-        // 1. Top HUD: Full-width Turn/Detour banners + single-height Speed & Quick Action Row
+        // 1. Top HUD: Clean Turn/Detour banners + Collapsible Tools toggle (No Offline Ready pill, no speaker in turn card)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -763,10 +817,6 @@ private fun PortraitHudOverlay(
             if (activeInstruction != null && state.activeRoute != null) {
                 TurnGuidanceBanner(
                     instruction = activeInstruction,
-                    positionSource = state.positionSource,
-                    positionConfidence = state.positionConfidence,
-                    voiceMode = state.voiceGuidanceMode,
-                    onCycleVoiceMode = controller::cycleVoiceGuidanceMode,
                 )
             }
 
@@ -779,30 +829,19 @@ private fun PortraitHudOverlay(
                 )
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                SpeedHudCluster(
-                    currentSpeedKmh = state.currentSpeedKmh,
-                    speedLimitKmh = state.currentSpeedLimitKmh,
-                )
-
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.End),
-                    verticalArrangement = Arrangement.spacedBy(5.dp),
-                    modifier = Modifier.weight(1f, fill = false),
-                ) {
-                    QuickMapActionButtons(state, controller)
-                }
-            }
+            CollapsibleToolsBar(
+                state = state,
+                controller = controller,
+                expanded = isToolsExpanded,
+                onToggle = { isToolsExpanded = !isToolsExpanded },
+                wrapInFlowRow = true,
+                modifier = Modifier.align(Alignment.End),
+            )
         }
 
         // 2. Middle Flex Band:
-        //    - Left (weight 1f): Offline badge + Status banner at top, Re-center pill at bottom
-        //    - Right: TomTom Route Bar stretched 100% from directly below the Current Position icon
-        //      all the way down to directly above the next bottom control (Demo/Route bar or Icon bar)
+        //    - Left (weight 1f): Transient warnings at top, No GPS + Speed cluster & Re-center at bottom-left
+        //    - Right: TomTom Route Bar stretched 100% height
         Row(
             modifier = Modifier
                 .weight(1f)
@@ -818,10 +857,6 @@ private fun PortraitHudOverlay(
                 horizontalAlignment = Alignment.Start,
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OfflineReadyBadge(
-                        mapReady = state.isOriginCoveredOffline,
-                        routingReady = state.isOriginRoutingCoveredOffline,
-                    )
                     if (state.activeRoute != null && state.routingEngineSource == com.veyo.nav.domain.model.RoutingEngineSource.OFFLINE_VALHALLA) {
                         OfflineRoutingWarningPill(
                             onRetryOnline = controller::retryCurrentRouteOnline,
@@ -838,8 +873,17 @@ private fun PortraitHudOverlay(
                     StatusBannerPill(state.statusBanner, controller::dismissBanner)
                 }
 
-                if (!state.isCameraFollowing) {
-                    RecenterPill(onClick = controller::requestCenterOnVehicle)
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (!state.isCameraFollowing) {
+                        RecenterPill(onClick = controller::requestCenterOnVehicle)
+                    }
+                    if (state.positionSource != PositionSource.GNSS) {
+                        NoGpsPill(positionSource = state.positionSource)
+                    }
+                    SpeedHudCluster(
+                        currentSpeedKmh = state.currentSpeedKmh,
+                        speedLimitKmh = state.currentSpeedLimitKmh,
+                    )
                 }
             }
 
@@ -963,10 +1007,14 @@ private fun LandscapeHudOverlay(
     onRequestRenameSavedPlace: (SavedPlace) -> Unit,
     onRequestDeleteSavedPlace: (SavedPlace) -> Unit,
 ) {
-    // Strictly partitioned 4-column Row:
-    // Left vertical menu rail | Open highway canvas | Minimizable vertical ETA/STOP strip | Full-height Route Bar.
-    // Zero overlapping controls across any screen size or panel state.
-    var isLandscapeMenuMinimized by rememberSaveable { mutableStateOf(false) }
+    // HUD Proposal B — 2 clean columns (Option A: inline menu flush with Turn Banner & Speed card):
+    // Main highway canvas | Full-height Route Bar.
+    var isLandscapeMenuExpanded by rememberSaveable(state.isActivelyNavigating) {
+        mutableStateOf(!state.isActivelyNavigating)
+    }
+    var isToolsExpanded by rememberSaveable(state.isActivelyNavigating) {
+        mutableStateOf(!state.isActivelyNavigating)
+    }
 
     Row(
         modifier = Modifier
@@ -978,40 +1026,29 @@ private fun LandscapeHudOverlay(
             .padding(horizontal = 6.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        // Column 1: Slim vertical left menu rail (4 core icons, collapsible!)
-        LandscapeVerticalMenuRail(
-            activePanel = state.activePanel,
-            vehicleType = state.vehicleProfile.type,
-            minimized = isLandscapeMenuMinimized,
-            onSelect = controller::togglePanel,
-            onToggleMinimize = { isLandscapeMenuMinimized = !isLandscapeMenuMinimized },
-            modifier = Modifier.fillMaxHeight(),
-        )
-
-        // Column 2: Wide open highway canvas (car positioned dead bottom-center!)
+        // Column 1: Wide open highway canvas (Turn Banner, inline menu pill, and Speed/Limit sit flush left)
         Column(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxHeight(),
             verticalArrangement = Arrangement.SpaceBetween,
         ) {
+            // Top Band: Emerald Turn Card (left) + Big ETA Ribbon & Collapsible 7-Icon Tools Drawer (right)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.Top,
             ) {
                 Column(
-                    modifier = Modifier.widthIn(max = 360.dp),
+                    modifier = Modifier
+                        .widthIn(max = 360.dp)
+                        .padding(end = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     val activeInstruction = state.activeInstruction
                     if (activeInstruction != null && state.activeRoute != null) {
                         TurnGuidanceBanner(
                             instruction = activeInstruction,
-                            positionSource = state.positionSource,
-                            positionConfidence = state.positionConfidence,
-                            voiceMode = state.voiceGuidanceMode,
-                            onCycleVoiceMode = controller::cycleVoiceGuidanceMode,
                         )
                     }
                     val proposal = state.detourProposal
@@ -1020,19 +1057,6 @@ private fun LandscapeHudOverlay(
                             proposal = proposal,
                             onAccept = controller::acceptDetourProposal,
                             onDismiss = controller::dismissDetourProposal,
-                        )
-                    }
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        SpeedHudCluster(
-                            currentSpeedKmh = state.currentSpeedKmh,
-                            speedLimitKmh = state.currentSpeedLimitKmh,
-                        )
-                        OfflineReadyBadge(
-                            mapReady = state.isOriginCoveredOffline,
-                            routingReady = state.isOriginRoutingCoveredOffline,
                         )
                     }
                     if (state.activeRoute != null && state.routingEngineSource == com.veyo.nav.domain.model.RoutingEngineSource.OFFLINE_VALHALLA) {
@@ -1051,15 +1075,38 @@ private fun LandscapeHudOverlay(
                     StatusBannerPill(state.statusBanner, controller::dismissBanner)
                 }
 
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.End),
-                    verticalArrangement = Arrangement.spacedBy(5.dp),
-                    modifier = Modifier.weight(1f, fill = false),
+                Column(
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    QuickMapActionButtons(state, controller)
+                    if (state.activeRoute != null) {
+                        TopRightEtaRibbon(
+                            state = state,
+                            onOpenOverview = { controller.togglePanel(NavPanel.ROUTE) },
+                        )
+                    }
+
+                    CollapsibleToolsBar(
+                        state = state,
+                        controller = controller,
+                        expanded = isToolsExpanded,
+                        onToggle = { isToolsExpanded = !isToolsExpanded },
+                        wrapInFlowRow = false,
+                    )
                 }
             }
 
+            // Middle-Left (same flush column as Turn Banner & Speed card): Inline collapsible 3-icon menu
+            LandscapeInlineMenuPill(
+                activePanel = state.activePanel,
+                vehicleType = state.vehicleProfile.type,
+                expanded = isLandscapeMenuExpanded,
+                onSelect = controller::togglePanel,
+                onToggleExpanded = { isLandscapeMenuExpanded = !isLandscapeMenuExpanded },
+                modifier = Modifier.align(Alignment.Start),
+            )
+
+            // Bottom Band: Interactive cards + Bottom-left Speed/Limit (+ No GPS) + Center Alts/Hint + Bottom-right thumb Stop/X
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -1103,91 +1150,96 @@ private fun LandscapeHudOverlay(
                     )
                 }
 
-                if (!state.isCameraFollowing) {
-                    RecenterPill(onClick = controller::requestCenterOnVehicle)
-                }
-
-                if (state.activeRoute != null &&
-                    !state.isActivelyNavigating &&
-                    state.alternativeRoutes.isNotEmpty() &&
-                    state.activePanel == NavPanel.NONE
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.Bottom,
                 ) {
-                    Box(
-                        modifier = Modifier.fillMaxWidth(),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        RouteAlternativesRow(
-                            selectedRoute = state.activeRoute,
-                            routeSlots = state.plannedRouteSlots.ifEmpty { listOf(state.activeRoute) + state.alternativeRoutes },
-                            onSelectRoute = controller::selectAlternativeRoute,
-                        )
-                    }
-                } else if (state.isDemoDriving) {
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                    // Bottom-Left: Re-center + optional No GPS pill + large Speed & Limit dials
+                    Column(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalAlignment = Alignment.Start,
                     ) {
-                        VeyoChoicePill(
-                            label = "Sim Traffic",
-                            selected = state.activeTrafficIncidents.isNotEmpty(),
-                            activeColor = Color(0xFFDC2626),
-                            onClick = controller::simulateTrafficAhead,
-                            compact = true,
-                        )
-                        VeyoChoicePill(
-                            label = "Block 500m",
-                            selected = false,
-                            onClick = controller::blockRoadAhead,
-                            compact = true,
-                        )
-                        VeyoChoicePill(
-                            label = if (state.isTunnelDropoutSimulated) "Tunnel DR ON" else "Sim Tunnel",
-                            selected = state.isTunnelDropoutSimulated,
-                            activeColor = Color(0xFFD97706),
-                            onClick = controller::toggleTunnelDropout,
-                            compact = true,
-                        )
-                        VeyoChoicePill(
-                            label = if (state.isOffRouteDriftSimulated) "Drifting 90m..." else "Sim Off-Route",
-                            selected = state.isOffRouteDriftSimulated,
-                            activeColor = Color(0xFFD97706),
-                            onClick = controller::toggleOffRouteDrift,
-                            compact = true,
+                        if (!state.isCameraFollowing) {
+                            RecenterPill(onClick = controller::requestCenterOnVehicle)
+                        }
+                        if (state.positionSource != PositionSource.GNSS) {
+                            NoGpsPill(positionSource = state.positionSource)
+                        }
+                        SpeedHudCluster(
+                            currentSpeedKmh = state.currentSpeedKmh,
+                            speedLimitKmh = state.currentSpeedLimitKmh,
                         )
                     }
-                } else if (!isBottomBarMinimized && state.activeRoute == null && state.pendingMapTap == null) {
+
+                    // Bottom-Center: Alternatives during planning, Demo sims, or Tap Hint
                     Box(
-                        modifier = Modifier.fillMaxWidth(),
-                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(horizontal = 8.dp),
+                        contentAlignment = Alignment.BottomCenter,
                     ) {
-                        TapHintPill(isRouting = state.isRouting)
+                        if (state.activeRoute != null &&
+                            !state.isActivelyNavigating &&
+                            state.alternativeRoutes.isNotEmpty() &&
+                            state.activePanel == NavPanel.NONE
+                        ) {
+                            RouteAlternativesRow(
+                                selectedRoute = state.activeRoute,
+                                routeSlots = state.plannedRouteSlots.ifEmpty { listOf(state.activeRoute) + state.alternativeRoutes },
+                                onSelectRoute = controller::selectAlternativeRoute,
+                            )
+                        } else if (state.isDemoDriving) {
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                LandscapeDemoPill(
+                                    label = "Traffic",
+                                    selected = state.activeTrafficIncidents.isNotEmpty(),
+                                    activeColor = Color(0xFFDC2626),
+                                    onClick = controller::simulateTrafficAhead,
+                                )
+                                LandscapeDemoPill(
+                                    label = "Block",
+                                    selected = false,
+                                    onClick = controller::blockRoadAhead,
+                                )
+                                LandscapeDemoPill(
+                                    label = if (state.isTunnelDropoutSimulated) "DR ON" else "Tunnel",
+                                    selected = state.isTunnelDropoutSimulated,
+                                    activeColor = Color(0xFFD97706),
+                                    onClick = controller::toggleTunnelDropout,
+                                )
+                                LandscapeDemoPill(
+                                    label = if (state.isOffRouteDriftSimulated) "Drifting" else "Off-Route",
+                                    selected = state.isOffRouteDriftSimulated,
+                                    activeColor = Color(0xFFD97706),
+                                    onClick = controller::toggleOffRouteDrift,
+                                )
+                            }
+                        } else if (!isBottomBarMinimized && state.activeRoute == null && state.pendingMapTap == null) {
+                            TapHintPill(isRouting = state.isRouting)
+                        }
+                    }
+
+                    // Bottom-Right (thumb reach next to Route Bar): Stop / Start / Demo / Clear
+                    if (state.activeRoute != null) {
+                        BottomRightThumbActionCluster(
+                            state = state,
+                            onStartNavigation = controller::startLiveNavigation,
+                            onStopNavigation = controller::stopLiveNavigation,
+                            onToggleDemo = controller::toggleDemoDrive,
+                            onCycleMultiplier = controller::cycleDemoSpeedMultiplier,
+                            onClearRoute = onRequestClearRoute,
+                        )
                     }
                 }
             }
         }
 
-        // Column 3: Minimizable vertical ETA / Remaining / STOP strip
-        if (state.activeRoute != null) {
-            LandscapeVerticalRouteStrip(
-                state = state,
-                minimized = isBottomBarMinimized,
-                onExpand = {
-                    if (!state.isActivelyNavigating) controller.centerEntireRoute()
-                    onToggleMinimizeBottomBar()
-                },
-                onMinimize = onToggleMinimizeBottomBar,
-                onOpenOverview = { controller.togglePanel(NavPanel.ROUTE) },
-                onStartNavigation = controller::startLiveNavigation,
-                onStopNavigation = controller::stopLiveNavigation,
-                onTogglePlay = controller::toggleDemoDrive,
-                onCycleMultiplier = controller::cycleDemoSpeedMultiplier,
-                onClearRoute = onRequestClearRoute,
-                modifier = Modifier.fillMaxHeight(),
-            )
-        }
-
-        // Column 4: Landscape Wide Route Bar stretched 100% top-to-bottom on the rightmost edge
+        // Column 3: Landscape Wide Route Bar stretched 100% top-to-bottom on the rightmost edge
         if (state.activeRoute != null) {
             CorridorRailOverlay(
                 routeId = state.activeRoute.id,
@@ -1200,6 +1252,354 @@ private fun LandscapeHudOverlay(
                 wideMode = true,
                 modifier = Modifier.fillMaxHeight(),
             )
+        }
+    }
+}
+
+@Composable
+private fun NoGpsPill(positionSource: PositionSource) {
+    val label = if (positionSource == PositionSource.DEAD_RECKONING) "No GPS • DR" else "No GPS"
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = VeyoHudGlassBg,
+        border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.65f)),
+        shadowElevation = 6.dp,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Default.GpsOff,
+                contentDescription = label,
+                tint = Color(0xFFFBBF24),
+                modifier = Modifier.size(13.dp),
+            )
+            Text(
+                text = label,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color(0xFFFDE68A),
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CollapsibleToolsBar(
+    state: NavigationUiState,
+    controller: NavigationController,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    wrapInFlowRow: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        shape = RoundedCornerShape(26.dp),
+        color = VeyoHudGlassBg,
+        border = BorderStroke(1.2.dp, VeyoHudGlassBorder),
+        shadowElevation = 10.dp,
+        modifier = modifier,
+    ) {
+        if (expanded) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier.padding(start = 7.dp, end = 5.dp, top = 6.dp, bottom = 6.dp),
+            ) {
+                if (wrapInFlowRow) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.End),
+                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier.weight(1f, fill = false),
+                    ) {
+                        QuickMapActionButtons(state, controller)
+                    }
+                } else {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        QuickMapActionButtons(state, controller)
+                    }
+                }
+                Surface(
+                    shape = CircleShape,
+                    color = VeyoHudGlassOrb,
+                    border = BorderStroke(1.dp, VeyoHudGlassBorder),
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onToggle),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Default.ChevronRight,
+                            contentDescription = "Hide tools",
+                            tint = Color(0xFFE2E8F0),
+                            modifier = Modifier.size(24.dp),
+                        )
+                    }
+                }
+            }
+        } else {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onToggle),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.ChevronLeft,
+                    contentDescription = "Show tools",
+                    tint = Color(0xFFE2E8F0),
+                    modifier = Modifier.size(26.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TopRightEtaRibbon(
+    state: NavigationUiState,
+    onOpenOverview: () -> Unit,
+) {
+    val activeRoute = state.activeRoute ?: return
+    val remainingDurationSec = if (activeRoute.totalDistanceMeters > 1.0) {
+        val ratio = (state.remainingDistanceMeters / activeRoute.totalDistanceMeters).coerceIn(0.0, 1.0)
+        (activeRoute.estimatedDurationSeconds * ratio).toLong().coerceAtLeast(60L)
+    } else {
+        activeRoute.estimatedDurationSeconds
+    }
+    val etaCal = remember(remainingDurationSec) {
+        java.util.Calendar.getInstance().apply {
+            add(java.util.Calendar.SECOND, remainingDurationSec.toInt())
+        }
+    }
+    val etaText = String.format(
+        Locale.US,
+        "%02d:%02d",
+        etaCal.get(java.util.Calendar.HOUR_OF_DAY),
+        etaCal.get(java.util.Calendar.MINUTE),
+    )
+
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = VeyoHudGlassBg,
+        border = BorderStroke(1.2.dp, VeyoHudGlassBorder),
+        shadowElevation = 10.dp,
+        modifier = Modifier
+            .clip(RoundedCornerShape(22.dp))
+            .clickable(onClick = onOpenOverview),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(11.dp),
+        ) {
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = Color(0xFF1E293B).copy(alpha = 0.88f),
+                border = BorderStroke(0.8.dp, VeyoHudGlassBorder),
+            ) {
+                Text(
+                    text = "ETA",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color(0xFFCBD5E1),
+                    maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+            }
+            Text(
+                text = etaText,
+                fontSize = 23.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = Color.White,
+                maxLines = 1,
+            )
+            Text(
+                text = formatDuration(remainingDurationSec),
+                fontSize = 22.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = Color(0xFF34D399),
+                maxLines = 1,
+            )
+            Text(
+                text = formatDistance(state.remainingDistanceMeters),
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+@Composable
+private fun BottomRightThumbActionCluster(
+    state: NavigationUiState,
+    onStartNavigation: () -> Unit,
+    onStopNavigation: () -> Unit,
+    onToggleDemo: () -> Unit,
+    onCycleMultiplier: () -> Unit,
+    onClearRoute: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = VeyoHudGlassBg,
+        border = BorderStroke(1.2.dp, VeyoHudGlassBorder),
+        shadowElevation = 10.dp,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (state.isActivelyNavigating) {
+                if (state.isDemoDriving) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = VeyoHudGlassOrb,
+                        border = BorderStroke(1.dp, VeyoHudGlassBorder),
+                        modifier = Modifier
+                            .height(46.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable(onClick = onCycleMultiplier),
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(horizontal = 10.dp),
+                        ) {
+                            Text(
+                                text = "${state.demoSpeedMultiplier.toInt()}×",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                            )
+                        }
+                    }
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(width = 74.dp, height = 46.dp)
+                        .clip(RoundedCornerShape(23.dp))
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(VeyoHudCrimsonTop, VeyoHudCrimsonBottom),
+                            ),
+                        )
+                        .border(
+                            BorderStroke(1.2.dp, Color(0xFFFCA5A5).copy(alpha = 0.45f)),
+                            RoundedCornerShape(23.dp),
+                        )
+                        .clickable {
+                            if (state.isDemoDriving) onToggleDemo() else onStopNavigation()
+                        },
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(16.dp)
+                            .background(Color.White, RoundedCornerShape(4.dp)),
+                    )
+                }
+            } else {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .height(46.dp)
+                        .clip(RoundedCornerShape(22.dp))
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(Color(0xFF10B981), Color(0xFF059669)),
+                            ),
+                        )
+                        .border(
+                            BorderStroke(1.dp, Color(0xFF6EE7B7).copy(alpha = 0.45f)),
+                            RoundedCornerShape(22.dp),
+                        )
+                        .clickable(onClick = onStartNavigation)
+                        .padding(horizontal = 14.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Navigation,
+                            contentDescription = "Start",
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = "Start",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                        )
+                    }
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .height(46.dp)
+                        .clip(RoundedCornerShape(22.dp))
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(Color(0xFF0EA5E9), Color(0xFF0284C7)),
+                            ),
+                        )
+                        .border(
+                            BorderStroke(1.dp, Color(0xFF7DD3FC).copy(alpha = 0.45f)),
+                            RoundedCornerShape(22.dp),
+                        )
+                        .clickable(onClick = onToggleDemo)
+                        .padding(horizontal = 12.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PlayArrow,
+                            contentDescription = "Demo",
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = "Demo",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                        )
+                    }
+                }
+            }
+
+            Surface(
+                shape = CircleShape,
+                color = VeyoHudGlassOrb,
+                border = BorderStroke(1.dp, VeyoHudGlassBorder),
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onClearRoute),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Clear route",
+                        tint = Color(0xFFE2E8F0),
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
         }
     }
 }
@@ -1398,64 +1798,51 @@ private fun QuickMapActionButtons(
     state: NavigationUiState,
     controller: NavigationController,
 ) {
+    val orbBorder = Color(0xFF60A5FA).copy(alpha = 0.24f)
+    val orbTint = Color(0xFFE2E8F0)
+
     Surface(
         shape = CircleShape,
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+        color = VeyoHudGlassOrb,
+        contentColor = orbTint,
+        border = BorderStroke(
+            1.dp,
+            if (state.activePanel == NavPanel.SEARCH) VeyoHudCyanGlow.copy(alpha = 0.8f) else orbBorder,
+        ),
         shadowElevation = 4.dp,
     ) {
         IconButton(
             onClick = { controller.togglePanel(NavPanel.SEARCH) },
-            modifier = Modifier.size(43.dp),
+            modifier = Modifier.size(44.dp),
         ) {
             Icon(
                 imageVector = Icons.Default.Search,
                 contentDescription = "Search POIs",
                 modifier = Modifier.size(24.dp),
-                tint = if (state.activePanel == NavPanel.SEARCH) {
-                    MaterialTheme.colorScheme.primary
-                } else {
-                    MaterialTheme.colorScheme.onSurface
-                },
+                tint = if (state.activePanel == NavPanel.SEARCH) VeyoHudCyanGlow else orbTint,
             )
         }
     }
+    val hasSavedOrActive = state.savedPlaces.isNotEmpty() || state.activePanel == NavPanel.SAVED_PLACES
     Surface(
         shape = CircleShape,
-        color = if (state.activePanel == NavPanel.SAVED_PLACES) {
-            Color(0xFFF59E0B).copy(alpha = 0.22f)
-        } else {
-            MaterialTheme.colorScheme.surface.copy(alpha = 0.94f)
-        },
-        contentColor = MaterialTheme.colorScheme.onSurface,
+        color = if (hasSavedOrActive) Color(0xFFF59E0B).copy(alpha = 0.24f) else VeyoHudGlassOrb,
+        contentColor = orbTint,
         border = BorderStroke(
-            1.dp,
-            if (state.activePanel == NavPanel.SAVED_PLACES) {
-                Color(0xFFF59E0B)
-            } else {
-                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
-            },
+            if (hasSavedOrActive) 1.4.dp else 1.dp,
+            if (hasSavedOrActive) VeyoHudAmberGlow.copy(alpha = 0.72f) else orbBorder,
         ),
         shadowElevation = 4.dp,
     ) {
         IconButton(
             onClick = { controller.togglePanel(NavPanel.SAVED_PLACES) },
-            modifier = Modifier.size(43.dp),
+            modifier = Modifier.size(44.dp),
         ) {
             Icon(
-                imageVector = if (state.savedPlaces.isNotEmpty() || state.activePanel == NavPanel.SAVED_PLACES) {
-                    Icons.Default.Star
-                } else {
-                    Icons.Default.StarBorder
-                },
+                imageVector = if (hasSavedOrActive) Icons.Default.Star else Icons.Default.StarBorder,
                 contentDescription = "Saved Places",
                 modifier = Modifier.size(24.dp),
-                tint = if (state.savedPlaces.isNotEmpty() || state.activePanel == NavPanel.SAVED_PLACES) {
-                    Color(0xFFF59E0B)
-                } else {
-                    MaterialTheme.colorScheme.onSurface
-                },
+                tint = if (hasSavedOrActive) VeyoHudAmberGlow else orbTint,
             )
         }
     }
@@ -1466,48 +1853,48 @@ private fun QuickMapActionButtons(
     Surface(
         shape = CircleShape,
         color = when {
-            hasPausedPacks -> Color(0xFFF59E0B).copy(alpha = 0.22f)
-            hasActiveDownloads -> Color(0xFF0284C7).copy(alpha = 0.20f)
-            else -> MaterialTheme.colorScheme.surface.copy(alpha = 0.94f)
+            hasPausedPacks -> Color(0xFFF59E0B).copy(alpha = 0.24f)
+            hasActiveDownloads -> Color(0xFF0EA5E9).copy(alpha = 0.26f)
+            else -> VeyoHudGlassOrb
         },
-        contentColor = MaterialTheme.colorScheme.onSurface,
+        contentColor = orbTint,
         border = BorderStroke(
-            if (hasPausedPacks || hasActiveDownloads) 1.5.dp else 1.dp,
+            if (hasPausedPacks || hasActiveDownloads) 1.4.dp else 1.dp,
             when {
-                hasPausedPacks -> Color(0xFFF59E0B)
-                hasActiveDownloads -> Color(0xFF0284C7)
-                else -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                hasPausedPacks -> VeyoHudAmberGlow.copy(alpha = 0.8f)
+                hasActiveDownloads -> VeyoHudCyanGlow.copy(alpha = 0.85f)
+                else -> orbBorder
             },
         ),
         shadowElevation = 4.dp,
     ) {
         IconButton(
             onClick = { controller.togglePanel(NavPanel.PACKS) },
-            modifier = Modifier.size(43.dp),
+            modifier = Modifier.size(44.dp),
         ) {
             Icon(
                 imageVector = Icons.Default.CloudDownload,
                 contentDescription = "Offline Packs",
                 modifier = Modifier.size(24.dp),
                 tint = when {
-                    hasPausedPacks -> Color(0xFFF59E0B)
-                    hasActiveDownloads -> Color(0xFF0284C7)
-                    state.activePanel == NavPanel.PACKS -> MaterialTheme.colorScheme.primary
-                    else -> MaterialTheme.colorScheme.onSurface
+                    hasPausedPacks -> VeyoHudAmberGlow
+                    hasActiveDownloads -> VeyoHudCyanGlow
+                    state.activePanel == NavPanel.PACKS -> VeyoHudCyanGlow
+                    else -> orbTint
                 },
             )
         }
     }
     Surface(
         shape = CircleShape,
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+        color = VeyoHudGlassOrb,
+        contentColor = orbTint,
+        border = BorderStroke(1.dp, orbBorder),
         shadowElevation = 4.dp,
     ) {
         IconButton(
             onClick = controller::toggleDayNightQuick,
-            modifier = Modifier.size(43.dp),
+            modifier = Modifier.size(44.dp),
         ) {
             Icon(
                 imageVector = if (state.activeStyle.effectiveTheme == MapThemeMode.NIGHT) {
@@ -1517,76 +1904,88 @@ private fun QuickMapActionButtons(
                 },
                 contentDescription = "Toggle Day/Night",
                 modifier = Modifier.size(24.dp),
-                tint = MaterialTheme.colorScheme.onSurface,
+                tint = orbTint,
             )
         }
     }
     Surface(
         shape = CircleShape,
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+        color = VeyoHudGlassOrb,
+        contentColor = orbTint,
+        border = BorderStroke(1.dp, orbBorder),
         shadowElevation = 4.dp,
     ) {
         IconButton(
             onClick = controller::cycleVoiceGuidanceMode,
-            modifier = Modifier.size(43.dp),
+            modifier = Modifier.size(44.dp),
         ) {
             VoiceModeIcon(
                 mode = state.voiceGuidanceMode,
-                tint = MaterialTheme.colorScheme.onSurface,
+                tint = orbTint,
             )
         }
     }
-    Surface(
-        shape = CircleShape,
-        color = if (state.cameraMode == CameraMode.THREE_D) {
-            Color(0xFF0284C7)
-        } else {
-            MaterialTheme.colorScheme.surface.copy(alpha = 0.94f)
-        },
-        contentColor = if (state.cameraMode == CameraMode.THREE_D) {
-            Color.White
-        } else {
-            MaterialTheme.colorScheme.onSurface
-        },
-        border = BorderStroke(
-            if (state.cameraMode == CameraMode.THREE_D) 1.5.dp else 1.dp,
-            if (state.cameraMode == CameraMode.THREE_D) {
-                Color.White.copy(alpha = 0.65f)
-            } else {
-                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
-            },
-        ),
-        shadowElevation = 4.dp,
-    ) {
-        IconButton(
-            onClick = controller::toggleCameraMode,
-            modifier = Modifier.size(43.dp),
+    if (state.cameraMode == CameraMode.THREE_D) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(width = 50.dp, height = 42.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            Color(0xFF0EA5E9).copy(alpha = 0.42f),
+                            Color(0xFF0369A1).copy(alpha = 0.30f),
+                        ),
+                    ),
+                )
+                .border(BorderStroke(1.8.dp, VeyoHudCyanGlow), RoundedCornerShape(16.dp))
+                .clickable(onClick = controller::toggleCameraMode),
         ) {
             Text(
-                text = if (state.cameraMode == CameraMode.THREE_D) "3D" else "2D",
+                text = "3D",
                 fontSize = 14.sp,
                 fontWeight = FontWeight.ExtraBold,
+                color = Color(0xFFE0F2FE),
             )
+        }
+    } else {
+        Surface(
+            shape = CircleShape,
+            color = VeyoHudGlassOrb,
+            contentColor = orbTint,
+            border = BorderStroke(1.dp, orbBorder),
+            shadowElevation = 4.dp,
+        ) {
+            IconButton(
+                onClick = controller::toggleCameraMode,
+                modifier = Modifier.size(44.dp),
+            ) {
+                Text(
+                    text = "2D",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = orbTint,
+                )
+            }
         }
     }
     Surface(
         shape = CircleShape,
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+        color = VeyoHudGlassOrb,
+        contentColor = orbTint,
+        border = BorderStroke(1.dp, orbBorder),
         shadowElevation = 4.dp,
     ) {
         IconButton(
             onClick = controller::requestCenterOnVehicle,
-            modifier = Modifier.size(43.dp),
+            modifier = Modifier.size(44.dp),
         ) {
             Icon(
                 imageVector = Icons.Default.MyLocation,
                 contentDescription = "Center map",
                 modifier = Modifier.size(24.dp),
-                tint = MaterialTheme.colorScheme.onSurface,
+                tint = orbTint,
             )
         }
     }
@@ -1598,11 +1997,11 @@ private fun RecenterPill(
     modifier: Modifier = Modifier,
 ) {
     Surface(
-        shape = RoundedCornerShape(24.dp),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
-        contentColor = MaterialTheme.colorScheme.primary,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
-        shadowElevation = 6.dp,
+        shape = RoundedCornerShape(22.dp),
+        color = VeyoHudGlassBg,
+        contentColor = Color(0xFFE0F2FE),
+        border = BorderStroke(1.2.dp, VeyoHudCyanGlow.copy(alpha = 0.65f)),
+        shadowElevation = 8.dp,
         modifier = modifier.clickable(onClick = onClick),
     ) {
         Row(
@@ -1613,14 +2012,14 @@ private fun RecenterPill(
             Icon(
                 imageVector = Icons.Default.MyLocation,
                 contentDescription = "Re-center",
-                tint = MaterialTheme.colorScheme.primary,
+                tint = VeyoHudCyanGlow,
                 modifier = Modifier.size(18.dp),
             )
             Text(
                 text = "Re-center",
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.primary,
+                color = Color(0xFFE0F2FE),
             )
         }
     }
@@ -1632,11 +2031,11 @@ private fun TapHintPill(
     modifier: Modifier = Modifier,
 ) {
     Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
-        shadowElevation = 3.dp,
+        shape = RoundedCornerShape(22.dp),
+        color = VeyoHudGlassBg,
+        contentColor = Color(0xFFE2E8F0),
+        border = BorderStroke(1.2.dp, VeyoHudGlassBorder),
+        shadowElevation = 8.dp,
         modifier = modifier,
     ) {
         Text(
@@ -1646,8 +2045,8 @@ private fun TapHintPill(
                 "Tap map or Search (🔍) to route"
             },
             style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+            color = Color(0xFFE2E8F0),
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
         )
     }
 }
@@ -1658,79 +2057,81 @@ private fun SpeedHudCluster(
     speedLimitKmh: Int?,
 ) {
     val overspeedKmh = if (speedLimitKmh != null) currentSpeedKmh - speedLimitKmh else 0
-    val (bgColor, borderColor, numberColor, unitColor) = when {
+    val (cardBg, cardBorder, borderWidth, numberColor, unitColor) = when {
         overspeedKmh >= 5 -> listOf(
-            Color(0xFFDC2626),
-            Color(0xFFFCA5A5),
+            Color(0xFF7F1D1D).copy(alpha = 0.92f),
+            Color(0xFFF87171),
+            2.dp,
             Color.White,
-            Color.White.copy(alpha = 0.9f),
+            Color(0xFFFECACA),
         )
         overspeedKmh in 1..4 -> listOf(
+            Color(0xFF451A03).copy(alpha = 0.90f),
             Color(0xFFFACC15),
-            Color(0xFFB45309),
-            Color(0xFF0F172A),
-            Color(0xFF1E293B),
+            1.8.dp,
+            Color(0xFFFEF08A),
+            Color(0xFFFDE68A),
         )
         else -> listOf(
-            MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
-            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
-            MaterialTheme.colorScheme.onSurface,
-            MaterialTheme.colorScheme.onSurfaceVariant,
+            VeyoHudGlassBg,
+            VeyoHudGlassBorder,
+            1.2.dp,
+            Color.White,
+            Color(0xFF94A3B8),
         )
     }
 
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = cardBg as Color,
+        border = BorderStroke(borderWidth as androidx.compose.ui.unit.Dp, cardBorder as Color),
+        shadowElevation = 10.dp,
     ) {
-        Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = bgColor,
-            contentColor = numberColor,
-            border = BorderStroke(if (overspeedKmh > 0) 2.5.dp else 1.5.dp, borderColor),
-            shadowElevation = 5.dp,
-            modifier = Modifier.widthIn(min = 78.dp),
+        Row(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.widthIn(min = 56.dp),
             ) {
                 Text(
                     text = currentSpeedKmh.toString(),
                     fontSize = 42.sp,
                     lineHeight = 44.sp,
                     fontWeight = FontWeight.Black,
-                    color = numberColor,
+                    color = numberColor as Color,
                     maxLines = 1,
                 )
                 Text(
                     text = "km/h",
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = unitColor,
+                    color = unitColor as Color,
                     maxLines = 1,
                 )
             }
-        }
 
-        if (speedLimitKmh != null) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(74.dp)
-                    .clip(CircleShape)
-                    .background(Color.White)
-                    .border(BorderStroke(6.dp, Color(0xFFDC2626)), CircleShape),
-            ) {
-                Text(
-                    text = speedLimitKmh.toString(),
-                    fontSize = if (speedLimitKmh >= 100) 32.sp else 38.sp,
-                    letterSpacing = (-1).sp,
-                    fontWeight = FontWeight.Black,
-                    color = Color.Black,
-                    maxLines = 1,
-                    softWrap = false,
-                )
+            if (speedLimitKmh != null) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(70.dp)
+                        .clip(CircleShape)
+                        .background(Color.White)
+                        .border(BorderStroke(6.dp, Color(0xFFEF4444)), CircleShape),
+                ) {
+                    Text(
+                        text = speedLimitKmh.toString(),
+                        fontSize = if (speedLimitKmh >= 100) 30.sp else 36.sp,
+                        letterSpacing = (-1).sp,
+                        fontWeight = FontWeight.Black,
+                        color = Color.Black,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
             }
         }
     }
@@ -1767,11 +2168,11 @@ private fun DemoDriveBar(
     var dragOffsetY by remember { mutableStateOf(0f) }
 
     Surface(
-        shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
-        shadowElevation = 6.dp,
+        shape = RoundedCornerShape(22.dp),
+        color = VeyoHudGlassBg,
+        contentColor = Color.White,
+        border = BorderStroke(1.2.dp, VeyoHudGlassBorder),
+        shadowElevation = 10.dp,
         modifier = Modifier
             .fillMaxWidth()
             .graphicsLayer { translationY = dragOffsetY.coerceIn(-48f, 48f) }
@@ -2198,80 +2599,49 @@ private fun DetourProposalCard(
 @Composable
 private fun TurnGuidanceBanner(
     instruction: TurnInstruction,
-    positionSource: PositionSource,
-    positionConfidence: Double,
-    voiceMode: VoiceGuidanceMode,
-    onCycleVoiceMode: () -> Unit,
 ) {
-    Surface(
-        shape = RoundedCornerShape(18.dp),
-        color = Color(0xFF0F4C45).copy(alpha = 0.96f),
-        contentColor = Color.White,
-        border = BorderStroke(1.dp, Color(0xFF2DD4BF).copy(alpha = 0.5f)),
-        shadowElevation = 6.dp,
-        modifier = Modifier.fillMaxWidth(),
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(22.dp))
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(VeyoHudEmeraldTop, VeyoHudEmeraldBottom),
+                ),
+            )
+            .border(BorderStroke(1.2.dp, VeyoHudEmeraldBorder), RoundedCornerShape(22.dp)),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Icon(
                 imageVector = maneuverIcon(instruction.maneuver),
                 contentDescription = instruction.maneuver.name,
-                tint = Color(0xFF99F6E4),
-                modifier = Modifier.size(48.dp),
+                tint = Color.White,
+                modifier = Modifier.size(46.dp),
             )
             Column(modifier = Modifier.weight(1f)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = formatDistance(instruction.distanceToManeuverMeters),
-                        fontSize = 34.sp,
-                        lineHeight = 36.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = Color.White,
-                    )
-                    if (positionSource != PositionSource.GNSS) {
-                        val badgeColor = if (positionSource == PositionSource.DEAD_RECKONING) {
-                            Color(0xFFF59E0B)
-                        } else {
-                            Color(0xFFEF4444)
-                        }
-                        val badgeText = if (positionSource == PositionSource.DEAD_RECKONING) {
-                            "DR ${(positionConfidence * 100).toInt()}%"
-                        } else {
-                            "GPS LOST"
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = badgeColor,
-                            contentColor = Color.Black,
-                        ) {
-                            Text(
-                                text = badgeText,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                            )
-                        }
-                    }
-                }
                 Text(
-                    text = instruction.text,
-                    fontSize = 19.sp,
-                    lineHeight = 23.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    text = formatDistance(instruction.distanceToManeuverMeters),
+                    fontSize = 32.sp,
+                    lineHeight = 34.sp,
+                    fontWeight = FontWeight.ExtraBold,
                     color = Color.White,
-                    maxLines = 2,
+                    maxLines = 1,
                 )
-            }
-            IconButton(onClick = onCycleVoiceMode) {
-                VoiceModeIcon(mode = voiceMode, tint = Color.White)
+                Text(
+                    text = instruction.displayText,
+                    fontSize = 17.sp,
+                    lineHeight = 20.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color(0xFFE6FFFA),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }
@@ -2362,10 +2732,10 @@ private fun MinimalIconBar(
 
     Surface(
         shape = RoundedCornerShape(22.dp),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
-        shadowElevation = 6.dp,
+        color = VeyoHudGlassBg,
+        contentColor = Color(0xFFE2E8F0),
+        border = BorderStroke(1.2.dp, VeyoHudGlassBorder),
+        shadowElevation = 10.dp,
         modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
@@ -2391,12 +2761,12 @@ private fun MinimalIconBar(
 }
 
 @Composable
-private fun LandscapeVerticalMenuRail(
+private fun LandscapeInlineMenuPill(
     activePanel: NavPanel,
     vehicleType: VehicleType,
-    minimized: Boolean,
+    expanded: Boolean,
     onSelect: (NavPanel) -> Unit,
-    onToggleMinimize: () -> Unit,
+    onToggleExpanded: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val vehicleIcon = if (vehicleType == VehicleType.CAMPER) {
@@ -2405,73 +2775,102 @@ private fun LandscapeVerticalMenuRail(
         Icons.Default.DirectionsCar
     }
 
-    if (minimized) {
-        Box(
-            modifier = modifier,
-            contentAlignment = Alignment.CenterStart,
+    if (!expanded) {
+        Surface(
+            shape = CircleShape,
+            color = VeyoHudGlassBg,
+            contentColor = Color(0xFFE2E8F0),
+            border = BorderStroke(1.2.dp, VeyoHudGlassBorder),
+            shadowElevation = 8.dp,
+            modifier = modifier
+                .size(44.dp)
+                .clip(CircleShape)
+                .clickable(onClick = onToggleExpanded),
         ) {
-            Surface(
-                shape = RoundedCornerShape(topEnd = 16.dp, bottomEnd = 16.dp, topStart = 8.dp, bottomStart = 8.dp),
-                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
-                contentColor = MaterialTheme.colorScheme.onSurface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
-                shadowElevation = 6.dp,
-                modifier = Modifier
-                    .size(width = 36.dp, height = 64.dp)
-                    .clickable(onClick = onToggleMinimize),
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.Default.ChevronRight,
-                        contentDescription = "Expand menu rail",
-                        tint = MaterialTheme.colorScheme.onSurface,
-                    )
-                }
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.Default.Menu,
+                    contentDescription = "Expand menu",
+                    tint = Color(0xFFE2E8F0),
+                    modifier = Modifier.size(22.dp),
+                )
             }
         }
         return
     }
 
     Surface(
-        shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
-        shadowElevation = 6.dp,
-        modifier = modifier.width(58.dp),
+        shape = RoundedCornerShape(24.dp),
+        color = VeyoHudGlassBg,
+        contentColor = Color(0xFFE2E8F0),
+        border = BorderStroke(1.2.dp, VeyoHudGlassBorder),
+        shadowElevation = 10.dp,
+        modifier = modifier,
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(vertical = 8.dp, horizontal = 4.dp),
-            verticalArrangement = Arrangement.SpaceBetween,
-            horizontalAlignment = Alignment.CenterHorizontally,
+        Row(
+            modifier = Modifier.padding(start = 6.dp, end = 5.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Column(
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                IconBarItem(Icons.AutoMirrored.Filled.AltRoute, "Route", activePanel == NavPanel.ROUTE, compact = true) {
-                    onSelect(NavPanel.ROUTE)
-                }
-                IconBarItem(vehicleIcon, "Vehicle", activePanel == NavPanel.VEHICLE, compact = true) {
-                    onSelect(NavPanel.VEHICLE)
-                }
-                IconBarItem(Icons.Default.Settings, "Settings", activePanel == NavPanel.SETTINGS, compact = true) {
-                    onSelect(NavPanel.SETTINGS)
-                }
+            IconBarItem(Icons.AutoMirrored.Filled.AltRoute, "Route", activePanel == NavPanel.ROUTE, compact = true) {
+                onSelect(NavPanel.ROUTE)
             }
-            IconButton(
-                onClick = onToggleMinimize,
-                modifier = Modifier.size(40.dp),
+            IconBarItem(vehicleIcon, "Vehicle", activePanel == NavPanel.VEHICLE, compact = true) {
+                onSelect(NavPanel.VEHICLE)
+            }
+            IconBarItem(Icons.Default.Settings, "Settings", activePanel == NavPanel.SETTINGS, compact = true) {
+                onSelect(NavPanel.SETTINGS)
+            }
+            Surface(
+                shape = CircleShape,
+                color = VeyoHudGlassOrb,
+                border = BorderStroke(1.dp, VeyoHudGlassBorder),
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onToggleExpanded),
             ) {
-                Icon(
-                    imageVector = Icons.Default.ChevronLeft,
-                    contentDescription = "Collapse menu rail",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Default.ChevronLeft,
+                        contentDescription = "Collapse menu",
+                        tint = Color(0xFFE2E8F0),
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun LandscapeDemoPill(
+    label: String,
+    selected: Boolean,
+    activeColor: Color = Color(0xFF0EA5E9),
+    onClick: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = if (selected) activeColor.copy(alpha = 0.90f) else VeyoHudGlassBg,
+        border = BorderStroke(
+            if (selected) 1.4.dp else 1.1.dp,
+            if (selected) Color.White.copy(alpha = 0.65f) else VeyoHudGlassBorder,
+        ),
+        shadowElevation = 6.dp,
+        modifier = Modifier
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick),
+    ) {
+        Text(
+            text = label,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = if (selected) Color.White else Color(0xFFE2E8F0),
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
+        )
     }
 }
 
@@ -2733,14 +3132,16 @@ private fun IconBarItem(
     compact: Boolean = false,
     onClick: () -> Unit,
 ) {
-    val bg = if (selected) Color(0xFF0284C7) else Color.Transparent
-    val tint = if (selected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant
+    val bg = if (selected) Color(0xFF0EA5E9).copy(alpha = 0.30f) else Color.Transparent
+    val borderColor = if (selected) VeyoHudCyanGlow.copy(alpha = 0.75f) else Color.Transparent
+    val tint = if (selected) Color(0xFFE0F2FE) else Color(0xFFCBD5E1)
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
             .clip(RoundedCornerShape(14.dp))
             .background(bg)
+            .border(BorderStroke(if (selected) 1.2.dp else 0.dp, borderColor), RoundedCornerShape(14.dp))
             .clickable(onClick = onClick)
             .padding(horizontal = if (compact) 6.dp else 10.dp, vertical = if (compact) 5.dp else 6.dp),
     ) {
@@ -4720,7 +5121,7 @@ private fun CorridorRailOverlay(
     val stretchWidth = if (wideMode) 11.dp else 8.dp
     val badgeRadius = if (wideMode) 21f else 18f
     val flagHalfH = if (wideMode) 12f else 10f
-    val bgColor = Color(0xFF1F242D)
+    val bgColor = Color(0xFF0C1526)
 
     val density = LocalDensity.current
     val coroutineScope = rememberCoroutineScope()
@@ -4744,11 +5145,11 @@ private fun CorridorRailOverlay(
         ?.let { (it.item.routeDistanceMeters - currentRouteDistanceMeters).coerceAtLeast(0.0) }
 
     Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = bgColor.copy(alpha = 0.90f),
+        shape = RoundedCornerShape(22.dp),
+        color = VeyoHudGlassBg,
         contentColor = Color.White,
-        border = BorderStroke(1.dp, Color(0xFF475569).copy(alpha = 0.65f)),
-        shadowElevation = 6.dp,
+        border = BorderStroke(1.2.dp, VeyoHudGlassBorder),
+        shadowElevation = 10.dp,
         modifier = modifier
             .width(railWidth)
             .fillMaxHeight(),
@@ -4876,12 +5277,30 @@ private fun CorridorRailOverlay(
 
                         if (spineBottomY > spineTopY) {
                             drawLine(
-                                color = Color(0xFF64748B).copy(alpha = 0.65f),
+                                color = Color(0xFF64748B).copy(alpha = 0.55f),
                                 start = Offset(cx, spineTopY),
                                 end = Offset(cx, spineBottomY),
                                 strokeWidth = spineWidth.toPx(),
                                 cap = StrokeCap.Round,
                             )
+                            val glowTopY = (spineBottomY - (spineBottomY - spineTopY) * 0.48f)
+                                .coerceIn(spineTopY, spineBottomY)
+                            if (spineBottomY > glowTopY) {
+                                drawLine(
+                                    color = VeyoHudCyanGlow.copy(alpha = 0.28f),
+                                    start = Offset(cx, glowTopY),
+                                    end = Offset(cx, spineBottomY),
+                                    strokeWidth = (spineWidth + 6.dp).toPx(),
+                                    cap = StrokeCap.Round,
+                                )
+                                drawLine(
+                                    color = VeyoHudCyanGlow.copy(alpha = 0.90f),
+                                    start = Offset(cx, glowTopY),
+                                    end = Offset(cx, spineBottomY),
+                                    strokeWidth = spineWidth.toPx(),
+                                    cap = StrokeCap.Round,
+                                )
+                            }
                         }
 
                         val cullMin = viewBottomTrackDp - 48f
@@ -4899,7 +5318,7 @@ private fun CorridorRailOverlay(
                                 CorridorItemType.TRAFFIC -> Color(0xFFEF4444)
                                 CorridorItemType.CLOSED_LANE -> Color.White
                                 CorridorItemType.TOLL -> Color(0xFFF59E0B)
-                                CorridorItemType.TUNNEL -> Color(0xFF8B5CF6)
+                                CorridorItemType.TUNNEL -> Color(0xFF475569)
                                 CorridorItemType.CAR_TRAIN -> Color(0xFF4F46E5)
                                 CorridorItemType.FERRY -> Color(0xFF0284C7)
                                 else -> Color(0xFF38BDF8)
@@ -5036,12 +5455,31 @@ private fun CorridorRailOverlay(
                             }
                         },
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.Navigation,
-                        contentDescription = "Vehicle position",
-                        tint = if (isScrolled) Color(0xFF38BDF8) else Color.White,
+                    Canvas(
                         modifier = Modifier.size(if (wideMode) 22.dp else 18.dp),
-                    )
+                    ) {
+                        val w = size.width
+                        val h = size.height
+                        val arrowPath = androidx.compose.ui.graphics.Path().apply {
+                            moveTo(w / 2f, h * 0.08f)
+                            lineTo(w * 0.88f, h * 0.88f)
+                            lineTo(w / 2f, h * 0.68f)
+                            lineTo(w * 0.12f, h * 0.88f)
+                            close()
+                        }
+                        drawPath(
+                            path = arrowPath,
+                            color = VeyoHudCyanGlow,
+                        )
+                        drawPath(
+                            path = arrowPath,
+                            color = Color(0xFFE0F2FE),
+                            style = androidx.compose.ui.graphics.drawscope.Stroke(
+                                width = 1.6.dp.toPx(),
+                                join = androidx.compose.ui.graphics.StrokeJoin.Round,
+                            ),
+                        )
+                    }
                     Text(
                         text = if (isScrolled) {
                             "+${formatShortKm(scrolledAheadMeters)}"
@@ -5050,7 +5488,7 @@ private fun CorridorRailOverlay(
                         },
                         fontSize = if (wideMode) 15.5.sp else 13.5.sp,
                         fontWeight = FontWeight.Bold,
-                        color = if (isScrolled) Color(0xFF38BDF8) else Color.White,
+                        color = if (isScrolled) VeyoHudCyanGlow else Color.White,
                     )
                 }
             }
@@ -5468,14 +5906,14 @@ private fun MapTapActionMenu(
     onDismiss: () -> Unit,
 ) {
     Surface(
-        shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.97f),
-        contentColor = MaterialTheme.colorScheme.onSurface,
+        shape = RoundedCornerShape(22.dp),
+        color = VeyoHudGlassBg,
+        contentColor = Color(0xFFE2E8F0),
         border = BorderStroke(
-            1.dp,
-            if (tappedSavedPlace != null) Color(0xFFF59E0B).copy(alpha = 0.75f) else MaterialTheme.colorScheme.primary.copy(alpha = 0.5f),
+            1.2.dp,
+            if (tappedSavedPlace != null) VeyoHudAmberGlow.copy(alpha = 0.72f) else VeyoHudCyanGlow.copy(alpha = 0.45f),
         ),
-        shadowElevation = 8.dp,
+        shadowElevation = 10.dp,
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(

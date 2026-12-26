@@ -9,11 +9,12 @@ data class SmoothedMotionOutput(
     val isSnappedToRoute: Boolean,
     val hasArrived: Boolean,
     val isPassingDestination: Boolean = false,
+    val positionSource: PositionSource = PositionSource.GNSS,
 )
 
 /**
- * Pure Kotlin route-snapping, stop-aware arrival detection, and ~30 fps kinematic motion smoother
- * between discrete (e.g. 1 Hz) GNSS updates.
+ * Pure Kotlin route-snapping, stop-aware arrival detection, smooth tunnel dead reckoning,
+ * and ~30 fps kinematic motion smoother between discrete (e.g. 1 Hz) GNSS updates.
  */
 class RouteMotionSmoother(
     val snapThresholdMeters: Double = 40.0,
@@ -23,6 +24,7 @@ class RouteMotionSmoother(
 ) {
     private var activeRouteId: String? = null
     private var isSnapped: Boolean = false
+    private var wasDeadReckoning: Boolean = false
     private var enteredArrivalZone: Boolean = false
     private var displayedAlongTrackM: Double = 0.0
     private var gpsSpeedMps: Double = 0.0
@@ -34,6 +36,7 @@ class RouteMotionSmoother(
     fun reset() {
         activeRouteId = null
         isSnapped = false
+        wasDeadReckoning = false
         enteredArrivalZone = false
         displayedAlongTrackM = 0.0
         gpsSpeedMps = 0.0
@@ -77,18 +80,21 @@ class RouteMotionSmoother(
         gpsSpeedMps = position.speedMps.coerceAtLeast(0.0)
 
         return if (proj.crossTrackMeters <= snapThresholdMeters) {
-            if (isSnapped && abs(proj.alongTrackMeters - displayedAlongTrackM) <= 35.0) {
+            val maxBlendGap = if (wasDeadReckoning) 250.0 else 35.0
+            if (isSnapped && abs(proj.alongTrackMeters - displayedAlongTrackM) <= maxBlendGap) {
                 val errM = proj.alongTrackMeters - displayedAlongTrackM
+                val catchupDivisor = if (wasDeadReckoning) 1.5 else 0.8
                 blendedSpeedMps = if (gpsSpeedMps < 0.8 && abs(errM) < 4.0) {
                     0.0
                 } else {
-                    (gpsSpeedMps + errM / 0.8)
+                    (gpsSpeedMps + errM / catchupDivisor)
                         .coerceIn(0.0, (gpsSpeedMps * 1.55).coerceAtLeast(gpsSpeedMps + 4.0))
                 }
             } else {
                 displayedAlongTrackM = proj.alongTrackMeters
                 blendedSpeedMps = gpsSpeedMps
             }
+            wasDeadReckoning = false
             isSnapped = true
 
             val sample = RouteGeometry.sampleAlongRoute(route, displayedAlongTrackM)
@@ -106,8 +112,10 @@ class RouteMotionSmoother(
                 isSnappedToRoute = true,
                 hasArrived = hasArrived,
                 isPassingDestination = isPassing,
+                positionSource = PositionSource.GNSS,
             )
         } else {
+            wasDeadReckoning = false
             isSnapped = false
             displayedAlongTrackM = proj.alongTrackMeters
             blendedSpeedMps = gpsSpeedMps
@@ -126,31 +134,99 @@ class RouteMotionSmoother(
                 isSnappedToRoute = false,
                 hasArrived = hasArrived,
                 isPassingDestination = isPassing,
+                positionSource = PositionSource.GNSS,
             )
         }
     }
 
     fun tick(route: Route, nowEpochMs: Long): SmoothedMotionOutput? {
         if (!isSnapped || route.id != activeRouteId || lastGnssEpochMs == 0L) return null
-        if ((nowEpochMs - lastGnssEpochMs) > 3_000L) return null
 
         val dt = ((nowEpochMs - lastTickEpochMs) / 1000.0).coerceIn(0.0, 0.25)
         if (dt < 0.005) return null
         lastTickEpochMs = nowEpochMs
-        if (blendedSpeedMps < 0.2) return null
 
-        displayedAlongTrackM = (displayedAlongTrackM + blendedSpeedMps * dt)
-            .coerceIn(0.0, route.totalDistanceMeters)
-        blendedSpeedMps += (gpsSpeedMps - blendedSpeedMps) * (dt * 1.5).coerceAtMost(1.0)
+        val ageMs = (nowEpochMs - lastGnssEpochMs).coerceAtLeast(0L)
+        val inTunnel = route.dynamicCorridorItems.any { item ->
+            item.type == CorridorItemType.TUNNEL &&
+                item.lengthMeters > 0.0 &&
+                displayedAlongTrackM >= (item.routeDistanceMeters - 180.0) &&
+                displayedAlongTrackM <= (item.routeDistanceMeters + item.lengthMeters + 300.0)
+        }
 
+        // Case A: Normal GNSS interpolation (< 2.5 s since last fix)
+        if (ageMs <= 2_500L) {
+            if (blendedSpeedMps < 0.2) return null
+            displayedAlongTrackM = (displayedAlongTrackM + blendedSpeedMps * dt)
+                .coerceIn(0.0, route.totalDistanceMeters)
+            blendedSpeedMps += (gpsSpeedMps - blendedSpeedMps) * (dt * 1.5).coerceAtMost(1.0)
+            val sample = RouteGeometry.sampleAlongRoute(route, displayedAlongTrackM)
+            lastBearingDeg = sample.bearingDegrees
+            return SmoothedMotionOutput(
+                location = sample.location,
+                bearingDegrees = sample.bearingDegrees,
+                alongTrackMeters = displayedAlongTrackM,
+                isSnappedToRoute = true,
+                hasArrived = false,
+                positionSource = PositionSource.GNSS,
+            )
+        }
+
+        // Case B: Smooth Tunnel Dead Reckoning (continues throughout the entire tunnel up to 15 min)
+        if (inTunnel && ageMs <= 900_000L) {
+            wasDeadReckoning = true
+            val tunnelLimitMps = route.speedLimitAt(displayedAlongTrackM)?.let { it / 3.6 }
+            val baseSpeedMps = if (gpsSpeedMps >= 3.0) {
+                gpsSpeedMps
+            } else {
+                tunnelLimitMps ?: (60.0 / 3.6)
+            }
+            val drSpeedMps = if (tunnelLimitMps != null) {
+                baseSpeedMps.coerceAtMost(tunnelLimitMps * 1.10)
+            } else {
+                baseSpeedMps
+            }
+            displayedAlongTrackM = (displayedAlongTrackM + drSpeedMps * dt)
+                .coerceIn(0.0, route.totalDistanceMeters)
+            val sample = RouteGeometry.sampleAlongRoute(route, displayedAlongTrackM)
+            lastBearingDeg = sample.bearingDegrees
+            return SmoothedMotionOutput(
+                location = sample.location,
+                bearingDegrees = sample.bearingDegrees,
+                alongTrackMeters = displayedAlongTrackM,
+                isSnappedToRoute = true,
+                hasArrived = false,
+                positionSource = PositionSource.DEAD_RECKONING,
+            )
+        }
+
+        // Case C: Brief open-sky GPS dropout (coast gently up to 12 s)
+        if (!inTunnel && ageMs <= 12_000L) {
+            wasDeadReckoning = true
+            blendedSpeedMps = (blendedSpeedMps * (1.0 - dt * 0.25).coerceAtLeast(0.0)).coerceAtLeast(0.0)
+            displayedAlongTrackM = (displayedAlongTrackM + blendedSpeedMps * dt)
+                .coerceIn(0.0, route.totalDistanceMeters)
+            val sample = RouteGeometry.sampleAlongRoute(route, displayedAlongTrackM)
+            lastBearingDeg = sample.bearingDegrees
+            return SmoothedMotionOutput(
+                location = sample.location,
+                bearingDegrees = sample.bearingDegrees,
+                alongTrackMeters = displayedAlongTrackM,
+                isSnappedToRoute = true,
+                hasArrived = false,
+                positionSource = PositionSource.DEAD_RECKONING,
+            )
+        }
+
+        // Case D: Prolonged open-sky GPS outage — hold cleanly at last known position with LOST badge
         val sample = RouteGeometry.sampleAlongRoute(route, displayedAlongTrackM)
-        lastBearingDeg = sample.bearingDegrees
         return SmoothedMotionOutput(
             location = sample.location,
-            bearingDegrees = sample.bearingDegrees,
+            bearingDegrees = lastBearingDeg ?: sample.bearingDegrees,
             alongTrackMeters = displayedAlongTrackM,
             isSnappedToRoute = true,
             hasArrived = false,
+            positionSource = PositionSource.LOST,
         )
     }
 }

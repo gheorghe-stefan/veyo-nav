@@ -94,4 +94,67 @@ class NavigationCameraAndArrowTest {
         // Far beyond lookahead returns null
         assertNull(RouteGeometry.upcomingManeuverArrow(route, currentDistanceMeters = 0.0, maxLookaheadMeters = 50.0))
     }
+
+    @Test
+    fun preferred3dTiltOverridesDefaultHorizonAndStaysClampedIn3dWhile2dRemainsFlat() {
+        val tiltedDown = NavigationCameraPolicy.computeTarget(
+            cameraMode = CameraMode.THREE_D,
+            speedKmh = 80.0,
+            upcomingManeuver = null,
+            distanceToManeuverMeters = null,
+            autoZoomEnabled = true,
+            preferred3dTiltDegrees = 42.0,
+        )
+        assertEquals(42.0, tiltedDown.tiltDegrees, 0.5)
+
+        val moreHorizon = NavigationCameraPolicy.computeTarget(
+            cameraMode = CameraMode.THREE_D,
+            speedKmh = 80.0,
+            upcomingManeuver = null,
+            distanceToManeuverMeters = null,
+            autoZoomEnabled = true,
+            preferred3dTiltDegrees = 64.0,
+        )
+        assertEquals(64.0, moreHorizon.tiltDegrees, 0.5)
+
+        val clampedHigh = NavigationCameraPolicy.computeTarget(
+            cameraMode = CameraMode.THREE_D,
+            speedKmh = 80.0,
+            upcomingManeuver = null,
+            distanceToManeuverMeters = null,
+            autoZoomEnabled = true,
+            preferred3dTiltDegrees = 90.0,
+        )
+        assertTrue(clampedHigh.tiltDegrees <= 65.0)
+
+        val clampedLow = NavigationCameraPolicy.computeTarget(
+            cameraMode = CameraMode.THREE_D,
+            speedKmh = 80.0,
+            upcomingManeuver = null,
+            distanceToManeuverMeters = null,
+            autoZoomEnabled = true,
+            preferred3dTiltDegrees = 5.0,
+        )
+        assertTrue(clampedLow.tiltDegrees >= 20.0)
+
+        val flat2d = NavigationCameraPolicy.computeTarget(
+            cameraMode = CameraMode.TWO_D,
+            speedKmh = 80.0,
+            upcomingManeuver = null,
+            distanceToManeuverMeters = null,
+            autoZoomEnabled = true,
+            preferred3dTiltDegrees = 64.0,
+        )
+        assertEquals(0.0, flat2d.tiltDegrees, 0.01)
+
+        val manualZoom3d = NavigationCameraPolicy.computeTarget(
+            cameraMode = CameraMode.THREE_D,
+            speedKmh = 80.0,
+            upcomingManeuver = null,
+            distanceToManeuverMeters = null,
+            autoZoomEnabled = false,
+            preferred3dTiltDegrees = 44.0,
+        )
+        assertEquals(44.0, manualZoom3d.tiltDegrees, 0.5)
+    }
 }

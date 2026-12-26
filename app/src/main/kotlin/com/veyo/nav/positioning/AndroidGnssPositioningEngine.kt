@@ -2,10 +2,13 @@ package com.veyo.nav.positioning
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.location.GnssStatus
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.os.Build
 import android.os.Looper
+import android.util.Log
 import com.veyo.nav.domain.model.FusedPosition
 import com.veyo.nav.domain.model.GeoPoint
 import com.veyo.nav.domain.model.PositionSource
@@ -15,13 +18,15 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 
 /**
- * Low-power live Android GNSS [IPositioningEngine] using 1 Hz / 2 m updates for real road drives.
- * Degrades cleanly if location permission or GPS provider is unavailable.
+ * Hardware-fused Android GNSS [IPositioningEngine].
+ * On Android 12+ (API 31+), prefers [LocationManager.FUSED_PROVIDER] (GNSS + IMU fusion,
+ * zero Play Services dependency) alongside `minDistanceMeters = 0f` for instant re-lock
+ * at tunnel exits. Monitors [GnssStatus] satellite fix count for tunnel-entry awareness.
  */
 class AndroidGnssPositioningEngine(
     context: Context,
     private val minTimeMs: Long = 1_000L,
-    private val minDistanceMeters: Float = 2f,
+    private val minDistanceMeters: Float = 0f,
 ) : IPositioningEngine {
 
     private val locationManager = context.applicationContext
@@ -31,9 +36,29 @@ class AndroidGnssPositioningEngine(
     override val positions: Flow<FusedPosition> = _positions.asSharedFlow()
 
     private var isStarted = false
+    @Volatile
+    private var lastUsedSatellites: Int = -1
+    val currentUsedSatellites: Int
+        get() = lastUsedSatellites
 
     private val listener = LocationListener { location ->
         emitLocation(location)
+    }
+
+    private val gnssStatusCallback = object : GnssStatus.Callback() {
+        override fun onSatelliteStatusChanged(status: GnssStatus) {
+            var usedInFix = 0
+            val count = status.satelliteCount
+            for (i in 0 until count) {
+                if (status.usedInFix(i)) usedInFix++
+            }
+            if ((usedInFix == 0 && lastUsedSatellites != 0) ||
+                (usedInFix > 0 && lastUsedSatellites == 0)
+            ) {
+                Log.d("VeyoGnss", "GNSS satellites usedInFix: $lastUsedSatellites -> $usedInFix (total=$count)")
+            }
+            lastUsedSatellites = usedInFix
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -41,23 +66,47 @@ class AndroidGnssPositioningEngine(
         if (isStarted) return
         val lm = locationManager ?: return
         runCatching {
-            val providers = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
+            val providers = buildList {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    add(LocationManager.FUSED_PROVIDER)
+                }
+                add(LocationManager.GPS_PROVIDER)
+                add(LocationManager.NETWORK_PROVIDER)
+            }
             val lastBest = providers
                 .mapNotNull { p -> runCatching { lm.getLastKnownLocation(p) }.getOrNull() }
                 .maxByOrNull { it.time }
             if (lastBest != null) {
                 emitLocation(lastBest)
             }
+
+            var registered = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                runCatching { lm.allProviders.contains(LocationManager.FUSED_PROVIDER) }.getOrDefault(false)
+            ) {
+                runCatching {
+                    lm.requestLocationUpdates(
+                        LocationManager.FUSED_PROVIDER,
+                        minTimeMs,
+                        minDistanceMeters,
+                        listener,
+                        Looper.getMainLooper(),
+                    )
+                    registered = true
+                }
+            }
             if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                lm.requestLocationUpdates(
-                    LocationManager.GPS_PROVIDER,
-                    minTimeMs,
-                    minDistanceMeters,
-                    listener,
-                    Looper.getMainLooper(),
-                )
-                isStarted = true
-            } else if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+                runCatching {
+                    lm.requestLocationUpdates(
+                        LocationManager.GPS_PROVIDER,
+                        minTimeMs,
+                        minDistanceMeters,
+                        listener,
+                        Looper.getMainLooper(),
+                    )
+                    registered = true
+                }
+            } else if (!registered && lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
                 lm.requestLocationUpdates(
                     LocationManager.NETWORK_PROVIDER,
                     2_000L,
@@ -65,14 +114,19 @@ class AndroidGnssPositioningEngine(
                     listener,
                     Looper.getMainLooper(),
                 )
-                isStarted = true
+                registered = true
             }
+            runCatching {
+                lm.registerGnssStatusCallback(gnssStatusCallback, android.os.Handler(Looper.getMainLooper()))
+            }
+            isStarted = registered
         }
     }
 
     override fun stop() {
         if (!isStarted) return
         runCatching { locationManager?.removeUpdates(listener) }
+        runCatching { locationManager?.unregisterGnssStatusCallback(gnssStatusCallback) }
         isStarted = false
     }
 

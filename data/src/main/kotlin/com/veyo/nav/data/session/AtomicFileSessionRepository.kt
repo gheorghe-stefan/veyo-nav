@@ -8,6 +8,7 @@ import com.veyo.nav.domain.model.GeoPoint
 import com.veyo.nav.domain.model.ManeuverType
 import com.veyo.nav.domain.model.MapProviderId
 import com.veyo.nav.domain.model.MapThemeMode
+import com.veyo.nav.domain.model.NavigationCameraPolicy
 import com.veyo.nav.domain.model.NavigationSessionSnapshot
 import com.veyo.nav.domain.model.PoiCategory
 import com.veyo.nav.domain.model.PolylineDecoder
@@ -132,6 +133,7 @@ class AtomicFileSessionRepository(
         setProperty("corridor.enabledTypes", s.enabledCorridorTypes.joinToString(",") { it.name })
         setProperty("map.terrainHillshade", s.terrainHillshadeEnabled.toString())
         setProperty("camera.autoZoom", s.autoZoomEnabled.toString())
+        setProperty("camera.preferred3dTiltDegrees", s.preferred3dTiltDegrees.toString())
         setProperty("route.optimization", s.routeOptimization.name)
         setProperty("savedPlace.count", s.savedPlaces.size.toString())
         s.savedPlaces.forEachIndexed { idx, place ->
@@ -410,6 +412,12 @@ class AtomicFileSessionRepository(
             enabledCorridorTypes = enabledCorridorTypes,
             terrainHillshadeEnabled = p.getProperty("map.terrainHillshade", "true").toBoolean(),
             autoZoomEnabled = p.getProperty("camera.autoZoom", "true").toBoolean(),
+            preferred3dTiltDegrees = (p.getProperty("camera.preferred3dTiltDegrees")?.toDoubleOrNull()
+                ?: NavigationCameraPolicy.DEFAULT_3D_TILT_DEGREES)
+                .coerceIn(
+                    NavigationCameraPolicy.MIN_3D_TILT_DEGREES,
+                    NavigationCameraPolicy.MAX_3D_TILT_DEGREES,
+                ),
             routeOptimization = runCatching {
                 RouteOptimization.valueOf(
                     p.getProperty("route.optimization", RouteOptimization.FASTEST.name),
