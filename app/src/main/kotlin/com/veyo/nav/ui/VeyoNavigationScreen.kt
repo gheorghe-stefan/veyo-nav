@@ -219,6 +219,7 @@ fun VeyoNavigationScreen(
     var placeToDelete by remember { mutableStateOf<SavedPlace?>(null) }
     var isBottomBarMinimized by remember { mutableStateOf(false) }
     var liveMapFps by remember { mutableIntStateOf(0) }
+    var showHorizonMist by remember { mutableStateOf(false) }
     val hasModalPanel = !isInPipMode && state.activePanel != NavPanel.NONE
 
     LaunchedEffect(state.activePanel) {
@@ -288,34 +289,26 @@ fun VeyoNavigationScreen(
                 onPerfSample = controller::logPerfSample,
                 onPerfTierChanged = controller::logPerfDowngrade,
                 onLiveFpsChanged = { liveMapFps = it },
+                onHorizonMistChanged = { showHorizonMist = it },
                 modifier = Modifier.fillMaxSize(),
             )
 
-            if (!isInPipMode) {
-                val fpsColor = when {
-                    liveMapFps >= 30 -> Color(0xFF34D399)
-                    liveMapFps in 18..29 -> Color(0xFFFBBF24)
-                    liveMapFps in 1..17 -> Color(0xFFF87171)
-                    else -> Color(0xFF94A3B8)
-                }
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = Color(0xFF0F172A).copy(alpha = 0.72f),
-                    border = BorderStroke(0.5.dp, Color(0xFF475569).copy(alpha = 0.55f)),
+            if (showHorizonMist && !isInPipMode) {
+                Box(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
-                        .statusBarsPadding()
-                        .padding(top = 2.dp),
-                ) {
-                    Text(
-                        text = if (liveMapFps > 0) "$liveMapFps fps" else "-- fps",
-                        fontSize = 10.sp,
-                        lineHeight = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = fpsColor,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
-                    )
-                }
+                        .fillMaxWidth()
+                        .height(if (isLandscape) 44.dp else 68.dp)
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    Color(0xFF0A1222).copy(alpha = 0.78f),
+                                    Color(0xFF0A1222).copy(alpha = 0.34f),
+                                    Color.Transparent,
+                                ),
+                            ),
+                        ),
+                )
             }
 
             if (isInPipMode) {
@@ -384,6 +377,33 @@ fun VeyoNavigationScreen(
                         placeToDelete = place
                     },
                 )
+            }
+
+            if (!isInPipMode) {
+                val fpsColor = when {
+                    liveMapFps >= 30 -> Color(0xFF34D399)
+                    liveMapFps in 18..29 -> Color(0xFFFBBF24)
+                    liveMapFps in 1..17 -> Color(0xFFF87171)
+                    else -> Color(0xFF94A3B8)
+                }
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = Color(0xFF0F172A).copy(alpha = 0.72f),
+                    border = BorderStroke(0.5.dp, Color(0xFF475569).copy(alpha = 0.55f)),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .statusBarsPadding()
+                        .padding(top = 0.dp),
+                ) {
+                    Text(
+                        text = if (liveMapFps > 0) "$liveMapFps fps" else "-- fps",
+                        fontSize = 10.sp,
+                        lineHeight = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = fpsColor,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                    )
+                }
             }
         }
 
@@ -810,7 +830,7 @@ private fun PortraitHudOverlay(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 4.dp),
+                .padding(start = 12.dp, end = 12.dp, top = 20.dp, bottom = 4.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             val activeInstruction = state.activeInstruction
@@ -5277,30 +5297,12 @@ private fun CorridorRailOverlay(
 
                         if (spineBottomY > spineTopY) {
                             drawLine(
-                                color = Color(0xFF64748B).copy(alpha = 0.55f),
+                                color = Color(0xFF64748B).copy(alpha = 0.60f),
                                 start = Offset(cx, spineTopY),
                                 end = Offset(cx, spineBottomY),
                                 strokeWidth = spineWidth.toPx(),
                                 cap = StrokeCap.Round,
                             )
-                            val glowTopY = (spineBottomY - (spineBottomY - spineTopY) * 0.48f)
-                                .coerceIn(spineTopY, spineBottomY)
-                            if (spineBottomY > glowTopY) {
-                                drawLine(
-                                    color = VeyoHudCyanGlow.copy(alpha = 0.28f),
-                                    start = Offset(cx, glowTopY),
-                                    end = Offset(cx, spineBottomY),
-                                    strokeWidth = (spineWidth + 6.dp).toPx(),
-                                    cap = StrokeCap.Round,
-                                )
-                                drawLine(
-                                    color = VeyoHudCyanGlow.copy(alpha = 0.90f),
-                                    start = Offset(cx, glowTopY),
-                                    end = Offset(cx, spineBottomY),
-                                    strokeWidth = spineWidth.toPx(),
-                                    cap = StrokeCap.Round,
-                                )
-                            }
                         }
 
                         val cullMin = viewBottomTrackDp - 48f

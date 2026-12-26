@@ -42,6 +42,8 @@ import com.veyo.nav.domain.model.CameraTargetState
 import com.veyo.nav.domain.model.CorridorItemType
 import com.veyo.nav.domain.model.CorridorTimelineItem
 import com.veyo.nav.domain.model.GeoPoint
+import com.veyo.nav.domain.model.HorizonLodController
+import com.veyo.nav.domain.model.HorizonRenderConfig
 import com.veyo.nav.domain.model.ManeuverArrowOverlay
 import com.veyo.nav.domain.model.ManeuverType
 import com.veyo.nav.state.VehicleMotionFrame
@@ -56,6 +58,7 @@ import com.veyo.nav.domain.model.RouteLodTier
 import com.veyo.nav.domain.model.SavedPlace
 import com.veyo.nav.domain.model.TrafficIncident
 import com.veyo.nav.domain.model.TrafficSeverity
+import com.veyo.nav.domain.model.TunnelMeshGeometry
 import kotlinx.coroutines.delay
 import org.maplibre.android.MapLibre
 import org.maplibre.android.camera.CameraPosition
@@ -84,6 +87,7 @@ import org.maplibre.geojson.Feature
 import org.maplibre.geojson.FeatureCollection
 import org.maplibre.geojson.LineString
 import org.maplibre.geojson.Point
+import org.maplibre.geojson.Polygon
 
 private const val DEM_SOURCE_ID = "veyo-dem-source"
 private const val HILLSHADE_LAYER_ID = "veyo-hillshade-layer"
@@ -102,9 +106,8 @@ private const val ROUTE_TUNNEL_CASING_LAYER_ID = "veyo-route-tunnel-casing-layer
 private const val ROUTE_TUNNEL_LINE_LAYER_ID = "veyo-route-tunnel-line-layer"
 private const val ROUTE_TUNNEL_HIGHLIGHT_LAYER_ID = "veyo-route-tunnel-highlight-layer"
 private const val ROUTE_TUNNEL_DASH_LAYER_ID = "veyo-route-tunnel-dash-layer"
-private const val ROUTE_TUNNEL_PORTAL_SOURCE_ID = "veyo-route-tunnel-portal-source"
-private const val ROUTE_TUNNEL_PORTAL_LAYER_ID = "veyo-route-tunnel-portal-layer"
-private const val IMG_TUNNEL_PORTAL_ARCH = "veyo-tunnel-portal-arch"
+private const val ROUTE_TUNNEL_3D_SOURCE_ID = "veyo-route-tunnel-3d-source"
+private const val ROUTE_TUNNEL_3D_LAYER_ID = "veyo-route-tunnel-3d-layer"
 private const val ROUTE_LABELS_SOURCE_ID = "veyo-route-labels-source"
 private const val ROUTE_LABELS_LAYER_ID = "veyo-route-labels-layer"
 private const val SELECTED_STRETCH_SOURCE_ID = "veyo-selected-stretch-source"
@@ -223,6 +226,7 @@ fun MapLibreCanvas(
     onPerfSample: (Map<String, Any?>) -> Unit = {},
     onPerfTierChanged: (Int, String) -> Unit = { _, _ -> },
     onLiveFpsChanged: (Int) -> Unit = {},
+    onHorizonMistChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -265,18 +269,23 @@ fun MapLibreCanvas(
     val latestOnPerfSample by rememberUpdatedState(onPerfSample)
     val latestOnPerfTierChanged by rememberUpdatedState(onPerfTierChanged)
     val latestOnLiveFpsChanged by rememberUpdatedState(onLiveFpsChanged)
+    val latestOnHorizonMistChanged by rememberUpdatedState(onHorizonMistChanged)
     val lastPrismZoom = remember { doubleArrayOf(-1.0) }
     val lastPrismLat = remember { doubleArrayOf(Double.NaN) }
     val lastPrismLon = remember { doubleArrayOf(Double.NaN) }
     val lastPrismBearing = remember { doubleArrayOf(Double.NaN) }
     val lastPrismSource = remember { arrayOf<PositionSource?>(null) }
+    val lastPrismInTunnel = remember { booleanArrayOf(false) }
     val isGestureActive = remember { booleanArrayOf(false) }
     val isShoveGestureActive = remember { booleanArrayOf(false) }
+    val lastShoveEndMs = remember { longArrayOf(0L) }
     var isGestureMoving by remember { mutableStateOf(false) }
     var styleLoadedVersion by remember { mutableIntStateOf(0) }
     var routeLodTier by remember { mutableStateOf(RouteLodTier.REGIONAL) }
-    // Adaptive rendering quality tier driven by real measured MapLibre FPS (0=full, 1=no 3D buildings, 2=no hillshade/POI labels)
-    var adaptiveQualityTier by remember { mutableIntStateOf(0) }
+    // Adaptive Horizon Tile LOD & aggressive FPS guard (< 28 / < 20 fps)
+    val horizonController = remember { HorizonLodController() }
+    var horizonConfig by remember { mutableStateOf(HorizonRenderConfig()) }
+    val latestHorizonConfig by rememberUpdatedState(horizonConfig)
     val mapFrameTimesNs = remember { LongArray(64) }
     val mapFrameMeta = remember { intArrayOf(0, 0) } // [writeIdx, count]
     val uiFrameTimesNs = remember { LongArray(64) }
@@ -332,6 +341,16 @@ fun MapLibreCanvas(
             ensurePoiBadgeImages(style)
             ensureTerrainAnd3dLayers(style, isNightTheme, terrainHillshadeEnabled)
             ensureOverlayLayers(style, isNightTheme)
+            applyBaseMapDeclutter(style)
+            val initialEffectiveTilt = if (cameraMode == CameraMode.THREE_D) preferred3dTiltDegrees else 0.0
+            val initialHorizonCfg = horizonController.evaluate(
+                tiltDegrees = initialEffectiveTilt,
+                isActivelyNavigating = isActivelyNavigating,
+                terrainEnabled = terrainHillshadeEnabled,
+            )
+            horizonConfig = initialHorizonCfg
+            latestOnHorizonMistChanged(initialHorizonCfg.showHorizonMist)
+            applyHorizonRenderConfig(map, style, initialHorizonCfg, isGestureActive[0])
             val currentZoom = map.cameraPosition.zoom
             lastPrismZoom[0] = currentZoom
             val initialLod = RouteGeometry.lodTierForZoom(currentZoom)
@@ -351,6 +370,9 @@ fun MapLibreCanvas(
                 savedPlaces = savedPlaces,
                 showPanPois = panPois.isNotEmpty(),
                 activeRoute = activeRoute,
+                vehiclePosition = vehiclePosition,
+                poiCullRadiusMeters = initialHorizonCfg.poiCullRadiusMeters,
+                showNonRoutePois = initialHorizonCfg.showNonRoutePois,
             )
             updatePinsAndSelectionsOverlay(
                 style = style,
@@ -370,6 +392,7 @@ fun MapLibreCanvas(
                 vehicleBearingDegrees = vehicleBearingDegrees,
                 positionSource = positionSource,
                 zoom = currentZoom,
+                isInTunnel = lastPrismInTunnel[0],
             )
             styleLoadedVersion += 1
         }
@@ -410,7 +433,38 @@ fun MapLibreCanvas(
         updateTrafficOverlay(style = style, trafficIncidents = trafficIncidents, activeRoute = activeRoute)
     }
 
-    LaunchedEffect(mapLibreMap, styleLoadedVersion, panPois, savedPlaces, activeRoute) {
+    LaunchedEffect(
+        mapLibreMap,
+        styleLoadedVersion,
+        isActivelyNavigating,
+        cameraMode,
+        preferred3dTiltDegrees,
+        terrainHillshadeEnabled,
+    ) {
+        val map = mapLibreMap ?: return@LaunchedEffect
+        val effectiveTilt = if (cameraMode == CameraMode.THREE_D) preferred3dTiltDegrees else 0.0
+        if (!isActivelyNavigating) {
+            horizonController.reset()
+        }
+        val cfg = horizonController.evaluate(
+            tiltDegrees = effectiveTilt,
+            isActivelyNavigating = isActivelyNavigating,
+            terrainEnabled = terrainHillshadeEnabled,
+        )
+        horizonConfig = cfg
+        latestOnHorizonMistChanged(cfg.showHorizonMist)
+        applyHorizonRenderConfig(map, map.style, cfg, isGestureActive[0])
+    }
+
+    LaunchedEffect(
+        mapLibreMap,
+        styleLoadedVersion,
+        panPois,
+        savedPlaces,
+        activeRoute,
+        horizonConfig.poiCullRadiusMeters,
+        horizonConfig.showNonRoutePois,
+    ) {
         val style = mapLibreMap?.style ?: return@LaunchedEffect
         if (!style.isFullyLoaded) return@LaunchedEffect
         updatePoisAndSavedOverlay(
@@ -419,6 +473,9 @@ fun MapLibreCanvas(
             savedPlaces = savedPlaces,
             showPanPois = panPois.isNotEmpty(),
             activeRoute = activeRoute,
+            vehiclePosition = latestVehiclePosition,
+            poiCullRadiusMeters = horizonConfig.poiCullRadiusMeters,
+            showNonRoutePois = horizonConfig.showNonRoutePois,
         )
     }
 
@@ -455,6 +512,25 @@ fun MapLibreCanvas(
         updateManeuverArrowOverlay(style = style, maneuverArrow = maneuverArrow)
     }
 
+    LaunchedEffect(mapLibreMap, styleLoadedVersion, isActivelyNavigating, isCameraFollowing) {
+        val style = mapLibreMap?.style ?: return@LaunchedEffect
+        if (!style.isFullyLoaded) return@LaunchedEffect
+        val layer = style.getLayerAs<SymbolLayer>(VEHICLE_CURSOR_LAYER_ID) ?: return@LaunchedEffect
+        if (isActivelyNavigating && isCameraFollowing) {
+            layer.setProperties(
+                PropertyFactory.iconRotationAlignment(Property.ICON_ROTATION_ALIGNMENT_VIEWPORT),
+                PropertyFactory.iconPitchAlignment(Property.ICON_PITCH_ALIGNMENT_VIEWPORT),
+                PropertyFactory.iconRotate(0f),
+            )
+        } else {
+            layer.setProperties(
+                PropertyFactory.iconRotationAlignment(Property.ICON_ROTATION_ALIGNMENT_MAP),
+                PropertyFactory.iconPitchAlignment(Property.ICON_PITCH_ALIGNMENT_MAP),
+                PropertyFactory.iconRotate(Expression.get("bearing")),
+            )
+        }
+    }
+
     LaunchedEffect(mapLibreMap, styleLoadedVersion, vehiclePosition, vehicleBearingDegrees, positionSource) {
         if (motionFrameFlow != null) return@LaunchedEffect
         val map = mapLibreMap ?: return@LaunchedEffect
@@ -468,6 +544,7 @@ fun MapLibreCanvas(
             vehicleBearingDegrees = vehicleBearingDegrees,
             positionSource = positionSource,
             zoom = currentZoom,
+            isInTunnel = lastPrismInTunnel[0],
         )
     }
 
@@ -505,12 +582,14 @@ fun MapLibreCanvas(
                     kotlin.math.abs(((frame.bearingDegrees - lastPrismBearing[0] + 540.0) % 360.0) - 180.0)
                 }
                 val sourceChanged = lastPrismSource[0] != frame.positionSource
+                val tunnelChanged = lastPrismInTunnel[0] != frame.isInTunnel
                 val zoomChanged = kotlin.math.abs(currentZoom - lastPrismZoom[0]) >= 0.15
-                if (movedEnough || bearingDelta >= 0.5 || sourceChanged || zoomChanged) {
+                if (movedEnough || bearingDelta >= 0.5 || sourceChanged || tunnelChanged || zoomChanged) {
                     lastPrismLat[0] = frame.position.latitude
                     lastPrismLon[0] = frame.position.longitude
                     lastPrismBearing[0] = frame.bearingDegrees
                     lastPrismSource[0] = frame.positionSource
+                    lastPrismInTunnel[0] = frame.isInTunnel
                     lastPrismZoom[0] = currentZoom
                     updateVehiclePrismOverlay(
                         style = style,
@@ -518,6 +597,7 @@ fun MapLibreCanvas(
                         vehicleBearingDegrees = frame.bearingDegrees,
                         positionSource = frame.positionSource,
                         zoom = currentZoom,
+                        isInTunnel = frame.isInTunnel,
                     )
                 }
             }
@@ -548,10 +628,16 @@ fun MapLibreCanvas(
         }
     }
 
-    // Always-on lightweight 1 Hz live Map FPS readout + active-nav Choreographer/Adaptive Quality Guard
+    // Always-on lightweight 1 Hz live Map FPS readout + active-nav Choreographer/Horizon LOD FPS Guard
     LaunchedEffect(mapLibreMap, styleLoadedVersion, isActivelyNavigating, terrainHillshadeEnabled) {
-        if (!isActivelyNavigating && adaptiveQualityTier != 0) {
-            adaptiveQualityTier = 0
+        if (!isActivelyNavigating) {
+            horizonController.reset()
+            val resetCfg = horizonController.evaluate(0.0, false, terrainHillshadeEnabled)
+            if (horizonConfig != resetCfg) {
+                horizonConfig = resetCfg
+                latestOnHorizonMistChanged(false)
+                mapLibreMap?.let { applyHorizonRenderConfig(it, it.style, resetCfg, isGestureActive[0]) }
+            }
         }
         val choreographer = if (isActivelyNavigating) Choreographer.getInstance() else null
         val uiCb = object : Choreographer.FrameCallback {
@@ -565,9 +651,6 @@ fun MapLibreCanvas(
         }
         choreographer?.postFrameCallback(uiCb)
         try {
-            var low18Sec = 0
-            var low15Sec = 0
-            var high28Sec = 0
             var tickSec = 0
             val tmpDeltas = DoubleArray(63)
             fun computeFpsAndP95(buf: LongArray, meta: IntArray): Pair<Int, Int> {
@@ -606,57 +689,28 @@ fun MapLibreCanvas(
                 if (!isActivelyNavigating) continue
 
                 val (uiFps, _) = computeFpsAndP95(uiFrameTimesNs, uiFrameMeta)
-                val style = mapLibreMap?.style
-
-                if (mapFps in 1..17) {
-                    low18Sec++
-                    high28Sec = 0
-                } else {
-                    low18Sec = 0
+                val currentTilt = mapLibreMap?.cameraPosition?.tilt
+                    ?: if (latestCameraMode == CameraMode.THREE_D) latestPreferred3dTilt else 0.0
+                val prevTier = horizonController.currentTier
+                val nextCfg = horizonController.onFpsSample(
+                    mapFps = mapFps,
+                    isActivelyNavigating = true,
+                    tiltDegrees = currentTilt,
+                    terrainEnabled = terrainHillshadeEnabled,
+                )
+                if (nextCfg != horizonConfig) {
+                    horizonConfig = nextCfg
+                    latestOnHorizonMistChanged(nextCfg.showHorizonMist)
+                    mapLibreMap?.let { applyHorizonRenderConfig(it, it.style, nextCfg, isGestureActive[0]) }
                 }
-                if (mapFps in 1..14) {
-                    low15Sec++
-                } else {
-                    low15Sec = 0
-                }
-                if (mapFps >= 28) {
-                    high28Sec++
-                } else {
-                    high28Sec = 0
-                }
-
-                val prevTier = adaptiveQualityTier
-                if (adaptiveQualityTier == 0 && low18Sec >= 4) {
-                    adaptiveQualityTier = 1
-                    low18Sec = 0
-                    style?.getLayer(BUILDINGS_3D_LAYER_ID)
-                        ?.setProperties(PropertyFactory.visibility(Property.NONE))
-                    latestOnPerfTierChanged(1, "mapFps=$mapFps<18")
-                } else if (adaptiveQualityTier == 1 && low15Sec >= 4) {
-                    adaptiveQualityTier = 2
-                    low15Sec = 0
-                    style?.getLayer(HILLSHADE_LAYER_ID)
-                        ?.setProperties(PropertyFactory.visibility(Property.NONE))
-                    style?.getLayer(PAN_POI_LABEL_LAYER_ID)
-                        ?.setProperties(PropertyFactory.visibility(Property.NONE))
-                    latestOnPerfTierChanged(2, "mapFps=$mapFps<15")
-                } else if (adaptiveQualityTier > 0 && high28Sec >= 15) {
-                    high28Sec = 0
-                    adaptiveQualityTier -= 1
-                    if (adaptiveQualityTier <= 1 && terrainHillshadeEnabled) {
-                        style?.getLayer(HILLSHADE_LAYER_ID)
-                            ?.setProperties(PropertyFactory.visibility(Property.VISIBLE))
-                        style?.getLayer(PAN_POI_LABEL_LAYER_ID)
-                            ?.setProperties(PropertyFactory.visibility(Property.VISIBLE))
-                    }
-                    if (adaptiveQualityTier == 0) {
-                        style?.getLayer(BUILDINGS_3D_LAYER_ID)
-                            ?.setProperties(PropertyFactory.visibility(Property.VISIBLE))
-                    }
-                    latestOnPerfTierChanged(adaptiveQualityTier, "recovered_mapFps=$mapFps")
+                if (nextCfg.qualityTier != prevTier) {
+                    latestOnPerfTierChanged(
+                        nextCfg.qualityTier,
+                        if (nextCfg.qualityTier > prevTier) "mapFps=$mapFps" else "recovered_mapFps=$mapFps",
+                    )
                 }
 
-                if (tickSec % 10 == 0 || adaptiveQualityTier != prevTier) {
+                if (tickSec % 10 == 0 || nextCfg.qualityTier != prevTier) {
                     val cam = mapLibreMap?.cameraPosition
                     latestOnPerfSample(
                         mapOf(
@@ -668,9 +722,9 @@ fun MapLibreCanvas(
                             "pois" to latestPanPois.size,
                             "traffic" to latestTrafficIncidents.size,
                             "routePts" to (activeRoute?.geometry?.size ?: 0),
-                            "buildings3d" to (adaptiveQualityTier == 0),
-                            "hillshade" to (terrainHillshadeEnabled && adaptiveQualityTier < 2),
-                            "qualityTier" to adaptiveQualityTier,
+                            "buildings3d" to nextCfg.show3dBuildings,
+                            "hillshade" to nextCfg.showHillshade,
+                            "qualityTier" to nextCfg.qualityTier,
                         ),
                     )
                 }
@@ -682,8 +736,8 @@ fun MapLibreCanvas(
 
     // Lightweight TomTom-style pulsating forward directional chevrons along live traffic jams
     // (pure GPU texture swap every 320ms; paused during active gestures or adaptive quality downgrade)
-    LaunchedEffect(mapLibreMap, trafficIncidents.isNotEmpty(), isGestureMoving, adaptiveQualityTier) {
-        if (!trafficIncidents.isNotEmpty() || isGestureMoving || adaptiveQualityTier >= 1) return@LaunchedEffect
+    LaunchedEffect(mapLibreMap, trafficIncidents.isNotEmpty(), isGestureMoving, horizonConfig.animateTrafficChevrons) {
+        if (!trafficIncidents.isNotEmpty() || isGestureMoving || !horizonConfig.animateTrafficChevrons) return@LaunchedEffect
         val frames = listOf(IMG_FLOW_CHEVRON_0, IMG_FLOW_CHEVRON_1, IMG_FLOW_CHEVRON_2)
         var idx = 0
         while (true) {
@@ -906,6 +960,7 @@ fun MapLibreCanvas(
                     override fun onShoveEnd(detector: ShoveGestureDetector) {
                         isShoveGestureActive[0] = false
                         if (latestCameraMode == CameraMode.THREE_D) {
+                            lastShoveEndMs[0] = System.currentTimeMillis()
                             val finalTilt = map.cameraPosition.tilt.coerceIn(
                                 NavigationCameraPolicy.MIN_3D_TILT_DEGREES,
                                 NavigationCameraPolicy.MAX_3D_TILT_DEGREES,
@@ -923,7 +978,11 @@ fun MapLibreCanvas(
                             ?.setProperties(PropertyFactory.visibility(Property.NONE))
                         val is3dShove = latestCameraMode == CameraMode.THREE_D && (
                             isShoveGestureActive[0] ||
-                                runCatching { map.gesturesManager.shoveGestureDetector.isInProgress }.getOrDefault(false)
+                                runCatching { map.gesturesManager.shoveGestureDetector.isInProgress }.getOrDefault(false) ||
+                                horizonController.shouldIgnorePanAfterShove(
+                                    nowMs = System.currentTimeMillis(),
+                                    lastShoveEndMs = lastShoveEndMs[0],
+                                )
                             )
                         if (!is3dShove) {
                             latestOnUserPannedMap()
@@ -942,6 +1001,7 @@ fun MapLibreCanvas(
                             vehicleBearingDegrees = latestVehicleBearing,
                             positionSource = latestPositionSource,
                             zoom = z,
+                            isInTunnel = lastPrismInTunnel[0],
                         )
                     }
                 }
@@ -950,7 +1010,11 @@ fun MapLibreCanvas(
                         isGestureActive[0] = false
                         isGestureMoving = false
                         map.style?.getLayer(BUILDINGS_3D_LAYER_ID)
-                            ?.setProperties(PropertyFactory.visibility(Property.VISIBLE))
+                            ?.setProperties(
+                                PropertyFactory.visibility(
+                                    if (latestHorizonConfig.show3dBuildings) Property.VISIBLE else Property.NONE,
+                                ),
+                            )
                     }
                     runCatching {
                         val b = map.projection.visibleRegion.latLngBounds
@@ -1223,6 +1287,94 @@ private fun updatePoiLabelTheme(style: Style, isNightTheme: Boolean) {
             if (isNightTheme) Color.parseColor("#0F172A") else Color.WHITE,
         ),
     )
+}
+
+private fun applyBaseMapDeclutter(style: Style) {
+    val majorRoadOnly = Expression.match(
+        Expression.get("class"),
+        Expression.literal(false),
+        Expression.stop("motorway", true),
+        Expression.stop("trunk", true),
+        Expression.stop("primary", true),
+    )
+    for (layer in style.layers) {
+        val id = layer.id.lowercase()
+        if (id.startsWith("veyo-")) continue
+        if (layer is SymbolLayer) {
+            if ("poi" in id) {
+                runCatching { layer.setProperties(PropertyFactory.visibility(Property.NONE)) }
+            } else if ("shield" in id || "number" in id || ("road" in id && "ref" in id)) {
+                val isLowCategory = "secondary" in id ||
+                    "tertiary" in id ||
+                    "minor" in id ||
+                    "local" in id ||
+                    "other" in id ||
+                    "cantonal" in id ||
+                    "unclassified" in id
+                if (isLowCategory) {
+                    runCatching { layer.setProperties(PropertyFactory.visibility(Property.NONE)) }
+                } else {
+                    runCatching {
+                        val existing = layer.filter
+                        layer.setFilter(
+                            if (existing != null) Expression.all(existing, majorRoadOnly) else majorRoadOnly,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun applyHorizonRenderConfig(
+    map: MapLibreMap,
+    style: Style?,
+    config: HorizonRenderConfig,
+    isGestureActive: Boolean,
+) {
+    runCatching {
+        map.setTileLodPitchThreshold(config.tileLodPitchThresholdRadians)
+        map.setTileLodMinRadius(config.tileLodMinRadius)
+        map.setTileLodScale(config.tileLodScale)
+        map.setTileLodZoomShift(config.tileLodZoomShift)
+        map.setPrefetchesTiles(config.prefetchesTiles)
+    }
+    if (style == null || !style.isFullyLoaded) return
+    style.getLayer(BUILDINGS_3D_LAYER_ID)?.setProperties(
+        PropertyFactory.visibility(
+            if (config.show3dBuildings && !isGestureActive) Property.VISIBLE else Property.NONE,
+        ),
+    )
+    style.getLayer(HILLSHADE_LAYER_ID)?.setProperties(
+        PropertyFactory.visibility(if (config.showHillshade) Property.VISIBLE else Property.NONE),
+    )
+    style.getLayer(PAN_POI_LABEL_LAYER_ID)?.setProperties(
+        PropertyFactory.visibility(if (config.showPoiLabels) Property.VISIBLE else Property.NONE),
+    )
+    for (layer in style.layers) {
+        val id = layer.id.lowercase()
+        if (id.startsWith("veyo-")) continue
+        when {
+            layer is FillLayer && "building" in id -> runCatching {
+                layer.setProperties(
+                    PropertyFactory.visibility(if (config.show2dBuildings) Property.VISIBLE else Property.NONE),
+                )
+            }
+            layer is SymbolLayer && (
+                "hamlet" in id ||
+                    "village" in id ||
+                    "suburb" in id ||
+                    "neighbourhood" in id ||
+                    "minor" in id ||
+                    "path" in id ||
+                    "street" in id
+                ) -> runCatching {
+                layer.setProperties(
+                    PropertyFactory.visibility(if (config.showMinorBaseLabels) Property.VISIBLE else Property.NONE),
+                )
+            }
+        }
+    }
 }
 
 private fun applyOfflineNightBasePalette(style: Style) {
@@ -1522,29 +1674,19 @@ private fun ensureOverlayLayers(style: Style, isNightTheme: Boolean) {
             ),
         )
     }
-    if (style.getSource(ROUTE_TUNNEL_PORTAL_SOURCE_ID) == null) {
-        style.addSource(GeoJsonSource(ROUTE_TUNNEL_PORTAL_SOURCE_ID))
+    if (style.getSource(ROUTE_TUNNEL_3D_SOURCE_ID) == null) {
+        style.addSource(GeoJsonSource(ROUTE_TUNNEL_3D_SOURCE_ID))
     }
-    if (style.getLayer(ROUTE_TUNNEL_PORTAL_LAYER_ID) == null) {
+    if (style.getLayer(ROUTE_TUNNEL_3D_LAYER_ID) == null) {
         style.addLayer(
-            SymbolLayer(ROUTE_TUNNEL_PORTAL_LAYER_ID, ROUTE_TUNNEL_PORTAL_SOURCE_ID).apply {
+            FillExtrusionLayer(ROUTE_TUNNEL_3D_LAYER_ID, ROUTE_TUNNEL_3D_SOURCE_ID).apply {
                 minZoom = 11.5f
                 setProperties(
-                    PropertyFactory.iconImage(IMG_TUNNEL_PORTAL_ARCH),
-                    PropertyFactory.iconAnchor(Property.ICON_ANCHOR_BOTTOM),
-                    PropertyFactory.iconPitchAlignment(Property.ICON_PITCH_ALIGNMENT_VIEWPORT),
-                    PropertyFactory.iconAllowOverlap(true),
-                    PropertyFactory.iconIgnorePlacement(true),
-                    PropertyFactory.iconSize(
-                        Expression.interpolate(
-                            Expression.linear(),
-                            Expression.zoom(),
-                            Expression.stop(11.5, 0.28f),
-                            Expression.stop(14, 0.50f),
-                            Expression.stop(16, 0.72f),
-                            Expression.stop(18, 0.90f),
-                        ),
-                    ),
+                    PropertyFactory.fillExtrusionColor(Expression.get("color")),
+                    PropertyFactory.fillExtrusionBase(Expression.get("base")),
+                    PropertyFactory.fillExtrusionHeight(Expression.get("height")),
+                    PropertyFactory.fillExtrusionOpacity(0.76f),
+                    PropertyFactory.fillExtrusionVerticalGradient(true),
                 )
             },
         )
@@ -1891,9 +2033,10 @@ private fun ensureOverlayLayers(style: Style, isNightTheme: Boolean) {
         style.addLayer(
             SymbolLayer(VEHICLE_CURSOR_LAYER_ID, VEHICLE_CURSOR_SOURCE_ID).withProperties(
                 PropertyFactory.iconImage(Expression.get("icon")),
+                PropertyFactory.iconOpacity(Expression.get("opacity")),
                 PropertyFactory.iconRotate(Expression.get("bearing")),
                 PropertyFactory.iconRotationAlignment(Property.ICON_ROTATION_ALIGNMENT_MAP),
-                PropertyFactory.iconPitchAlignment(Property.ICON_PITCH_ALIGNMENT_VIEWPORT),
+                PropertyFactory.iconPitchAlignment(Property.ICON_PITCH_ALIGNMENT_MAP),
                 PropertyFactory.iconSize(0.58f),
                 PropertyFactory.iconAllowOverlap(true),
                 PropertyFactory.iconIgnorePlacement(true),
@@ -2005,13 +2148,13 @@ private fun updateRouteOverlays(
     // 2. Primary route (LOD-simplified for fast GPU rendering at overview/regional zooms)
     val routeSource = style.getSourceAs<GeoJsonSource>(ROUTE_SOURCE_ID)
     val tunnelSource = style.getSourceAs<GeoJsonSource>(ROUTE_TUNNEL_SOURCE_ID)
-    val tunnelPortalSource = style.getSourceAs<GeoJsonSource>(ROUTE_TUNNEL_PORTAL_SOURCE_ID)
+    val tunnel3dSource = style.getSourceAs<GeoJsonSource>(ROUTE_TUNNEL_3D_SOURCE_ID)
     if (activeRoute != null && activeRoute.geometry.size >= 2) {
         val pts = RouteGeometry.geometryForLod(activeRoute, lodTier).map { Point.fromLngLat(it.longitude, it.latitude) }
         routeSource?.setGeoJson(Feature.fromGeometry(LineString.fromLngLats(pts)))
 
         val tunnelLineFeatures = mutableListOf<Feature>()
-        val tunnelPortalFeatures = mutableListOf<Feature>()
+        val tunnel3dFeatures = mutableListOf<Feature>()
         activeRoute.dynamicCorridorItems
             .asSequence()
             .filter { it.type == CorridorItemType.TUNNEL && it.lengthMeters > 0.0 }
@@ -2025,18 +2168,22 @@ private fun updateRouteOverlays(
                     tunnelLineFeatures += Feature.fromGeometry(
                         LineString.fromLngLats(slice.map { Point.fromLngLat(it.longitude, it.latitude) }),
                     )
-                    val entry = slice.first()
-                    val exit = slice.last()
-                    tunnelPortalFeatures += Feature.fromGeometry(Point.fromLngLat(entry.longitude, entry.latitude))
-                    tunnelPortalFeatures += Feature.fromGeometry(Point.fromLngLat(exit.longitude, exit.latitude))
+                    TunnelMeshGeometry.buildTunnel3dParts(slice).forEach { part ->
+                        val ringPts = part.ring.map { Point.fromLngLat(it.longitude, it.latitude) }
+                        tunnel3dFeatures += Feature.fromGeometry(Polygon.fromLngLats(listOf(ringPts))).apply {
+                            addStringProperty("color", part.colorHex)
+                            addNumberProperty("base", part.baseMeters)
+                            addNumberProperty("height", part.heightMeters)
+                        }
+                    }
                 }
             }
         tunnelSource?.setGeoJson(FeatureCollection.fromFeatures(tunnelLineFeatures))
-        tunnelPortalSource?.setGeoJson(FeatureCollection.fromFeatures(tunnelPortalFeatures))
+        tunnel3dSource?.setGeoJson(FeatureCollection.fromFeatures(tunnel3dFeatures))
     } else {
         routeSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
         tunnelSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
-        tunnelPortalSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
+        tunnel3dSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
     }
 }
 
@@ -2105,13 +2252,26 @@ private fun updatePoisAndSavedOverlay(
     savedPlaces: List<SavedPlace>,
     showPanPois: Boolean,
     activeRoute: Route?,
+    vehiclePosition: GeoPoint,
+    poiCullRadiusMeters: Double? = null,
+    showNonRoutePois: Boolean = true,
 ) {
     // 4. Selected POIs shown across ALL modes (free pan, route plan, active navi):
-    //    constant full-size light-blue icons with smart collision decluttering (route POIs win priority)
+    //    constant full-size light-blue icons with smart collision decluttering & horizon distance culling
     val panPoiSource = style.getSourceAs<GeoJsonSource>(PAN_POI_SOURCE_ID)
     if (showPanPois && panPois.isNotEmpty()) {
-        val poiFeatures = panPois.map { poi ->
+        val poiFeatures = panPois.mapNotNull { poi ->
             val pt = poi.accessPoints.firstOrNull()?.location ?: poi.centroid
+            val isOnRoute = activeRoute != null &&
+                activeRoute.geometry.size >= 2 &&
+                RouteGeometry.projectOntoRoute(activeRoute, pt).crossTrackMeters <= 1_500.0
+            if (!showNonRoutePois && !isOnRoute) return@mapNotNull null
+            if (poiCullRadiusMeters != null) {
+                val maxAllowed = if (isOnRoute) poiCullRadiusMeters * 1.5 else poiCullRadiusMeters
+                if (RouteGeometry.distanceMeters(vehiclePosition, pt) > maxAllowed) {
+                    return@mapNotNull null
+                }
+            }
             val (iconId, dayHex, nightHex) = when (poi.category) {
                 PoiCategory.PARKING -> Triple(IMG_POI_PARKING, "#0284C7", "#7DD3FC")
                 PoiCategory.FUEL -> Triple(IMG_POI_FUEL, "#0EA5E9", "#7DD3FC")
@@ -2121,9 +2281,6 @@ private fun updatePoisAndSavedOverlay(
                 PoiCategory.EV_CHARGING -> Triple(IMG_POI_EV, "#06B6D4", "#67E8F9")
                 PoiCategory.CITY_CENTER -> Triple(IMG_POI_CITY, "#475569", "#CBD5E1")
             }
-            val isOnRoute = activeRoute != null &&
-                activeRoute.geometry.size >= 2 &&
-                RouteGeometry.projectOntoRoute(activeRoute, pt).crossTrackMeters <= 1_500.0
             val shortLabel = poi.name.substringBefore(",").trim().ifEmpty { poi.name }
             Feature.fromGeometry(Point.fromLngLat(pt.longitude, pt.latitude)).apply {
                 addStringProperty("poiId", poi.id)
@@ -2329,17 +2486,24 @@ private fun updateVehiclePrismOverlay(
     vehicleBearingDegrees: Double,
     positionSource: PositionSource,
     zoom: Double,
+    isInTunnel: Boolean = false,
 ) {
     val iconId = if (positionSource == PositionSource.GNSS) {
         IMG_VEHICLE_CURSOR_GNSS
     } else {
         IMG_VEHICLE_CURSOR_DR_GRAY
     }
+    val opacity = when {
+        isInTunnel && positionSource != PositionSource.GNSS -> 0.55
+        isInTunnel -> 0.48
+        else -> 1.0
+    }
     val cursorFeature = Feature.fromGeometry(
         Point.fromLngLat(vehiclePosition.longitude, vehiclePosition.latitude),
     ).apply {
         addStringProperty("icon", iconId)
         addNumberProperty("bearing", vehicleBearingDegrees)
+        addNumberProperty("opacity", opacity)
     }
     style.getSourceAs<GeoJsonSource>(VEHICLE_CURSOR_SOURCE_ID)?.setGeoJson(cursorFeature)
 }
@@ -2436,9 +2600,6 @@ private fun ensurePoiBadgeImages(style: Style) {
     }
     if (style.getImage(IMG_VEHICLE_CURSOR_DR_GRAY) == null) {
         style.addImage(IMG_VEHICLE_CURSOR_DR_GRAY, createGlowingCarCursorBitmap(isLostOrDr = true))
-    }
-    if (style.getImage(IMG_TUNNEL_PORTAL_ARCH) == null) {
-        style.addImage(IMG_TUNNEL_PORTAL_ARCH, createTunnelPortalArchBitmap())
     }
 }
 

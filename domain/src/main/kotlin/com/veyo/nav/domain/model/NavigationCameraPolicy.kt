@@ -21,7 +21,7 @@ data class CameraTargetState(
  */
 object NavigationCameraPolicy {
 
-    const val MIN_3D_TILT_DEGREES = 20.0
+    const val MIN_3D_TILT_DEGREES = 0.0
     const val MAX_3D_TILT_DEGREES = 65.0
     const val DEFAULT_3D_TILT_DEGREES = 58.0
 

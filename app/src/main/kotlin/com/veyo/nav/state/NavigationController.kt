@@ -180,6 +180,7 @@ data class VehicleMotionFrame(
     val bearingDegrees: Double = 0.0,
     val alongTrackMeters: Double = 0.0,
     val positionSource: PositionSource = PositionSource.GNSS,
+    val isInTunnel: Boolean = false,
 )
 
 data class NavigationUiState(
@@ -457,11 +458,21 @@ class NavigationController(
         alongTrackMeters: Double,
         positionSource: PositionSource,
     ) {
+        val state = _uiState.value
+        val inTunnel = state.isTunnelDropoutSimulated || (
+            state.activeRoute?.dynamicCorridorItems?.any { item ->
+                item.type == CorridorItemType.TUNNEL &&
+                    item.lengthMeters > 0.0 &&
+                    alongTrackMeters >= item.routeDistanceMeters &&
+                    alongTrackMeters <= (item.routeDistanceMeters + item.lengthMeters)
+            } == true
+            )
         _motionFrame.value = VehicleMotionFrame(
             position = position,
             bearingDegrees = bearingDegrees,
             alongTrackMeters = alongTrackMeters,
             positionSource = positionSource,
+            isInTunnel = inTunnel,
         )
     }
 
@@ -760,7 +771,7 @@ class NavigationController(
             publishMotionFrame(
                 position = position.location,
                 bearingDegrees = position.bearingDegrees,
-                alongTrackMeters = state.demoProgressMeters,
+                alongTrackMeters = simulator.playbackState.value?.distanceMeters ?: state.demoProgressMeters,
                 positionSource = position.source,
             )
             // Keep HUD state decoupled from 30 fps simulated ticks unless instruction or source changed

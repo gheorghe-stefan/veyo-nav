@@ -133,9 +133,19 @@ class NavigationCameraAndArrowTest {
             upcomingManeuver = null,
             distanceToManeuverMeters = null,
             autoZoomEnabled = true,
-            preferred3dTiltDegrees = 5.0,
+            preferred3dTiltDegrees = -10.0,
         )
-        assertTrue(clampedLow.tiltDegrees >= 20.0)
+        assertEquals(0.0, clampedLow.tiltDegrees, 0.01)
+
+        val topDownIn3d = NavigationCameraPolicy.computeTarget(
+            cameraMode = CameraMode.THREE_D,
+            speedKmh = 80.0,
+            upcomingManeuver = null,
+            distanceToManeuverMeters = null,
+            autoZoomEnabled = true,
+            preferred3dTiltDegrees = 0.0,
+        )
+        assertEquals(0.0, topDownIn3d.tiltDegrees, 0.01)
 
         val flat2d = NavigationCameraPolicy.computeTarget(
             cameraMode = CameraMode.TWO_D,
