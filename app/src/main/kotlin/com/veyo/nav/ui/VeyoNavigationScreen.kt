@@ -6,6 +6,9 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.exponentialDecay
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -2234,7 +2237,9 @@ private fun DemoDriveBar(
     }
     val latestOnMaximize by rememberUpdatedState(onMaximizeRoute)
     val latestOnMinimize by rememberUpdatedState(onMinimizeBar)
-    var dragOffsetY by remember { mutableStateOf(0f) }
+    val barScope = rememberCoroutineScope()
+    val dragOffsetY = remember { Animatable(0f) }
+    var barHeightPx by remember { mutableFloatStateOf(160f) }
 
     Surface(
         shape = RoundedCornerShape(22.dp),
@@ -2244,29 +2249,58 @@ private fun DemoDriveBar(
         shadowElevation = 10.dp,
         modifier = Modifier
             .fillMaxWidth()
-            .graphicsLayer { translationY = dragOffsetY.coerceIn(-48f, 48f) }
+            .onSizeChanged { barHeightPx = it.height.toFloat().coerceAtLeast(80f) }
+            .graphicsLayer { translationY = dragOffsetY.value }
             .pointerInput(Unit) {
-                var totalDrag = 0f
+                val velocityTracker = VelocityTracker()
                 detectVerticalDragGestures(
                     onDragStart = {
-                        totalDrag = 0f
-                        dragOffsetY = 0f
+                        velocityTracker.resetTracking()
+                        barScope.launch(start = CoroutineStart.UNDISPATCHED) { dragOffsetY.stop() }
                     },
-                    onVerticalDrag = { _, dragAmount ->
-                        totalDrag += dragAmount
-                        dragOffsetY = totalDrag * 0.45f
+                    onVerticalDrag = { change, dragAmount ->
+                        change.consume()
+                        velocityTracker.addPointerInputChange(change)
+                        barScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                            val next = (dragOffsetY.value + dragAmount).coerceIn(-140f, barHeightPx + 40f)
+                            dragOffsetY.snapTo(next)
+                        }
                     },
                     onDragCancel = {
-                        totalDrag = 0f
-                        dragOffsetY = 0f
+                        barScope.launch {
+                            dragOffsetY.animateTo(
+                                0f,
+                                spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
+                            )
+                        }
                     },
                     onDragEnd = {
+                        val velY = velocityTracker.calculateVelocity().y
+                        val cur = dragOffsetY.value
                         when {
-                            totalDrag < -36f -> latestOnMaximize()
-                            totalDrag > 36f -> latestOnMinimize()
+                            cur < -48f || (velY < -650f && cur < -16f) -> {
+                                barScope.launch {
+                                    dragOffsetY.animateTo(-barHeightPx * 0.5f, tween(120))
+                                    latestOnMaximize()
+                                    dragOffsetY.snapTo(0f)
+                                }
+                            }
+                            cur > 48f || (velY > 650f && cur > 16f) -> {
+                                barScope.launch {
+                                    dragOffsetY.animateTo(barHeightPx, tween(150))
+                                    latestOnMinimize()
+                                    dragOffsetY.snapTo(0f)
+                                }
+                            }
+                            else -> {
+                                barScope.launch {
+                                    dragOffsetY.animateTo(
+                                        0f,
+                                        spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
+                                    )
+                                }
+                            }
                         }
-                        totalDrag = 0f
-                        dragOffsetY = 0f
                     },
                 )
             },
@@ -2804,6 +2838,8 @@ private fun MinimizedControlsPill(
         "Controls"
     }
     val latestOnExpand by rememberUpdatedState(onExpand)
+    val pillScope = rememberCoroutineScope()
+    val dragOffsetY = remember { Animatable(0f) }
     Surface(
         shape = RoundedCornerShape(22.dp),
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
@@ -2811,14 +2847,52 @@ private fun MinimizedControlsPill(
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
         shadowElevation = 6.dp,
         modifier = modifier
+            .graphicsLayer { translationY = dragOffsetY.value }
             .pointerInput(Unit) {
-                var totalDrag = 0f
+                val velocityTracker = VelocityTracker()
                 detectVerticalDragGestures(
-                    onDragStart = { totalDrag = 0f },
-                    onVerticalDrag = { _, dragAmount -> totalDrag += dragAmount },
+                    onDragStart = {
+                        velocityTracker.resetTracking()
+                        pillScope.launch(start = CoroutineStart.UNDISPATCHED) { dragOffsetY.stop() }
+                    },
+                    onVerticalDrag = { change, dragAmount ->
+                        change.consume()
+                        velocityTracker.addPointerInputChange(change)
+                        pillScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                            val raw = dragOffsetY.value + dragAmount
+                            val next = if (raw <= 0f) {
+                                raw.coerceAtLeast(-96f)
+                            } else {
+                                (dragOffsetY.value + dragAmount * 0.2f).coerceAtMost(18f)
+                            }
+                            dragOffsetY.snapTo(next)
+                        }
+                    },
+                    onDragCancel = {
+                        pillScope.launch {
+                            dragOffsetY.animateTo(
+                                0f,
+                                spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
+                            )
+                        }
+                    },
                     onDragEnd = {
-                        if (totalDrag < -22f) latestOnExpand()
-                        totalDrag = 0f
+                        val velY = velocityTracker.calculateVelocity().y
+                        val cur = dragOffsetY.value
+                        if (cur < -36f || (velY < -550f && cur < -12f)) {
+                            pillScope.launch {
+                                dragOffsetY.animateTo(-72f, tween(110))
+                                latestOnExpand()
+                                dragOffsetY.snapTo(0f)
+                            }
+                        } else {
+                            pillScope.launch {
+                                dragOffsetY.animateTo(
+                                    0f,
+                                    spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
+                                )
+                            }
+                        }
                     },
                 )
             }
@@ -3313,7 +3387,9 @@ private fun FullScreenPanelModal(
     }
 
     val latestOnClose by rememberUpdatedState(onClose)
-    var sheetDragY by remember(state.activePanel) { mutableStateOf(0f) }
+    val sheetScope = rememberCoroutineScope()
+    val sheetDragY = remember(state.activePanel) { Animatable(0f) }
+    var sheetHeightPx by remember { mutableFloatStateOf(600f) }
 
     Column(
         modifier = Modifier
@@ -3334,7 +3410,12 @@ private fun FullScreenPanelModal(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .graphicsLayer { translationY = sheetDragY.coerceAtLeast(0f) },
+                .onSizeChanged { sheetHeightPx = it.height.toFloat().coerceAtLeast(240f) }
+                .graphicsLayer {
+                    val y = sheetDragY.value
+                    translationY = y
+                    alpha = (1f - (y / (sheetHeightPx * 1.6f)).coerceIn(0f, 0.35f))
+                },
         ) {
             Column(
                 modifier = Modifier
@@ -3364,31 +3445,54 @@ private fun FullScreenPanelModal(
                         onCancelAll = onClose,
                     )
                 } else {
-                    // Swipe-down drag handle + header (one downward swipe minimizes panel back to live map)
+                    // Swipe-down drag handle + header (1:1 finger tracking + velocity spring dismiss)
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .pointerInput(state.activePanel) {
-                                var totalDrag = 0f
+                                val velocityTracker = VelocityTracker()
                                 detectVerticalDragGestures(
                                     onDragStart = {
-                                        totalDrag = 0f
-                                        sheetDragY = 0f
+                                        velocityTracker.resetTracking()
+                                        sheetScope.launch(start = CoroutineStart.UNDISPATCHED) { sheetDragY.stop() }
                                     },
-                                    onVerticalDrag = { _, dragAmount ->
-                                        totalDrag += dragAmount
-                                        sheetDragY = totalDrag.coerceAtLeast(0f) * 0.7f
+                                    onVerticalDrag = { change, dragAmount ->
+                                        change.consume()
+                                        velocityTracker.addPointerInputChange(change)
+                                        sheetScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                            val raw = sheetDragY.value + dragAmount
+                                            val next = if (raw >= 0f) {
+                                                raw
+                                            } else {
+                                                (sheetDragY.value + dragAmount * 0.18f).coerceAtLeast(-32f)
+                                            }
+                                            sheetDragY.snapTo(next)
+                                        }
                                     },
                                     onDragCancel = {
-                                        totalDrag = 0f
-                                        sheetDragY = 0f
+                                        sheetScope.launch {
+                                            sheetDragY.animateTo(
+                                                0f,
+                                                spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow),
+                                            )
+                                        }
                                     },
                                     onDragEnd = {
-                                        if (totalDrag > 52f) {
-                                            latestOnClose()
+                                        val velY = velocityTracker.calculateVelocity().y
+                                        val cur = sheetDragY.value
+                                        if (cur > sheetHeightPx * 0.24f || (velY > 750f && cur > 24f)) {
+                                            sheetScope.launch {
+                                                sheetDragY.animateTo(sheetHeightPx, tween(180))
+                                                latestOnClose()
+                                            }
+                                        } else {
+                                            sheetScope.launch {
+                                                sheetDragY.animateTo(
+                                                    0f,
+                                                    spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow),
+                                                )
+                                            }
                                         }
-                                        totalDrag = 0f
-                                        sheetDragY = 0f
                                     },
                                 )
                             },
