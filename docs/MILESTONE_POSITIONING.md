@@ -26,6 +26,12 @@ This milestone upgrades Veyo's positioning pipeline from raw lat/lon snapping to
    - Smooths GNSS headings across the `355° -> 5°` wraparound cleanly.
    - Holds the last clean heading when stopped (`< 1.4 m/s`) and supports optional gyro yaw integration when crawling.
 
+6. **GNSS Satellite-Lock Gate & Screen-Locked Cursor** (`GnssFixAcceptancePolicy` + `MapLibreCanvas`)
+   - Rejects synthetic `FUSED_PROVIDER` estimates when `usedSatellites == 0` or `GPS_PROVIDER` is silent for `> 2.5 s`, ensuring real tunnels reliably enter `DEAD_RECKONING` with the gray `?` cursor, `No GPS • DR` pill, and auto-dismiss `"GPS lost — Dead Reckoning"` / `"GPS signal regained"` banners.
+   - During camera-follow mode, renders the car arrow as a screen-locked cached Compose overlay at the exact camera anchor pixel to eliminate async `GeoJsonSource.setGeoJson()` bobbing.
+
+See also [ARCHITECTURE_AND_MILESTONES.md](../ARCHITECTURE_AND_MILESTONES.md).
+
 ## Verification
 - Domain unit tests:
   - `WindowedMapMatcherTest`
