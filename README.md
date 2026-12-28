@@ -1,6 +1,6 @@
 # Veyo (`veyo-nav`)
 
-Paved-road European navigation app for Android (**Car & Campervan**), targeting Pixel 8 Pro / Pixel 11 hardware.
+Paved-road European navigation app for modern Android devices (**Car & Campervan**), with Android Auto projection.
 
 Current version: **`1.0.0`** (`versionCode = 100`).
 
@@ -8,7 +8,8 @@ See [ARCHITECTURE_AND_MILESTONES.md](ARCHITECTURE_AND_MILESTONES.md) for the ful
 
 ## Key Features (v1.0.0)
 
-- **Hybrid Valhalla Routing (Online & Offline):** Online Valhalla routing with seamless fallback to downloadable regional offline `.tar` routing packs built automatically via GitHub Actions.
+- **Hybrid Valhalla Routing (Online & Multi-Pack Offline):** Online Valhalla routing with seamless fallback to 12 downloadable regional offline `.tar` routing packs (`MultiPackRoutingPlanner`) built automatically via GitHub Actions.
+- **Android Auto Projection:** `androidx.car.app` integration (`VeyoCarAppService`, `VeyoCarSession`, `VeyoCarSurfaceRenderer`) sharing live navigation state with the phone app.
 - **2D/3D MapLibre Native Rendering:** Vector maps with Day/Night/Auto themes, optional Terrarium DEM hillshade terrain (cached persistently offline), Horizon LOD FPS guard, 2-finger tilt gesture (persisted), thicker routes/roads, and Set 3 Minimalist Neon HUD styling.
 - **Screen-Locked Zero-Jitter Vehicle Arrow:** Cached native Compose cursor pinned to the camera anchor pixel during follow mode (eliminating async GeoJSON worker-thread bobbing) with automatic gray `?` dead-reckoning mode inside tunnels.
 - **TomTom-Style Vertical Route Bar:** Continuous log-compressed route track, car arrow riding directly on the vertical spine, quantized distances, strict on-route traffic/hazards (`OnRouteTrafficMatcher`), amber numbered waypoint pins, directional border crossing icons, and colored stretch bars for tunnels, tolls, ferries, car trains, and traffic.

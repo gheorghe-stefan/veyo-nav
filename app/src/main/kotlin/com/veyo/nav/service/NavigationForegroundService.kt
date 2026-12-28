@@ -40,7 +40,7 @@ import java.util.Locale
  * GNSS tracking, voice guidance, off-route rerouting, and drive telemetry alive in the background
  * across phone calls, app switches, and screen-off states.
  *
- * On Android 16+ (API 36+, e.g. Pixel 8 Pro), renders a native **Live Updates** navigation card
+ * On Android 16+ (API 36+), renders a native **Live Updates** navigation card
  * using `Notification.ProgressStyle` with:
  * - Next turn instruction + `Arrive HH:mm` ETA
  * - Directional maneuver arrow on the right

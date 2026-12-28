@@ -367,7 +367,7 @@ class DriveTelemetryLogger(
         val rawMicroAmps = runCatching {
             batteryManager?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) ?: 0
         }.getOrDefault(0)
-        // Pixel devices report microamps (positive when charging, negative when discharging)
+        // Android devices typically report microamps (positive when charging, negative when discharging)
         val currentMa = if (kotlin.math.abs(rawMicroAmps) > 10_000) rawMicroAmps / 1_000 else rawMicroAmps
 
         val runtime = Runtime.getRuntime()

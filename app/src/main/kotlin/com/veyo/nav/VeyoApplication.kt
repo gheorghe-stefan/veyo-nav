@@ -35,7 +35,7 @@ import java.io.File
 
 /**
  * Process-scoped holder for Veyo's live navigation session (controller, GNSS engine, TTS voice,
- * telemetry logger) so minimizing, phone calls, PiP mode, or future Android Auto binding never
+ * telemetry logger) so minimizing, phone calls, PiP mode, or Android Auto projection never
  * interrupt active navigation or reset a planned route.
  */
 class VeyoApplication : Application() {
