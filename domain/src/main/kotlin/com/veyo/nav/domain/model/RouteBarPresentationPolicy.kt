@@ -36,6 +36,22 @@ object RouteBarPresentationPolicy {
         }
     }
 
+    /**
+     * Rounds the main green turn guidance distance into calm driver-friendly steps:
+     * - `>= 950 m`: km with 1 decimal place (e.g. `1.0 km`, `18.7 km`).
+     * - `75 m .. 949 m`: hundreds of meters (e.g. `900 m`, `500 m`, `100 m`).
+     * - `< 75 m`: final step of `50 m` before the maneuver (`0 m` when arrived).
+     */
+    fun formatTurnDistance(meters: Double): String {
+        val m = meters.coerceAtLeast(0.0)
+        return when {
+            m <= 0.0 -> "0 m"
+            m < 75.0 -> "50 m"
+            m < 950.0 -> "${((m / 100.0).roundToInt() * 100).coerceIn(100, 900)} m"
+            else -> String.format(java.util.Locale.US, "%.1f km", m / 1_000.0)
+        }
+    }
+
     fun isPointCallout(item: CorridorTimelineItem): Boolean {
         if (item.lengthMeters > 0.0) return false
         return when (item.type) {
@@ -50,6 +66,7 @@ object RouteBarPresentationPolicy {
             CorridorItemType.BORDER,
             CorridorItemType.TOLL,
             CorridorItemType.DIVERSION,
+            CorridorItemType.WAYPOINT,
             -> true
         }
     }

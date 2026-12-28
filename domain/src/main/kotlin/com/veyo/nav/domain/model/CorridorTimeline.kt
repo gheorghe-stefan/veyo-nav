@@ -11,6 +11,7 @@ enum class CorridorItemType {
     TRAFFIC,
     CLOSED_LANE,
     DIVERSION,
+    WAYPOINT,
     ;
 
     /**

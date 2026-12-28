@@ -759,4 +759,149 @@ class NavigationControllerScenarioTest {
             controllerScope.cancel()
         }
     }
+
+    @Test
+    fun `parking near intermediate waypoint heidiland auto-clears it and updates session`() = runTest {
+        val origin = GeoPoint(46.979, 9.644) // Grüsch
+        val stopHeidiland = heidiland
+        val destHome = GeoPoint(47.376, 9.546) // Altstätten
+        val route = Route(
+            id = "valhalla-grusch-heidiland-home",
+            geometry = listOf(origin, stopHeidiland, destHome),
+            totalDistanceMeters = 58_000.0,
+            estimatedDurationSeconds = 2_700L,
+            steps = listOf(
+                RouteStep(0.0, 12_000.0, ManeuverType.DEPART, "A13", "Drive to Heidiland"),
+                RouteStep(12_000.0, 46_000.0, ManeuverType.STRAIGHT, "A13", "Continue toward Altstätten"),
+            ),
+        )
+        val dayMs = ZonedDateTime.of(2026, 12, 27, 18, 29, 0, 0, zurich).toInstant().toEpochMilli()
+        val h = createHarness(this, dayMs) {
+            RouteResult(route, source = RoutingEngineSource.ONLINE_VALHALLA)
+        }
+        try {
+            planTo(h, origin, destHome, "Home", this)
+            h.controller.onMapTapped(stopHeidiland)
+            h.controller.addPendingTapAsWaypoint()
+            awaitCondition(this) { h.controller.uiState.value.intermediateWaypoints.size == 1 }
+
+            h.controller.startLiveNavigation()
+            runCurrent()
+            assertEquals(1, h.controller.uiState.value.intermediateWaypoints.size)
+            assertTrue(
+                h.controller.uiState.value.allCorridorItems.any { it.type == CorridorItemType.WAYPOINT },
+            )
+            assertTrue(
+                CorridorItemType.WAYPOINT in h.controller.uiState.value.effectiveEnabledCorridorTypes,
+            )
+
+            // Driver parks at Heidiland rest area (~80 m away, speed ~5 km/h)
+            val parkedAtHeidiland = RouteGeometry.offsetPointMeters(stopHeidiland, northMeters = 80.0, eastMeters = 0.0)
+            h.gnss.emit(
+                FusedPosition(
+                    location = parkedAtHeidiland,
+                    speedMps = 1.4, // ~5 km/h
+                    bearingDegrees = 0.0,
+                    accuracyMeters = 6.0,
+                    confidence = 1.0,
+                    source = PositionSource.GNSS,
+                    timestampEpochMs = h.getNowMs() + 1_000L,
+                ),
+            )
+            awaitCondition(this) { h.controller.uiState.value.intermediateWaypoints.isEmpty() }
+
+            assertTrue(h.controller.uiState.value.intermediateWaypoints.isEmpty())
+            assertTrue(h.controller.uiState.value.intermediateWaypointLabels.isEmpty())
+            assertTrue(h.controller.uiState.value.allCorridorItems.none { it.type == CorridorItemType.WAYPOINT })
+            assertTrue(h.events.any { it.first == "WAYPOINT_CLEARED" })
+        } finally {
+            h.scope.cancel()
+        }
+    }
+
+    @Test
+    fun `multipath spike jump during live navigation is rejected without jumping or rerouting`() = runTest {
+        val origin = GeoPoint(47.2000, 9.5500)
+        val dest = RouteGeometry.offsetPointMeters(origin, northMeters = 2_000.0, eastMeters = 0.0)
+        val route = Route(
+            id = "valhalla-spike-test",
+            geometry = (0..20).map { i ->
+                RouteGeometry.offsetPointMeters(origin, northMeters = i * 100.0, eastMeters = 0.0)
+            },
+            totalDistanceMeters = 2_000.0,
+            estimatedDurationSeconds = 120L,
+            steps = listOf(RouteStep(0.0, 2_000.0, ManeuverType.DEPART, "A13", "Go north")),
+        )
+        val dayMs = ZonedDateTime.of(2026, 12, 28, 9, 0, 0, 0, zurich).toInstant().toEpochMilli()
+        val h = createHarness(this, dayMs) {
+            RouteResult(route, source = RoutingEngineSource.ONLINE_VALHALLA)
+        }
+        try {
+            planTo(h, origin, dest, "Dest", this)
+            h.controller.startLiveNavigation()
+            runCurrent()
+            val routesBefore = h.routing.requests.size
+
+            // Clean fix on route
+            val clean = RouteGeometry.offsetPointMeters(origin, northMeters = 200.0, eastMeters = 2.0)
+            h.gnss.emit(FusedPosition(clean, 25.0, 0.0, 5.0, 1.0, PositionSource.GNSS, h.getNowMs() + 1_000L))
+            runCurrent()
+            val progressBefore = h.controller.uiState.value.demoProgressMeters
+
+            // Single multipath cliff reflection spike 200 m east in 1 s
+            val spike = RouteGeometry.offsetPointMeters(origin, northMeters = 220.0, eastMeters = 200.0)
+            h.gnss.emit(FusedPosition(spike, 25.0, 0.0, 12.0, 0.8, PositionSource.GNSS, h.getNowMs() + 2_000L))
+            runCurrent()
+
+            assertTrue(h.events.any { it.first == "GNSS_OUTLIER_REJECTED" })
+            assertEquals(routesBefore, h.routing.requests.size)
+            assertEquals(progressBefore, h.controller.uiState.value.demoProgressMeters, 25.0)
+        } finally {
+            h.scope.cancel()
+        }
+    }
+
+    @Test
+    fun `wrong motorway exit heading divergence triggers fast reroute with forward-projected origin`() = runTest {
+        val origin = GeoPoint(47.2000, 9.5500)
+        val dest = RouteGeometry.offsetPointMeters(origin, northMeters = 2_000.0, eastMeters = 0.0)
+        val route = Route(
+            id = "valhalla-exit-test",
+            geometry = (0..20).map { i ->
+                RouteGeometry.offsetPointMeters(origin, northMeters = i * 100.0, eastMeters = 0.0)
+            },
+            totalDistanceMeters = 2_000.0,
+            estimatedDurationSeconds = 120L,
+            steps = listOf(RouteStep(0.0, 2_000.0, ManeuverType.DEPART, "A13", "Stay on A13")),
+        )
+        val dayMs = ZonedDateTime.of(2026, 12, 28, 9, 5, 0, 0, zurich).toInstant().toEpochMilli()
+        val h = createHarness(this, dayMs) {
+            RouteResult(route, source = RoutingEngineSource.ONLINE_VALHALLA)
+        }
+        try {
+            planTo(h, origin, dest, "Dest", this)
+            h.controller.startLiveNavigation()
+            runCurrent()
+            val routesBefore = h.routing.requests.size
+
+            val t0 = h.getNowMs()
+            val exit1 = RouteGeometry.offsetPointMeters(origin, northMeters = 500.0, eastMeters = 28.0)
+            val exit2 = RouteGeometry.offsetPointMeters(origin, northMeters = 515.0, eastMeters = 36.0)
+            val exit3 = RouteGeometry.offsetPointMeters(origin, northMeters = 530.0, eastMeters = 44.0)
+            h.gnss.emit(FusedPosition(exit1, 20.0, 55.0, 5.0, 1.0, PositionSource.GNSS, t0 + 1_000L))
+            runCurrent()
+            h.gnss.emit(FusedPosition(exit2, 20.0, 55.0, 5.0, 1.0, PositionSource.GNSS, t0 + 2_000L))
+            runCurrent()
+            h.gnss.emit(FusedPosition(exit3, 20.0, 55.0, 5.0, 1.0, PositionSource.GNSS, t0 + 3_000L))
+            awaitCondition(this) { h.routing.requests.size > routesBefore }
+
+            assertTrue(h.events.any { it.first == "OFF_ROUTE" })
+            assertTrue(h.events.any { it.first == "REROUTE_ORIGIN_LEAD" })
+            val rerouteReq = h.routing.requests.last()
+            val distAhead = RouteGeometry.distanceMeters(exit3, rerouteReq.waypoints.first().location)
+            assertTrue(distAhead > 35.0 && distAhead < 75.0, "Expected forward-projected origin, got ${distAhead}m")
+        } finally {
+            h.scope.cancel()
+        }
+    }
 }

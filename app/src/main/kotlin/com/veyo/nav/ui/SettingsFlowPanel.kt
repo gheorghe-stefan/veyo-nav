@@ -39,6 +39,7 @@ import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.EuroSymbol
 import androidx.compose.material.icons.filled.EvStation
+import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.HolidayVillage
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.LocalGasStation
@@ -1572,6 +1573,7 @@ private fun RouteBarEventsSelectionScreen(
                 CorridorItemType.TRAFFIC -> Triple("Traffic Jams", Icons.Default.Warning, Color(0xFFDC2626))
                 CorridorItemType.CLOSED_LANE -> Triple("Closed Lanes & Roadworks", Icons.Default.RemoveRoad, Color(0xFF334155))
                 CorridorItemType.DIVERSION -> Triple("Route Diversions", Icons.AutoMirrored.Filled.AltRoute, Color(0xFF10B981))
+                CorridorItemType.WAYPOINT -> Triple("Waypoints (Stops)", Icons.Default.Flag, Color(0xFFF59E0B))
             }
             VeyoToggleRow(
                 title = label,

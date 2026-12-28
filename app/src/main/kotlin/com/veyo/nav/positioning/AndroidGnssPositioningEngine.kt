@@ -11,6 +11,7 @@ import android.os.Looper
 import android.util.Log
 import com.veyo.nav.domain.model.FusedPosition
 import com.veyo.nav.domain.model.GeoPoint
+import com.veyo.nav.domain.model.GnssFixAcceptancePolicy
 import com.veyo.nav.domain.model.PositionSource
 import com.veyo.nav.domain.port.IPositioningEngine
 import kotlinx.coroutines.flow.Flow
@@ -31,6 +32,7 @@ class AndroidGnssPositioningEngine(
 
     private val locationManager = context.applicationContext
         .getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+    val imuTracker = AndroidImuMotionTracker(context)
 
     private val _positions = MutableSharedFlow<FusedPosition>(replay = 1)
     override val positions: Flow<FusedPosition> = _positions.asSharedFlow()
@@ -38,6 +40,8 @@ class AndroidGnssPositioningEngine(
     private var isStarted = false
     @Volatile
     private var lastUsedSatellites: Int = -1
+    @Volatile
+    private var lastRealGpsFixMs: Long = 0L
     val currentUsedSatellites: Int
         get() = lastUsedSatellites
 
@@ -119,6 +123,7 @@ class AndroidGnssPositioningEngine(
             runCatching {
                 lm.registerGnssStatusCallback(gnssStatusCallback, android.os.Handler(Looper.getMainLooper()))
             }
+            imuTracker.start()
             isStarted = registered
         }
     }
@@ -127,10 +132,27 @@ class AndroidGnssPositioningEngine(
         if (!isStarted) return
         runCatching { locationManager?.removeUpdates(listener) }
         runCatching { locationManager?.unregisterGnssStatusCallback(gnssStatusCallback) }
+        imuTracker.stop()
+        lastRealGpsFixMs = 0L
         isStarted = false
     }
 
     private fun emitLocation(loc: Location) {
+        val now = System.currentTimeMillis()
+        val isGps = loc.provider == LocationManager.GPS_PROVIDER
+        if (!GnssFixAcceptancePolicy.shouldAcceptAsGnss(
+                isGpsProvider = isGps,
+                usedSatellites = lastUsedSatellites,
+                lastRealGpsFixMs = lastRealGpsFixMs,
+                nowMs = now,
+            )
+        ) {
+            return
+        }
+        if (isGps) {
+            lastRealGpsFixMs = now
+        }
+        val fixTimeMs = if (loc.time in (now - 1_500L)..now) loc.time else now
         val acc = loc.accuracy.toDouble().coerceAtLeast(1.0)
         val confidence = (1.0 - (acc / 100.0)).coerceIn(0.3, 1.0)
         _positions.tryEmit(
@@ -141,7 +163,7 @@ class AndroidGnssPositioningEngine(
                 accuracyMeters = acc,
                 confidence = confidence,
                 source = PositionSource.GNSS,
-                timestampEpochMs = System.currentTimeMillis(),
+                timestampEpochMs = fixTimeMs,
             ),
         )
     }

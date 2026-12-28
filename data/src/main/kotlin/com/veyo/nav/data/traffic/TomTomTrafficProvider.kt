@@ -5,6 +5,7 @@ import com.veyo.nav.data.network.NetworkTrafficCategory
 import com.veyo.nav.data.network.NetworkTrafficTracker
 import com.veyo.nav.domain.model.BoundingBox
 import com.veyo.nav.domain.model.GeoPoint
+import com.veyo.nav.domain.model.OnRouteTrafficMatcher
 import com.veyo.nav.domain.model.Route
 import com.veyo.nav.domain.model.RouteGeometry
 import com.veyo.nav.domain.model.TrafficHazardClassifier
@@ -69,16 +70,16 @@ class TomTomTrafficProvider(
 
         val projected = mutableListOf<TrafficIncident>()
         for (inc in rawById.values) {
-            val proj = RouteGeometry.projectOntoRoute(route, inc.location)
-            if (proj.crossTrackMeters <= maxRouteCrossTrackMeters) {
-                val isFarTransientJam = !inc.isPersistentHazard && proj.alongTrackMeters > 120_000.0
+            val alongTrack = OnRouteTrafficMatcher.matchAlongTrackMeters(route, inc)
+            if (alongTrack != null) {
+                val isFarTransientJam = !inc.isPersistentHazard && alongTrack > 120_000.0
                 val finalDesc = if (isFarTransientJam && "(far ahead" !in inc.description) {
                     "${inc.description} (far ahead — may change)"
                 } else {
                     inc.description
                 }
                 projected += inc.copy(
-                    routeDistanceMeters = proj.alongTrackMeters,
+                    routeDistanceMeters = alongTrack,
                     description = finalDesc,
                 )
             }

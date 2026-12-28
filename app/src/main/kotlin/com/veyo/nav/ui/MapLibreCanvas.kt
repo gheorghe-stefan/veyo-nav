@@ -181,6 +181,7 @@ private const val IMG_EVENT_CAR_TRAIN = "veyo-event-car-train"
 private const val IMG_EVENT_FERRY = "veyo-event-ferry"
 private const val IMG_EVENT_BORDER_GENERIC = "veyo-event-border-generic"
 private const val IMG_EVENT_DIVERSION = "veyo-event-diversion"
+private const val IMG_EVENT_WAYPOINT = "veyo-event-waypoint"
 private const val AWS_TERRARIUM_DEM_URL =
     "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
 
@@ -253,9 +254,9 @@ fun MapLibreCanvas(
     val sideMarginPx = with(density) { 14.dp.roundToPx() }
     val compassLeftMarginPx = with(density) { 14.dp.roundToPx() }
     val bottomControlMarginPx = with(density) { (if (isLandscape) 24.dp else 112.dp).roundToPx() }
-    val naviHorizonPadding3dPx = with(density) { (configuration.screenHeightDp * if (isLandscape) 0.72f else 0.42f).dp.toPx().toDouble() }
-    val naviHorizonPadding2dPx = with(density) { (configuration.screenHeightDp * if (isLandscape) 0.60f else 0.25f).dp.toPx().toDouble() }
-    val naviBottomPaddingPx = with(density) { (if (isLandscape) 0.dp else 140.dp).toPx().toDouble() }
+    val naviHorizonPadding3dPx = with(density) { (configuration.screenHeightDp * if (isLandscape) 0.72f else 0.62f).dp.toPx().toDouble() }
+    val naviHorizonPadding2dPx = with(density) { (configuration.screenHeightDp * if (isLandscape) 0.60f else 0.50f).dp.toPx().toDouble() }
+    val naviBottomPaddingPx = with(density) { (if (isLandscape) 0.dp else 88.dp).toPx().toDouble() }
     val naviLeftPaddingPx = 0.0
     val naviRightPaddingPx = with(density) { (if (isLandscape && activeRoute != null) 66.dp else 0.dp).toPx().toDouble() }
 
@@ -1449,6 +1450,47 @@ private fun applyBaseMapDeclutter(style: Style) {
             }
             else -> Unit
         }
+        // Enlarge all base-map road/street layers by +20% for easier in-car glanceability
+        if (layer is LineLayer && !layer.id.startsWith("veyo-")) {
+            val sl = layer.sourceLayer.orEmpty().lowercase()
+            val id = layer.id.lowercase()
+            val isRoad = (sl == "transportation" ||
+                "road" in id ||
+                "highway" in id ||
+                "street" in id ||
+                "motorway" in id ||
+                "trunk" in id ||
+                "primary" in id ||
+                "secondary" in id ||
+                "tertiary" in id ||
+                "path" in id ||
+                "link" in id) &&
+                !("rail" in id ||
+                    "ferry" in id ||
+                    "boundary" in id ||
+                    "water" in id ||
+                    "river" in id ||
+                    "canal" in id ||
+                    "aeroway" in id ||
+                    "border" in id)
+            if (isRoad) {
+                runCatching {
+                    val lw = layer.lineWidth
+                    when {
+                        lw.isExpression -> lw.expression?.let { expr ->
+                            layer.setProperties(
+                                PropertyFactory.lineWidth(Expression.product(expr, Expression.literal(1.20f))),
+                            )
+                        }
+                        lw.isValue -> lw.value?.let { v ->
+                            if (v > 0f) {
+                                layer.setProperties(PropertyFactory.lineWidth(v * 1.20f))
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1501,6 +1543,47 @@ private fun applyHorizonRenderConfig(
                 )
             }
             else -> Unit
+        }
+        // Enlarge all base-map road/street layers by +20% for easier in-car glanceability
+        if (layer is LineLayer && !layer.id.startsWith("veyo-")) {
+            val sl = layer.sourceLayer.orEmpty().lowercase()
+            val id = layer.id.lowercase()
+            val isRoad = (sl == "transportation" ||
+                "road" in id ||
+                "highway" in id ||
+                "street" in id ||
+                "motorway" in id ||
+                "trunk" in id ||
+                "primary" in id ||
+                "secondary" in id ||
+                "tertiary" in id ||
+                "path" in id ||
+                "link" in id) &&
+                !("rail" in id ||
+                    "ferry" in id ||
+                    "boundary" in id ||
+                    "water" in id ||
+                    "river" in id ||
+                    "canal" in id ||
+                    "aeroway" in id ||
+                    "border" in id)
+            if (isRoad) {
+                runCatching {
+                    val lw = layer.lineWidth
+                    when {
+                        lw.isExpression -> lw.expression?.let { expr ->
+                            layer.setProperties(
+                                PropertyFactory.lineWidth(Expression.product(expr, Expression.literal(1.20f))),
+                            )
+                        }
+                        lw.isValue -> lw.value?.let { v ->
+                            if (v > 0f) {
+                                layer.setProperties(PropertyFactory.lineWidth(v * 1.20f))
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1636,10 +1719,10 @@ private fun ensureOverlayLayers(style: Style, isNightTheme: Boolean) {
                     Expression.interpolate(
                         Expression.exponential(1.4f),
                         Expression.zoom(),
-                        Expression.stop(8, 14f),
-                        Expression.stop(13, 22f),
-                        Expression.stop(16, 30f),
-                        Expression.stop(18, 40f),
+                        Expression.stop(8, 18f),
+                        Expression.stop(13, 28f),
+                        Expression.stop(16, 39f),
+                        Expression.stop(18, 52f),
                     ),
                 ),
                 PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
@@ -1655,10 +1738,10 @@ private fun ensureOverlayLayers(style: Style, isNightTheme: Boolean) {
                     Expression.interpolate(
                         Expression.exponential(1.4f),
                         Expression.zoom(),
-                        Expression.stop(8, 8.5f),
-                        Expression.stop(13, 13.5f),
-                        Expression.stop(16, 18f),
-                        Expression.stop(18, 24f),
+                        Expression.stop(8, 11f),
+                        Expression.stop(13, 17.5f),
+                        Expression.stop(16, 23.5f),
+                        Expression.stop(18, 31f),
                     ),
                 ),
                 PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
@@ -1674,10 +1757,10 @@ private fun ensureOverlayLayers(style: Style, isNightTheme: Boolean) {
                     Expression.interpolate(
                         Expression.exponential(1.4f),
                         Expression.zoom(),
-                        Expression.stop(8, 5.5f),
-                        Expression.stop(13, 9f),
-                        Expression.stop(16, 12.5f),
-                        Expression.stop(18, 17f),
+                        Expression.stop(8, 7.2f),
+                        Expression.stop(13, 11.8f),
+                        Expression.stop(16, 16.2f),
+                        Expression.stop(18, 22f),
                     ),
                 ),
                 PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
@@ -1695,10 +1778,10 @@ private fun ensureOverlayLayers(style: Style, isNightTheme: Boolean) {
                     Expression.interpolate(
                         Expression.exponential(1.4f),
                         Expression.zoom(),
-                        Expression.stop(8, 1.8f),
-                        Expression.stop(13, 3f),
-                        Expression.stop(16, 4.2f),
-                        Expression.stop(18, 5.5f),
+                        Expression.stop(8, 2.4f),
+                        Expression.stop(13, 3.9f),
+                        Expression.stop(16, 5.4f),
+                        Expression.stop(18, 7.2f),
                     ),
                 ),
                 PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
@@ -2186,7 +2269,7 @@ private fun ensureOverlayLayers(style: Style, isNightTheme: Boolean) {
                 PropertyFactory.iconRotate(Expression.get("bearing")),
                 PropertyFactory.iconRotationAlignment(Property.ICON_ROTATION_ALIGNMENT_MAP),
                 PropertyFactory.iconPitchAlignment(Property.ICON_PITCH_ALIGNMENT_MAP),
-                PropertyFactory.iconSize(0.58f),
+                PropertyFactory.iconSize(0.80f),
                 PropertyFactory.iconAllowOverlap(true),
                 PropertyFactory.iconIgnorePlacement(true),
             ),
@@ -2650,6 +2733,7 @@ private fun updatePinsAndSelectionsOverlay(
                 CorridorItemType.TRAFFIC, CorridorItemType.CLOSED_LANE -> "#DC2626"
                 CorridorItemType.DIVERSION -> "#10B981"
                 CorridorItemType.BORDER -> "#0EA5E9"
+                CorridorItemType.WAYPOINT -> "#F59E0B"
             }
             val stretchPts = if (activeRoute != null && selectedCorridorItem.lengthMeters > 0.0) {
                 RouteGeometry.slicePolyline(
@@ -2845,6 +2929,9 @@ private fun ensurePoiBadgeImages(style: Style) {
     if (style.getImage(IMG_EVENT_DIVERSION) == null) {
         style.addImage(IMG_EVENT_DIVERSION, createSimpleEventCircleBitmap("#34D399", "↱"))
     }
+    if (style.getImage(IMG_EVENT_WAYPOINT) == null) {
+        style.addImage(IMG_EVENT_WAYPOINT, createAmberWaypointPinBitmap())
+    }
     if (style.getImage(IMG_VEHICLE_CURSOR_GNSS) == null) {
         style.addImage(IMG_VEHICLE_CURSOR_GNSS, createGlowingCarCursorBitmap(isLostOrDr = false))
     }
@@ -2859,6 +2946,63 @@ private fun ensurePoiBadgeImages(style: Style) {
  * soft ground drop shadow, beveled 3D underside skirt, dual-faceted cyan gradient top face,
  * subtle center crest, and crisp glowing white-ice rounded rim.
  */
+private fun createAmberWaypointPinBitmap(): Bitmap {
+    val size = 128
+    val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+    val canvas = AndroidCanvas(bmp)
+    val cx = size / 2f
+    val headCy = size * 0.39f
+    val r = size * 0.27f
+    val tipY = size * 0.88f
+    val amber = Color.parseColor("#F59E0B")
+    val cream = Color.parseColor("#FEF3C7")
+
+    // Outer neon amber glow
+    val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        shader = android.graphics.RadialGradient(
+            cx,
+            headCy,
+            size * 0.44f,
+            intArrayOf(Color.argb(120, 245, 158, 11), Color.argb(30, 245, 158, 11), Color.TRANSPARENT),
+            floatArrayOf(0f, 0.65f, 1f),
+            android.graphics.Shader.TileMode.CLAMP,
+        )
+    }
+    canvas.drawCircle(cx, headCy, size * 0.44f, glowPaint)
+
+    val pinPath = android.graphics.Path().apply {
+        moveTo(cx, tipY)
+        cubicTo(cx - r * 0.45f, headCy + r * 1.15f, cx - r, headCy + r * 0.52f, cx - r, headCy)
+        arcTo(cx - r, headCy - r, cx + r, headCy + r, 180f, 180f, false)
+        cubicTo(cx + r, headCy + r * 0.52f, cx + r * 0.45f, headCy + r * 1.15f, cx, tipY)
+        close()
+    }
+    val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.argb(232, 21, 36, 58)
+    }
+    canvas.drawPath(pinPath, fillPaint)
+    val tintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.argb(64, 245, 158, 11)
+    }
+    canvas.drawPath(pinPath, tintPaint)
+    val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 7f
+        strokeJoin = Paint.Join.ROUND
+        color = amber
+    }
+    canvas.drawPath(pinPath, strokePaint)
+
+    val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = cream
+    }
+    canvas.drawCircle(cx, headCy, r * 0.34f, dotPaint)
+    return bmp
+}
+
 private fun createGlowingCarCursorBitmap(isLostOrDr: Boolean): Bitmap {
     val size = 224
     val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
@@ -3209,6 +3353,7 @@ private fun resolveSelectedCorridorIcon(
     CorridorItemType.TRAFFIC -> item.hazardKind?.let(::trafficHazardImageId) ?: IMG_TRAFFIC_SEVERE
     CorridorItemType.CLOSED_LANE -> item.hazardKind?.let(::trafficHazardImageId) ?: IMG_TRAFFIC_CLOSED
     CorridorItemType.DIVERSION -> IMG_EVENT_DIVERSION
+    CorridorItemType.WAYPOINT -> IMG_EVENT_WAYPOINT
     CorridorItemType.BORDER -> {
         val from = item.fromCountryCode?.uppercase()
         val to = item.toCountryCode?.uppercase()

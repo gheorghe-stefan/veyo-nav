@@ -16,6 +16,7 @@ import com.veyo.nav.data.traffic.TomTomTrafficProvider
 import com.veyo.nav.diagnostics.DriveTelemetryLogger
 import com.veyo.nav.domain.model.DeadReckoningKinematics
 import com.veyo.nav.domain.model.DeadReckoningStepResult
+import com.veyo.nav.domain.model.RouteMotionSmoother
 import com.veyo.nav.domain.model.RoutingEngineSource
 import com.veyo.nav.guidance.VoiceGuidanceSpeaker
 import com.veyo.nav.nativecore.NativeCoreBridge
@@ -144,6 +145,9 @@ class VeyoApplication : Application() {
             onRecordGnssTrace = { pos ->
                 telemetryLogger.recordGnssTrace(pos, liveGnssEngine.currentUsedSatellites)
             },
+            motionSmoother = RouteMotionSmoother(pipelineLatencySeconds = 0.45),
+            imuMotionCueProvider = { liveGnssEngine.imuTracker.currentMotionCue },
+            imuYawRateProvider = { liveGnssEngine.imuTracker.currentYawRateDegPerSec },
             simulator = SimulatedPositioningEngine(kinematics = nativeKinematics),
         )
 

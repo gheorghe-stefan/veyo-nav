@@ -5,6 +5,7 @@ import com.veyo.nav.data.map.DefaultMapStyleProvider
 import com.veyo.nav.data.packs.InMemoryRoutingPackManager
 import com.veyo.nav.data.positioning.SimulatedPositioningEngine
 import com.veyo.nav.domain.model.AvoidedRouteSection
+import com.veyo.nav.domain.model.BearingStabilizer
 import com.veyo.nav.domain.model.BoundingBox
 import com.veyo.nav.domain.model.CameraMode
 import com.veyo.nav.domain.model.CorridorEventProjector
@@ -19,6 +20,7 @@ import com.veyo.nav.domain.model.EuropeanJurisdictions
 import com.veyo.nav.domain.model.FerryPreference
 import com.veyo.nav.domain.model.FusedPosition
 import com.veyo.nav.domain.model.GeoPoint
+import com.veyo.nav.domain.model.GnssOutlierFilter
 import com.veyo.nav.domain.model.GuidancePriority
 import com.veyo.nav.domain.model.ManeuverArrowOverlay
 import com.veyo.nav.domain.model.ManeuverType
@@ -48,8 +50,11 @@ import com.veyo.nav.domain.model.TrafficAvoidancePolicy
 import com.veyo.nav.domain.model.TrafficIncident
 import com.veyo.nav.domain.model.TrafficSeverity
 import com.veyo.nav.domain.model.TurnInstruction
+import com.veyo.nav.domain.model.VehicleMotionCue
 import com.veyo.nav.domain.model.VehicleProfile
 import com.veyo.nav.domain.model.VehicleType
+import com.veyo.nav.domain.model.WaypointProgressTracker
+import com.veyo.nav.domain.model.WaypointProximityState
 import com.veyo.nav.domain.model.VoiceGuidanceMode
 import com.veyo.nav.domain.model.Waypoint
 import com.veyo.nav.domain.model.WeatherSnapshot
@@ -188,6 +193,8 @@ data class NavigationUiState(
     val destination: GeoPoint? = null,
     val destinationLabel: String? = null,
     val intermediateWaypoints: List<GeoPoint> = emptyList(),
+    val intermediateWaypointLabels: List<String> = emptyList(),
+    val nextWaypointRouteDistanceMeters: Double? = null,
     val pendingMapTap: GeoPoint? = null,
     val pendingMapTapLabel: String? = null,
     val pendingMapTapPoi: Poi? = null,
@@ -329,6 +336,7 @@ data class NavigationUiState(
     val effectiveEnabledCorridorTypes: Set<CorridorItemType>
         get() {
             val types = enabledCorridorTypes.toMutableSet()
+            types += CorridorItemType.WAYPOINT
             if (PoiCategory.FUEL !in panPoiCategories) types.remove(CorridorItemType.FUEL)
             if (PoiCategory.PARKING !in panPoiCategories &&
                 PoiCategory.REST_AREA !in panPoiCategories &&
@@ -380,6 +388,11 @@ class NavigationController(
     private val guidanceArbiter: IGuidanceArbiter = DefaultGuidanceArbiter(),
     private val offRouteDetector: OffRouteDetector = OffRouteDetector(),
     private val motionSmoother: RouteMotionSmoother = RouteMotionSmoother(),
+    private val outlierFilter: GnssOutlierFilter = GnssOutlierFilter(),
+    private val bearingStabilizer: BearingStabilizer = BearingStabilizer(),
+    private val imuMotionCueProvider: () -> VehicleMotionCue = { VehicleMotionCue.NORMAL },
+    private val imuYawRateProvider: () -> Double = { 0.0 },
+    private val waypointTracker: WaypointProgressTracker = WaypointProgressTracker(),
     private val corridorProjector: CorridorEventProjector = CorridorEventProjector(),
     private val corridorBuilder: CorridorTimelineBuilder = CorridorTimelineBuilder(),
     private val corridorLandmarks: List<CorridorLandmark> = EuropeanCorridorCatalog.allLandmarks,
@@ -658,12 +671,22 @@ class NavigationController(
             lastSimEvalMs = now
         }
         val freshlyEvaluated = activelyNavigating && shouldEvalSim
-        val instruction = if (freshlyEvaluated) {
+        val rawInstruction = if (freshlyEvaluated) {
             guidanceArbiter.evaluate(route, position, now)
         } else if (activelyNavigating) {
             state.activeInstruction?.copy(shouldSpeak = false)
         } else {
             null
+        }
+        val activeWpName = state.intermediateWaypointLabels.firstOrNull()?.takeIf { it.isNotBlank() } ?: "Waypoint 1"
+        val instruction = if (
+            rawInstruction != null &&
+            state.intermediateWaypoints.isNotEmpty() &&
+            rawInstruction.maneuver == ManeuverType.ARRIVE
+        ) {
+            rawInstruction.copy(text = "Reaching waypoint $activeWpName")
+        } else {
+            rawInstruction
         }
 
         if (freshlyEvaluated &&
@@ -676,6 +699,99 @@ class NavigationController(
         }
 
         val speedKmh = (position.speedMps * 3.6).toInt()
+        if (!isSimulated) {
+            if (!outlierFilter.accept(position, now)) {
+                onLogEvent(
+                    "GNSS_OUTLIER_REJECTED",
+                    mapOf("accM" to position.accuracyMeters.toInt(), "speedKmh" to speedKmh),
+                )
+                return
+            }
+        }
+        if (activelyNavigating && shouldEvalSim && state.intermediateWaypoints.isNotEmpty()) {
+            val activeWp = state.intermediateWaypoints.first()
+            val wpEval = waypointTracker.evaluate(
+                position = position.location,
+                speedKmh = position.speedMps * 3.6,
+                waypoint = activeWp,
+            )
+            when {
+                wpEval.state == WaypointProximityState.REACHED -> {
+                    val remainingWps = state.intermediateWaypoints.drop(1)
+                    val remainingLabels = state.intermediateWaypointLabels.drop(1)
+                    waypointTracker.reset()
+                    val reachedInstruction = TurnInstruction(
+                        id = "wp-reached-${route.id}-${activeWp.latitude}-${activeWp.longitude}",
+                        distanceToManeuverMeters = 0.0,
+                        maneuver = ManeuverType.STRAIGHT,
+                        text = "Reached waypoint $activeWpName",
+                        priority = GuidancePriority.HIGH,
+                        shouldSpeak = true,
+                    )
+                    if (state.voiceGuidanceMode.shouldSpeak(reachedInstruction.priority)) {
+                        onSpeakInstruction(reachedInstruction)
+                    }
+                    onLogEvent(
+                        "WAYPOINT_CLEARED",
+                        mapOf("label" to activeWpName, "distM" to wpEval.distanceMeters.toInt(), "speedKmh" to speedKmh),
+                    )
+                    val nextWpDist = remainingWps.firstOrNull()?.let {
+                        RouteGeometry.projectOntoRoute(route, it).alongTrackMeters
+                    }
+                    _uiState.update { cur ->
+                        val projected = corridorProjector.projectOntoRoute(
+                            route = route,
+                            landmarks = landmarksForRoute(route),
+                            trafficIncidents = cur.activeTrafficIncidents,
+                            proximityPreset = cur.corridorProximity,
+                            waypoints = waypointPairs(remainingWps, remainingLabels),
+                        )
+                        val window = corridorBuilder.buildAdaptiveWindow(
+                            currentRouteDistanceMeters = cur.demoProgressMeters,
+                            scrollOffsetMeters = cur.corridorScrollOffsetMeters,
+                            totalRouteLengthMeters = route.totalDistanceMeters,
+                            items = projected,
+                            enabledTypes = effectiveCorridorTypes(cur),
+                            maxHorizonMeters = cur.corridorLookaheadMeters,
+                        )
+                        cur.copy(
+                            intermediateWaypoints = remainingWps,
+                            intermediateWaypointLabels = remainingLabels,
+                            nextWaypointRouteDistanceMeters = nextWpDist,
+                            allCorridorItems = projected,
+                            corridorWindowStartMeters = window.windowStartMeters,
+                            corridorAdaptiveHorizonMeters = window.horizonMeters,
+                            visibleCorridorItems = window.items,
+                            statusBanner = "Passed waypoint $activeWpName",
+                        )
+                    }
+                    persistCurrentState()
+                }
+                wpEval.justEnteredApproaching -> {
+                    val approachingInstruction = TurnInstruction(
+                        id = "wp-approach-${route.id}-${activeWp.latitude}-${activeWp.longitude}",
+                        distanceToManeuverMeters = wpEval.distanceMeters,
+                        maneuver = ManeuverType.STRAIGHT,
+                        text = "Reaching waypoint $activeWpName",
+                        priority = GuidancePriority.HIGH,
+                        shouldSpeak = true,
+                    )
+                    if (state.voiceGuidanceMode.shouldSpeak(approachingInstruction.priority)) {
+                        onSpeakInstruction(approachingInstruction)
+                    }
+                    onLogEvent(
+                        "WAYPOINT_APPROACHING",
+                        mapOf("label" to activeWpName, "distM" to wpEval.distanceMeters.toInt(), "speedKmh" to speedKmh),
+                    )
+                    _uiState.update { cur ->
+                        cur.copy(
+                            activeInstruction = approachingInstruction.copy(shouldSpeak = false),
+                            statusBanner = "Reaching waypoint $activeWpName",
+                        )
+                    }
+                }
+            }
+        }
         if (!isSimulated) {
             if (activelyNavigating) {
                 onRecordGnssTrace(position)
@@ -724,6 +840,7 @@ class NavigationController(
                 )
                 lastHudSmoothSyncDistM = progress
                 lastHudSmoothSyncMs = now
+                val prevLiveSource = state.positionSource
                 _uiState.update { cur ->
                     cur.copy(
                         vehiclePosition = smoothed.location,
@@ -747,10 +864,17 @@ class NavigationController(
                         },
                     )
                 }
+                if (smoothed.positionSource != prevLiveSource) {
+                    notifyGpsSourceTransition(prevLiveSource, smoothed.positionSource)
+                }
             } else {
+                val stabilizedBearing = bearingStabilizer.updateFromGnss(
+                    gnssBearingDegrees = position.bearingDegrees,
+                    speedMps = position.speedMps,
+                )
                 publishMotionFrame(
                     position = position.location,
-                    bearingDegrees = if (speedKmh >= 5) position.bearingDegrees else state.vehicleBearingDegrees,
+                    bearingDegrees = stabilizedBearing,
                     alongTrackMeters = state.demoProgressMeters,
                     positionSource = position.source,
                 )
@@ -758,7 +882,7 @@ class NavigationController(
                     cur.copy(
                         origin = if (cur.activeRoute == null) position.location else cur.origin,
                         vehiclePosition = position.location,
-                        vehicleBearingDegrees = if (speedKmh >= 5) position.bearingDegrees else cur.vehicleBearingDegrees,
+                        vehicleBearingDegrees = stabilizedBearing,
                         positionSource = position.source,
                         positionConfidence = position.confidence,
                         currentSpeedKmh = speedKmh,
@@ -790,7 +914,12 @@ class NavigationController(
         }
 
         if (activelyNavigating && !state.isRouting && shouldEvalSim) {
-            val offRoute = offRouteDetector.evaluate(route, position, now)
+            val offRoute = offRouteDetector.evaluate(
+                route = route,
+                position = position,
+                nowEpochMs = now,
+                hintAlongTrackMeters = state.demoProgressMeters,
+            )
             if (offRoute.shouldReroute) {
                 onLogEvent("OFF_ROUTE", mapOf("crossTrackM" to offRoute.crossTrackMeters.toInt()))
                 triggerAutomaticReroute(fromLocation = position.location)
@@ -810,7 +939,7 @@ class NavigationController(
                 if (!s.isLiveDrivingActive || s.isDemoDriving) break
                 val route = s.activeRoute ?: break
                 val now = clockMs()
-                val out = motionSmoother.tick(route, now) ?: continue
+                val out = motionSmoother.tick(route, now, imuCue = imuMotionCueProvider()) ?: continue
 
                 // Always drive the 30 Hz MapLibre cursor & camera via decoupled StateFlow (zero HUD recomposition!)
                 publishMotionFrame(
@@ -849,6 +978,7 @@ class NavigationController(
                     } else {
                         null
                     }
+                    val prevTickerSource = s.positionSource
                     _uiState.update { cur ->
                         if (!cur.isLiveDrivingActive || cur.activeRoute?.id != route.id) {
                             cur
@@ -865,6 +995,9 @@ class NavigationController(
                                 ),
                             )
                         }
+                    }
+                    if (out.positionSource != prevTickerSource) {
+                        notifyGpsSourceTransition(prevTickerSource, out.positionSource)
                     }
                 }
             }
@@ -897,6 +1030,20 @@ class NavigationController(
             emptyList()
         }
         val heading = if (state.currentSpeedKmh >= 10) state.vehicleBearingDegrees else null
+        val speedMps = (state.currentSpeedKmh / 3.6).coerceAtLeast(0.0)
+        val leadMeters = if (heading != null && state.currentSpeedKmh >= 30) {
+            (speedMps * 2.5).coerceAtMost(65.0)
+        } else {
+            0.0
+        }
+        val rerouteOrigin = if (leadMeters > 0.0 && heading != null) {
+            RouteGeometry.forwardProjectMeters(fromLocation, heading, leadMeters)
+        } else {
+            fromLocation
+        }
+        if (leadMeters > 0.0) {
+            onLogEvent("REROUTE_ORIGIN_LEAD", mapOf("leadM" to leadMeters.toInt(), "speedKmh" to state.currentSpeedKmh))
+        }
 
         _uiState.update {
             it.copy(
@@ -913,6 +1060,7 @@ class NavigationController(
             autoStartDemo = wasPlayingDemo,
             autoStartLiveNavi = wasLiveNavi,
             originHeadingDegrees = heading,
+            originOverride = rerouteOrigin,
         )
     }
 
@@ -1045,8 +1193,12 @@ class NavigationController(
                     route = it,
                     landmarks = lm,
                     proximityPreset = saved.corridorProximity,
+                    waypoints = waypointPairs(saved.intermediateWaypoints, emptyList()),
                 )
             }.orEmpty()
+            val nextWpDist = route?.let { r ->
+                saved.intermediateWaypoints.firstOrNull()?.let { RouteGeometry.projectOntoRoute(r, it).alongTrackMeters }
+            }
             val summary = route?.let { corridorProjector.summarizeJurisdictions(it, landmarksForRoute(it)) }
             val window = corridorBuilder.buildAdaptiveWindow(
                 currentRouteDistanceMeters = saved.demoProgressMeters,
@@ -1060,6 +1212,8 @@ class NavigationController(
                     origin = saved.origin,
                     destination = saved.destination,
                     intermediateWaypoints = saved.intermediateWaypoints,
+                    intermediateWaypointLabels = saved.intermediateWaypoints.indices.map { idx -> "Waypoint ${idx + 1}" },
+                    nextWaypointRouteDistanceMeters = nextWpDist,
                     activeRoute = route,
                     plannedRouteSlots = listOfNotNull(route),
                     allCorridorItems = projected,
@@ -1086,7 +1240,7 @@ class NavigationController(
                     corridorProximity = saved.corridorProximity,
                     voiceGuidanceMode = saved.voiceGuidanceMode,
                     panPoiCategories = saved.panPoiCategories,
-                    enabledCorridorTypes = saved.enabledCorridorTypes,
+                    enabledCorridorTypes = saved.enabledCorridorTypes + CorridorItemType.WAYPOINT,
                     terrainHillshadeEnabled = saved.terrainHillshadeEnabled,
                     autoZoomEnabled = saved.autoZoomEnabled,
                     preferred3dTiltDegrees = saved.preferred3dTiltDegrees.coerceIn(
@@ -1321,12 +1475,15 @@ class NavigationController(
         val tapped = state.pendingMapTap ?: return
         val dest = state.destination ?: return routeToPendingTap()
         val updatedStops = state.intermediateWaypoints + tapped
+        val newLabel = state.pendingMapTapLabel?.takeIf { it.isNotBlank() } ?: "Waypoint ${updatedStops.size}"
+        val updatedLabels = state.intermediateWaypointLabels + newLabel
         _uiState.update {
             it.copy(
                 pendingMapTap = null,
                 pendingMapTapLabel = null,
                 pendingMapTapPoi = null,
                 pendingMapTapSavedPlace = null,
+                intermediateWaypointLabels = updatedLabels,
             )
         }
         calculateRouteTo(
@@ -1342,12 +1499,15 @@ class NavigationController(
         val tappedLabel = state.pendingMapTapLabel
         val prevDest = state.destination ?: return routeToPendingTap()
         val updatedStops = state.intermediateWaypoints + prevDest
+        val prevLabel = state.destinationLabel?.takeIf { it.isNotBlank() } ?: "Stop ${updatedStops.size}"
+        val updatedLabels = state.intermediateWaypointLabels + prevLabel
         _uiState.update {
             it.copy(
                 pendingMapTap = null,
                 pendingMapTapLabel = null,
                 pendingMapTapPoi = null,
                 pendingMapTapSavedPlace = null,
+                intermediateWaypointLabels = updatedLabels,
             )
         }
         calculateRouteTo(
@@ -1539,6 +1699,7 @@ class NavigationController(
             route = detour,
             landmarks = landmarksForRoute(detour),
             proximityPreset = state.corridorProximity,
+            waypoints = waypointPairs(state.intermediateWaypoints, state.intermediateWaypointLabels),
         )
         val summary = corridorProjector.summarizeJurisdictions(detour, landmarksForRoute(detour))
         val window = corridorBuilder.buildAdaptiveWindow(
@@ -1610,6 +1771,7 @@ class NavigationController(
         postRouteStatusBanner: String? = null,
         rollbackAvoidedOnError: List<AvoidedRouteSection>? = null,
         originHeadingDegrees: Double? = null,
+        originOverride: GeoPoint? = null,
     ) {
         routingJob?.cancel()
         detourCountdownJob?.cancel()
@@ -1626,7 +1788,7 @@ class NavigationController(
         lastRequestedLabel = label
         routingJob = scope.launch {
             val state = _uiState.value
-            val start = state.origin
+            val start = originOverride ?: state.origin
             simulator.stop()
             _uiState.update {
                 it.copy(
@@ -1724,6 +1886,17 @@ class NavigationController(
             }
 
             val route = result.primary
+            val resolvedWpLabels = if (intermediateWaypoints.isEmpty()) {
+                emptyList()
+            } else {
+                intermediateWaypoints.indices.map { idx ->
+                    state.intermediateWaypointLabels.getOrNull(idx)?.takeIf { it.isNotBlank() }
+                        ?: "Waypoint ${idx + 1}"
+                }
+            }
+            val nextWpDist = intermediateWaypoints.firstOrNull()?.let {
+                RouteGeometry.projectOntoRoute(route, it).alongTrackMeters
+            }
             val (projected, summary, window) = kotlinx.coroutines.withContext(Dispatchers.Default) {
                 val lm = landmarksForRoute(route)
                 val p = corridorProjector.projectOntoRoute(
@@ -1731,6 +1904,7 @@ class NavigationController(
                     landmarks = lm,
                     trafficIncidents = state.activeTrafficIncidents,
                     proximityPreset = state.corridorProximity,
+                    waypoints = waypointPairs(intermediateWaypoints, resolvedWpLabels),
                 )
                 val s = corridorProjector.summarizeJurisdictions(route, lm)
                 val w = corridorBuilder.buildAdaptiveWindow(
@@ -1745,6 +1919,7 @@ class NavigationController(
             }
             guidanceArbiter.reset()
             offRouteDetector.reset()
+            waypointTracker.reset()
             stopSmoothMotionTicker()
             motionSmoother.reset()
             simulator.setSpeedMultiplier(state.demoSpeedMultiplier)
@@ -1807,6 +1982,8 @@ class NavigationController(
                     destination = destination,
                     destinationLabel = label,
                     intermediateWaypoints = intermediateWaypoints,
+                    intermediateWaypointLabels = resolvedWpLabels,
+                    nextWaypointRouteDistanceMeters = nextWpDist,
                     activeRoute = route,
                     alternativeRoutes = result.alternatives,
                     plannedRouteSlots = listOf(route) + result.alternatives,
@@ -2642,6 +2819,7 @@ class NavigationController(
             route = route,
             landmarks = landmarksForRoute(route),
             proximityPreset = state.corridorProximity,
+            waypoints = waypointPairs(state.intermediateWaypoints, state.intermediateWaypointLabels),
         )
         val summary = corridorProjector.summarizeJurisdictions(route, landmarksForRoute(route))
         val window = corridorBuilder.buildAdaptiveWindow(
@@ -2951,6 +3129,7 @@ class NavigationController(
                 landmarks = landmarksForRoute(route),
                 trafficIncidents = activeIncidents,
                 proximityPreset = state.corridorProximity,
+                waypoints = waypointPairs(state.intermediateWaypoints, state.intermediateWaypointLabels),
             )
             val window = corridorBuilder.buildAdaptiveWindow(
                 currentRouteDistanceMeters = state.demoProgressMeters,
@@ -2983,8 +3162,16 @@ class NavigationController(
             corridorLandmarks
         }
 
+    private fun waypointPairs(
+        waypoints: List<GeoPoint>,
+        labels: List<String>,
+    ): List<Pair<GeoPoint, String>> = waypoints.mapIndexed { idx, pt ->
+        pt to (labels.getOrNull(idx)?.takeIf { it.isNotBlank() } ?: "Waypoint ${idx + 1}")
+    }
+
     private fun effectiveCorridorTypes(state: NavigationUiState): Set<CorridorItemType> {
         val types = state.enabledCorridorTypes.toMutableSet()
+        types += CorridorItemType.WAYPOINT
         if (PoiCategory.FUEL !in state.panPoiCategories) types.remove(CorridorItemType.FUEL)
         if (PoiCategory.PARKING !in state.panPoiCategories &&
             PoiCategory.REST_AREA !in state.panPoiCategories &&
@@ -3078,6 +3265,9 @@ class NavigationController(
         guidanceArbiter.reset()
         offRouteDetector.reset()
         motionSmoother.reset()
+        outlierFilter.reset()
+        bearingStabilizer.reset()
+        waypointTracker.reset()
         onLogEvent("NAVI_START", mapOf("routeId" to route.id, "distM" to route.totalDistanceMeters.toInt()))
         _uiState.update {
             it.copy(
@@ -3140,6 +3330,7 @@ class NavigationController(
             }
             guidanceArbiter.reset()
             offRouteDetector.reset()
+            waypointTracker.reset()
             stopSmoothMotionTicker()
             motionSmoother.reset()
             simulator.setSpeedMultiplier(state.demoSpeedMultiplier)
@@ -3181,6 +3372,9 @@ class NavigationController(
         simulator.clear()
         guidanceArbiter.reset()
         offRouteDetector.reset()
+        outlierFilter.reset()
+        bearingStabilizer.reset()
+        waypointTracker.reset()
         autoAvoidedClosureIds.clear()
         autoClosureRerouteAttempts = 0
         autoAvoidedCrossingKeys.clear()
@@ -3194,6 +3388,8 @@ class NavigationController(
                 destination = null,
                 destinationLabel = null,
                 intermediateWaypoints = emptyList(),
+                intermediateWaypointLabels = emptyList(),
+                nextWaypointRouteDistanceMeters = null,
                 pendingMapTap = null,
                 pendingMapTapLabel = null,
                 pendingMapTapPoi = null,
@@ -3852,7 +4048,13 @@ class NavigationController(
             ?: return
         val dest = state.destination ?: return
         val updatedStops = state.intermediateWaypoints + point
-        _uiState.update { it.copy(selectedCorridorItem = null) }
+        val updatedLabels = state.intermediateWaypointLabels + item.label.ifBlank { "Waypoint ${updatedStops.size}" }
+        _uiState.update {
+            it.copy(
+                selectedCorridorItem = null,
+                intermediateWaypointLabels = updatedLabels,
+            )
+        }
         calculateRouteTo(
             destination = dest,
             intermediateWaypoints = updatedStops,
@@ -3899,7 +4101,30 @@ class NavigationController(
         }
     }
 
+    private fun notifyGpsSourceTransition(previous: PositionSource, current: PositionSource) {
+        if (previous == current) return
+        if (previous == PositionSource.GNSS && current != PositionSource.GNSS) {
+            showTransientBanner("GPS lost — Dead Reckoning", durationMs = 4_500L)
+            onLogEvent("GPS_LOST", mapOf("source" to current.name))
+        } else if (previous != PositionSource.GNSS && current == PositionSource.GNSS) {
+            showTransientBanner("GPS signal regained", durationMs = 3_500L)
+            onLogEvent("GPS_REGAINED", emptyMap())
+        }
+    }
+
+    private fun showTransientBanner(message: String, durationMs: Long = 4_500L) {
+        bannerDismissJob?.cancel()
+        _uiState.update { it.copy(statusBanner = message) }
+        bannerDismissJob = scope.launch {
+            delay(durationMs)
+            _uiState.update { cur ->
+                if (cur.statusBanner == message) cur.copy(statusBanner = null) else cur
+            }
+        }
+    }
+
     fun dismissBanner() {
+        bannerDismissJob?.cancel()
         _uiState.update { it.copy(statusBanner = null) }
     }
 

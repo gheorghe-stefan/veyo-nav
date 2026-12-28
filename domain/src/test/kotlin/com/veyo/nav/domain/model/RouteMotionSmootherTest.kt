@@ -212,4 +212,62 @@ class RouteMotionSmootherTest {
         val lostOut = smoother.tick(straightRoute, 15_000L)!!
         assertEquals(PositionSource.LOST, lostOut.positionSource)
     }
+
+    @Test
+    fun `latency compensation leads snapped position ahead at speed`() {
+        val smoother = RouteMotionSmoother(pipelineLatencySeconds = 0.45)
+        val fix = FusedPosition(
+            location = RouteGeometry.sampleAlongRoute(straightRoute, 200.0).location,
+            bearingDegrees = 0.0,
+            speedMps = 20.0, // 72 km/h -> 0.45 s lead = ~9 m
+            accuracyMeters = 5.0,
+            source = PositionSource.GNSS,
+            confidence = 1.0,
+            timestampEpochMs = 1_000L,
+        )
+        val out = smoother.onGnssFix(straightRoute, fix, straightRoute.geometry.last(), 1_000L)
+        assertTrue(out.alongTrackMeters > 207.0 && out.alongTrackMeters < 215.0)
+    }
+
+    @Test
+    fun `imu STOPPED cue halts tunnel dead reckoning during traffic jam`() {
+        val tunnelRoute = Route(
+            id = "tunnel-jam-r",
+            geometry = listOf(GeoPoint(47.0000, 9.5000), GeoPoint(47.0500, 9.5000)),
+            totalDistanceMeters = 5_500.0,
+            estimatedDurationSeconds = 250L,
+            steps = emptyList(),
+            speedLimits = listOf(SpeedLimitSegment(0.0, 5_500.0, 80)),
+            dynamicCorridorItems = listOf(
+                CorridorTimelineItem(
+                    id = "tun-jam",
+                    type = CorridorItemType.TUNNEL,
+                    routeDistanceMeters = 500.0,
+                    label = "San Bernardino",
+                    lengthMeters = 4_200.0,
+                ),
+            ),
+        )
+        val smoother = RouteMotionSmoother()
+        val portalFix = FusedPosition(
+            location = RouteGeometry.sampleAlongRoute(tunnelRoute, 600.0).location,
+            bearingDegrees = 0.0,
+            speedMps = 12.0,
+            accuracyMeters = 5.0,
+            source = PositionSource.GNSS,
+            confidence = 1.0,
+            timestampEpochMs = 1_000L,
+        )
+        smoother.onGnssFix(tunnelRoute, portalFix, tunnelRoute.geometry.last(), 1_000L)
+
+        // Enter DR with STOPPED IMU cue -> decelerates smoothly to 0 m/s
+        var lastDist = 600.0
+        for (i in 1..40) {
+            val out = smoother.tick(tunnelRoute, 1_000L + i * 200L, imuCue = VehicleMotionCue.STOPPED)!!
+            lastDist = out.alongTrackMeters
+        }
+        val distWhenStopped = lastDist
+        val stillStopped = smoother.tick(tunnelRoute, 10_000L, imuCue = VehicleMotionCue.STOPPED)!!
+        assertEquals(distWhenStopped, stillStopped.alongTrackMeters, 0.2)
+    }
 }

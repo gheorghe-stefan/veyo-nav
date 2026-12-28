@@ -781,7 +781,7 @@ private fun PipNavigationOverlay(state: NavigationUiState) {
                 )
                 Text(
                     text = if (instr != null) {
-                        "${formatDistance(instr.distanceToManeuverMeters)} • ${instr.text}"
+                        "${RouteBarPresentationPolicy.formatTurnDistance(instr.distanceToManeuverMeters)} • ${instr.text}"
                     } else {
                         state.destinationLabel ?: "Navigating"
                     },
@@ -1419,79 +1419,142 @@ private fun CollapsibleToolsBar(
     }
 }
 
+private fun shortEtaTargetLabel(rawLabel: String?, fallback: String): String {
+    val clean = rawLabel?.substringBefore(",")?.trim().orEmpty()
+    if (clean.isBlank()) return fallback
+    return if (clean.length > 10) clean.take(9) + "…" else clean
+}
+
+private fun formatEtaClock(remainingSeconds: Long): String {
+    val cal = java.util.Calendar.getInstance().apply {
+        add(java.util.Calendar.SECOND, remainingSeconds.toInt())
+    }
+    return String.format(
+        Locale.US,
+        "%02d:%02d",
+        cal.get(java.util.Calendar.HOUR_OF_DAY),
+        cal.get(java.util.Calendar.MINUTE),
+    )
+}
+
 @Composable
 private fun TopRightEtaRibbon(
     state: NavigationUiState,
     onOpenOverview: () -> Unit,
 ) {
     val activeRoute = state.activeRoute ?: return
-    val remainingDurationSec = if (activeRoute.totalDistanceMeters > 1.0) {
-        val ratio = (state.remainingDistanceMeters / activeRoute.totalDistanceMeters).coerceIn(0.0, 1.0)
+    val wpRouteDist = state.nextWaypointRouteDistanceMeters
+    val hasWaypoint = state.intermediateWaypoints.isNotEmpty() &&
+        wpRouteDist != null &&
+        wpRouteDist > state.demoProgressMeters
+    var showWaypointEta by rememberSaveable(activeRoute.id) { mutableStateOf(true) }
+    val effectiveShowWaypoint = hasWaypoint && showWaypointEta
+
+    val destDistM = state.remainingDistanceMeters.coerceAtLeast(0.0)
+    val destDurationSec = if (activeRoute.totalDistanceMeters > 1.0) {
+        val ratio = (destDistM / activeRoute.totalDistanceMeters).coerceIn(0.0, 1.0)
         (activeRoute.estimatedDurationSeconds * ratio).toLong().coerceAtLeast(60L)
     } else {
         activeRoute.estimatedDurationSeconds
     }
-    val etaCal = remember(remainingDurationSec) {
-        java.util.Calendar.getInstance().apply {
-            add(java.util.Calendar.SECOND, remainingDurationSec.toInt())
-        }
+    val wpDistM = if (hasWaypoint) (wpRouteDist!! - state.demoProgressMeters).coerceAtLeast(0.0) else 0.0
+    val wpDurationSec = if (hasWaypoint && activeRoute.totalDistanceMeters > 1.0) {
+        val ratio = (wpDistM / activeRoute.totalDistanceMeters).coerceIn(0.0, 1.0)
+        (activeRoute.estimatedDurationSeconds * ratio).toLong().coerceAtLeast(60L)
+    } else {
+        60L
     }
-    val etaText = String.format(
-        Locale.US,
-        "%02d:%02d",
-        etaCal.get(java.util.Calendar.HOUR_OF_DAY),
-        etaCal.get(java.util.Calendar.MINUTE),
-    )
+
+    val primaryDistM = if (effectiveShowWaypoint) wpDistM else destDistM
+    val primaryDurationSec = if (effectiveShowWaypoint) wpDurationSec else destDurationSec
+    val primaryEtaText = remember(primaryDurationSec) { formatEtaClock(primaryDurationSec) }
+    val wpBadgeText = shortEtaTargetLabel(state.intermediateWaypointLabels.firstOrNull(), "STOP 1")
+    val destBadgeText = shortEtaTargetLabel(state.destinationLabel, "DEST")
+    val primaryBadgeText = if (effectiveShowWaypoint) wpBadgeText else destBadgeText
+    val primaryBadgeColor = if (effectiveShowWaypoint) Color(0xFFF59E0B) else Color(0xFF0EA5E9)
+
+    val secondaryLine = if (hasWaypoint) {
+        if (effectiveShowWaypoint) {
+            "$destBadgeText ${formatEtaClock(destDurationSec)} • ${formatDistance(destDistM)}"
+        } else {
+            "$wpBadgeText ${formatEtaClock(wpDurationSec)} • ${formatDistance(wpDistM)}"
+        }
+    } else {
+        null
+    }
 
     Surface(
         shape = RoundedCornerShape(22.dp),
         color = VeyoHudGlassBg,
-        border = BorderStroke(1.2.dp, VeyoHudGlassBorder),
+        border = BorderStroke(
+            1.2.dp,
+            if (effectiveShowWaypoint) Color(0xFFF59E0B).copy(alpha = 0.65f) else VeyoHudGlassBorder,
+        ),
         shadowElevation = 10.dp,
         modifier = Modifier
             .clip(RoundedCornerShape(22.dp))
-            .clickable(onClick = onOpenOverview),
+            .clickable {
+                if (hasWaypoint) {
+                    showWaypointEta = !showWaypointEta
+                } else {
+                    onOpenOverview()
+                }
+            },
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(11.dp),
+        Column(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            Surface(
-                shape = RoundedCornerShape(8.dp),
-                color = Color(0xFF1E293B).copy(alpha = 0.88f),
-                border = BorderStroke(0.8.dp, VeyoHudGlassBorder),
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = primaryBadgeColor.copy(alpha = 0.24f),
+                    border = BorderStroke(1.dp, primaryBadgeColor.copy(alpha = 0.85f)),
+                ) {
+                    Text(
+                        text = primaryBadgeText.uppercase(Locale.US),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = primaryBadgeColor,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                    )
+                }
                 Text(
-                    text = "ETA",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = Color(0xFFCBD5E1),
+                    text = primaryEtaText,
+                    fontSize = 23.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = Color.White,
                     maxLines = 1,
-                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+                Text(
+                    text = formatDuration(primaryDurationSec),
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = if (effectiveShowWaypoint) Color(0xFFFBBF24) else Color(0xFF34D399),
+                    maxLines = 1,
+                )
+                Text(
+                    text = formatDistance(primaryDistM),
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                    maxLines = 1,
                 )
             }
-            Text(
-                text = etaText,
-                fontSize = 23.sp,
-                fontWeight = FontWeight.ExtraBold,
-                color = Color.White,
-                maxLines = 1,
-            )
-            Text(
-                text = formatDuration(remainingDurationSec),
-                fontSize = 22.sp,
-                fontWeight = FontWeight.ExtraBold,
-                color = Color(0xFF34D399),
-                maxLines = 1,
-            )
-            Text(
-                text = formatDistance(state.remainingDistanceMeters),
-                fontSize = 20.sp,
-                fontWeight = FontWeight.Bold,
-                color = Color.White,
-                maxLines = 1,
-            )
+            if (secondaryLine != null) {
+                Text(
+                    text = "⇄ $secondaryLine",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color(0xFFCBD5E1),
+                    maxLines = 1,
+                )
+            }
         }
     }
 }
@@ -1828,19 +1891,35 @@ private fun OfflineNoPackCard(
 private fun StatusBannerPill(banner: String?, onDismiss: () -> Unit) {
     if (banner == null) return
     Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.94f),
-        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
-        shadowElevation = 3.dp,
-        modifier = Modifier.clickable(onClick = onDismiss),
+        shape = RoundedCornerShape(18.dp),
+        color = VeyoHudGlassBg,
+        contentColor = Color.White,
+        border = BorderStroke(1.dp, VeyoHudGlassBorder),
+        shadowElevation = 6.dp,
+        modifier = Modifier
+            .clip(RoundedCornerShape(18.dp))
+            .clickable(onClick = onDismiss),
     ) {
-        Text(
-            text = banner,
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSecondaryContainer,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(start = 12.dp, end = 8.dp, top = 7.dp, bottom = 7.dp),
+        ) {
+            Text(
+                text = banner,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = Color.White,
+                maxLines = 2,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            Icon(
+                imageVector = Icons.Default.Close,
+                contentDescription = "Dismiss message",
+                tint = Color(0xFF94A3B8),
+                modifier = Modifier.size(16.dp),
+            )
+        }
     }
 }
 
@@ -2407,24 +2486,81 @@ private fun DemoDriveBar(
                         }
                     }
 
+                    val wpRouteDistPortrait = state.nextWaypointRouteDistanceMeters
+                    val hasWaypointPortrait = state.intermediateWaypoints.isNotEmpty() &&
+                        wpRouteDistPortrait != null &&
+                        wpRouteDistPortrait > state.demoProgressMeters
+                    var showWaypointEtaPortrait by rememberSaveable(activeRoute.id) { mutableStateOf(true) }
+                    val showWpPortrait = hasWaypointPortrait && showWaypointEtaPortrait
+                    val shownDistM = if (showWpPortrait) {
+                        (wpRouteDistPortrait!! - state.demoProgressMeters).coerceAtLeast(0.0)
+                    } else {
+                        state.remainingDistanceMeters
+                    }
+                    val shownDurSec = if (showWpPortrait && activeRoute.totalDistanceMeters > 1.0) {
+                        val ratio = (shownDistM / activeRoute.totalDistanceMeters).coerceIn(0.0, 1.0)
+                        (activeRoute.estimatedDurationSeconds * ratio).toLong().coerceAtLeast(60L)
+                    } else {
+                        remainingDurationSec
+                    }
+                    val portraitBadgeText = if (showWpPortrait) {
+                        shortEtaTargetLabel(state.intermediateWaypointLabels.firstOrNull(), "STOP 1")
+                    } else {
+                        shortEtaTargetLabel(state.destinationLabel, "DEST")
+                    }
+                    val portraitBadgeColor = if (showWpPortrait) Color(0xFFF59E0B) else Color(0xFF0EA5E9)
+
                     Column(
                         horizontalAlignment = Alignment.End,
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
-                            .clickable(onClick = onCenterRoute)
+                            .clickable {
+                                if (hasWaypointPortrait) {
+                                    showWaypointEtaPortrait = !showWaypointEtaPortrait
+                                } else {
+                                    onCenterRoute()
+                                }
+                            }
                             .padding(horizontal = 4.dp, vertical = 2.dp),
                     ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = portraitBadgeColor.copy(alpha = 0.22f),
+                                border = BorderStroke(0.8.dp, portraitBadgeColor.copy(alpha = 0.8f)),
+                            ) {
+                                Text(
+                                    text = portraitBadgeText.uppercase(Locale.US),
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = portraitBadgeColor,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                )
+                            }
+                            Text(
+                                text = formatDuration(shownDurSec),
+                                fontSize = 20.sp,
+                                lineHeight = 22.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = when {
+                                    showWpPortrait -> Color(0xFFFBBF24)
+                                    state.isLiveDrivingActive -> Color(0xFF10B981)
+                                    else -> MaterialTheme.colorScheme.onSurface
+                                },
+                                maxLines = 1,
+                            )
+                        }
                         Text(
-                            text = formatDuration(remainingDurationSec),
-                            fontSize = 20.sp,
-                            lineHeight = 22.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            color = if (state.isLiveDrivingActive) Color(0xFF10B981) else MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                        )
-                        Text(
-                            text = formatDistance(state.remainingDistanceMeters),
-                            fontSize = 15.sp,
+                            text = if (hasWaypointPortrait) {
+                                "⇄ ${formatEtaClock(shownDurSec)} • ${formatDistance(shownDistM)}"
+                            } else {
+                                formatDistance(shownDistM)
+                            },
+                            fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -2616,7 +2752,7 @@ private fun TurnGuidanceBanner(
             )
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = formatDistance(instruction.distanceToManeuverMeters),
+                    text = RouteBarPresentationPolicy.formatTurnDistance(instruction.distanceToManeuverMeters),
                     fontSize = 32.sp,
                     lineHeight = 34.sp,
                     fontWeight = FontWeight.ExtraBold,
@@ -5180,10 +5316,10 @@ private fun CorridorRailOverlay(
                 .padding(vertical = 8.dp),
         ) {
             val topCapHeightDp = 26f
-            val bottomCapHeightDp = if (wideMode) 46f else 42f
+            val bottomCapHeightDp = 0f
             val trackAreaHeightDp = (maxHeight.value - topCapHeightDp - bottomCapHeightDp).coerceAtLeast(60f)
             val topPad = if (wideMode) 22f else 18f
-            val bottomPad = if (wideMode) 22f else 18f
+            val bottomPad = if (wideMode) 24f else 22f
             val visibleSpanDp = (trackAreaHeightDp - topPad - bottomPad).coerceAtLeast(48f)
             val rawTotalDp = track.totalTrackDp.toFloat().coerceAtLeast(1f)
             val remainingRawDp = (rawTotalDp - vehicleTrackDp).coerceAtLeast(1f)
@@ -5531,7 +5667,7 @@ private fun CorridorRailOverlay(
                         }
                     }
 
-                    // Soft top & bottom edge fades so icons glide gently in/out instead of clipping sharply
+                    // Soft top edge fade so icons glide gently in/out; keep bottom car & spine crisp
                     Box(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
@@ -5543,48 +5679,32 @@ private fun CorridorRailOverlay(
                                 ),
                             ),
                     )
+
+                    // Car arrow riding directly ON the vertical route spine + quantized next-event distance beside it
+                    val scrolledAheadMeters = (
+                        track.trackDpToDistanceMeters((viewBottomTrackDp / stretchScale).toDouble()) -
+                            currentRouteDistanceMeters
+                        ).coerceAtLeast(0.0)
+                    val arrowSize = if (wideMode) 22.dp else 18.dp
+                    val carCenterY = bottomAnchorY.dp
                     Box(
                         modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .fillMaxWidth()
-                            .height(14.dp)
-                            .background(
-                                Brush.verticalGradient(
-                                    colors = listOf(Color.Transparent, bgColor.copy(alpha = 0.92f)),
-                                ),
-                            ),
-                    )
-                }
-
-                // Bottom TomTom arrow directly under spine + quantized distance readout beside it
-                val scrolledAheadMeters = (
-                    track.trackDpToDistanceMeters((viewBottomTrackDp / stretchScale).toDouble()) -
-                        currentRouteDistanceMeters
-                    ).coerceAtLeast(0.0)
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .height(bottomCapHeightDp.dp)
-                        .fillMaxWidth()
-                        .clickable(enabled = isScrolled) {
-                            coroutineScope.launch {
-                                scrollOffsetDp.animateTo(
-                                    targetValue = 0f,
-                                    animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                                )
-                            }
-                        },
-                ) {
-                    Box(
-                        modifier = Modifier.width(spineX * 2f),
-                        contentAlignment = Alignment.Center,
+                            .align(Alignment.TopStart)
+                            .offset(x = spineX - arrowSize / 2f, y = carCenterY - arrowSize / 2f)
+                            .size(arrowSize)
+                            .clickable(enabled = isScrolled) {
+                                coroutineScope.launch {
+                                    scrollOffsetDp.animateTo(
+                                        targetValue = 0f,
+                                        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                                    )
+                                }
+                            },
                     ) {
-                        Canvas(
-                            modifier = Modifier.size(if (wideMode) 22.dp else 18.dp),
-                        ) {
+                        Canvas(modifier = Modifier.fillMaxSize()) {
                             val w = size.width
                             val h = size.height
-                            val arrowPath = androidx.compose.ui.graphics.Path().apply {
+                            val arrowPath = Path().apply {
                                 moveTo(w / 2f, h * 0.08f)
                                 lineTo(w * 0.88f, h * 0.88f)
                                 lineTo(w / 2f, h * 0.68f)
@@ -5598,25 +5718,42 @@ private fun CorridorRailOverlay(
                             drawPath(
                                 path = arrowPath,
                                 color = Color(0xFFE0F2FE),
-                                style = androidx.compose.ui.graphics.drawscope.Stroke(
+                                style = Stroke(
                                     width = 1.6.dp.toPx(),
-                                    join = androidx.compose.ui.graphics.StrokeJoin.Round,
+                                    join = StrokeJoin.Round,
                                 ),
                             )
                         }
                     }
-                    Text(
-                        text = if (isScrolled) {
-                            "+${RouteBarPresentationPolicy.formatDistance(scrolledAheadMeters)}"
-                        } else {
-                            nearestUpcomingMeters?.let { RouteBarPresentationPolicy.formatDistance(it) } ?: "—"
-                        },
-                        fontSize = if (wideMode) 14.5.sp else 12.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        softWrap = false,
-                        color = if (isScrolled) VeyoHudCyanGlow else Color.White,
-                    )
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = bgColor.copy(alpha = 0.88f),
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .offset(x = spineX + arrowSize / 2f + 4.dp, y = carCenterY - 10.dp)
+                            .clickable(enabled = isScrolled) {
+                                coroutineScope.launch {
+                                    scrollOffsetDp.animateTo(
+                                        targetValue = 0f,
+                                        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                                    )
+                                }
+                            },
+                    ) {
+                        Text(
+                            text = if (isScrolled) {
+                                "+${RouteBarPresentationPolicy.formatDistance(scrolledAheadMeters)}"
+                            } else {
+                                nearestUpcomingMeters?.let { RouteBarPresentationPolicy.formatDistance(it) } ?: "—"
+                            },
+                            fontSize = if (wideMode) 14.sp else 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false,
+                            color = if (isScrolled) VeyoHudCyanGlow else Color.White,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+                        )
+                    }
                 }
             }
         }
@@ -5643,6 +5780,7 @@ private enum class Set3NeonGlyph {
     RAIN_FLOOD,
     FOG,
     WIND,
+    WAYPOINT,
 }
 
 @Composable
@@ -5658,6 +5796,30 @@ private fun Set3NeonGlyphCanvas(
         val st = Stroke(width = 2.0.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
         val thin = Stroke(width = 1.5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
         when (glyph) {
+            Set3NeonGlyph.WAYPOINT -> {
+                // Crisp amber Set 3 neon waypoint flag + pole
+                val poleX = cx - 10f * u
+                drawLine(
+                    color = accentColor,
+                    start = Offset(poleX, cy + 20f * u),
+                    end = Offset(poleX, cy - 18f * u),
+                    strokeWidth = 3.2f * u,
+                    cap = StrokeCap.Round,
+                )
+                val flagPath = Path().apply {
+                    moveTo(poleX, cy - 17f * u)
+                    lineTo(cx + 18f * u, cy - 6f * u)
+                    lineTo(poleX, cy + 5f * u)
+                    close()
+                }
+                drawPath(flagPath, accentColor.copy(alpha = 0.28f))
+                drawPath(flagPath, accentColor, style = st)
+                drawCircle(
+                    color = accentColor,
+                    radius = 3.5f * u,
+                    center = Offset(poleX, cy + 20f * u),
+                )
+            }
             Set3NeonGlyph.PARKING -> {
                 val xL = cx - 18f * u
                 val yT = cy - 23f * u
@@ -6179,6 +6341,7 @@ private fun corridorAccentColor(type: CorridorItemType): Color = when (type) {
     CorridorItemType.CLOSED_LANE -> Color(0xFFF87171)
     CorridorItemType.DIVERSION -> Color(0xFF34D399)
     CorridorItemType.BORDER -> Color(0xFF7DD3FC)
+    CorridorItemType.WAYPOINT -> Color(0xFFF59E0B)
 }
 
 @Composable
@@ -6190,6 +6353,71 @@ private fun TomTomCorridorBadge(
 ) {
     val fromCode = item.fromCountryCode
     val toCode = item.toCountryCode
+    if (item.type == CorridorItemType.WAYPOINT) {
+        val stopNumber = item.details?.filter { it.isDigit() }?.takeIf { it.isNotBlank() } ?: "1"
+        val badgeSize = if (large) 42.dp else 36.dp
+        val amber = Color(0xFFF59E0B)
+        val borderColor = if (isSelected) Color(0xFF38BDF8) else amber
+        Surface(
+            shape = CircleShape,
+            color = Color(0xFF15243A).copy(alpha = 0.82f),
+            border = BorderStroke(if (isSelected) 2.4.dp else 1.8.dp, borderColor),
+            shadowElevation = 4.dp,
+            modifier = modifier
+                .size(badgeSize)
+                .drawBehind {
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(amber.copy(alpha = 0.36f), Color.Transparent),
+                            radius = size.minDimension * 0.66f,
+                        ),
+                        radius = size.minDimension * 0.66f,
+                    )
+                },
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(amber.copy(alpha = 0.16f)),
+            ) {
+                Canvas(modifier = Modifier.size(if (large) 30.dp else 25.dp)) {
+                    val cx = size.width / 2f
+                    val headCy = size.height * 0.40f
+                    val r = size.minDimension * 0.30f
+                    val tipY = size.height * 0.90f
+                    val pinPath = Path().apply {
+                        moveTo(cx, tipY)
+                        cubicTo(cx - r * 0.46f, headCy + r * 1.15f, cx - r, headCy + r * 0.52f, cx - r, headCy)
+                        arcTo(
+                            rect = androidx.compose.ui.geometry.Rect(
+                                left = cx - r,
+                                top = headCy - r,
+                                right = cx + r,
+                                bottom = headCy + r,
+                            ),
+                            startAngleDegrees = 180f,
+                            sweepAngleDegrees = 180f,
+                            forceMoveTo = false,
+                        )
+                        cubicTo(cx + r, headCy + r * 0.52f, cx + r * 0.46f, headCy + r * 1.15f, cx, tipY)
+                        close()
+                    }
+                    drawPath(pinPath, amber.copy(alpha = 0.30f))
+                    drawPath(pinPath, amber, style = Stroke(width = 1.9.dp.toPx(), join = StrokeJoin.Round))
+                }
+                Text(
+                    text = stopNumber,
+                    fontSize = if (large) 13.sp else 11.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = Color(0xFFFEF3C7),
+                    maxLines = 1,
+                    modifier = Modifier.offset(y = if (large) (-3).dp else (-2.5).dp),
+                )
+            }
+        }
+        return
+    }
     if (item.type == CorridorItemType.BORDER && fromCode != null && toCode != null) {
         val placement = BorderCrossingOrientation.forRouteBar(fromCode, toCode)
         val capsuleWidth = if (large) 42.dp else 36.dp
@@ -6269,6 +6497,7 @@ private fun TomTomCorridorBadge(
             CorridorItemType.CLOSED_LANE -> Set3NeonGlyph.ROAD_CLOSED to Color(0xFFF87171)
             CorridorItemType.DIVERSION -> null to Color(0xFF34D399)
             CorridorItemType.BORDER -> null to Color(0xFF7DD3FC)
+            CorridorItemType.WAYPOINT -> Set3NeonGlyph.WAYPOINT to Color(0xFFF59E0B)
         }
     }
 

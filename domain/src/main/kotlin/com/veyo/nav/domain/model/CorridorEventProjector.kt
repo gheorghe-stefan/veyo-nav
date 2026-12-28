@@ -71,6 +71,7 @@ class CorridorEventProjector(
         landmarks: Iterable<CorridorLandmark>,
         trafficIncidents: Iterable<TrafficIncident> = emptyList(),
         proximityPreset: CorridorProximityPreset = CorridorProximityPreset.NORMAL,
+        waypoints: List<Pair<GeoPoint, String>> = emptyList(),
     ): List<CorridorTimelineItem> {
         if (route.geometry.size < 2) return emptyList()
         val projected = mutableListOf<CorridorTimelineItem>()
@@ -111,12 +112,9 @@ class CorridorEventProjector(
             }
         }
 
-        // 3. Project active traffic incidents / lane closures
+        // 3. Project active traffic incidents / lane closures strictly on the active route
         for (incident in trafficIncidents) {
-            val dist = incident.routeDistanceMeters ?: run {
-                val proj = RouteGeometry.projectOntoRoute(route, incident.location)
-                if (proj.crossTrackMeters <= (maxLateralDistanceMeters ?: 800.0)) proj.alongTrackMeters else null
-            }
+            val dist = OnRouteTrafficMatcher.matchAlongTrackMeters(route, incident)
             if (dist != null) {
                 val hazardKind = incident.resolvedHazardKind
                 val itemType = if (
@@ -138,6 +136,20 @@ class CorridorEventProjector(
                     hazardKind = hazardKind,
                 )
             }
+        }
+
+        // 4. Project intermediate waypoints (stops) onto the Route Bar
+        for ((idx, wpEntry) in waypoints.withIndex()) {
+            val (wpPoint, wpLabel) = wpEntry
+            val proj = RouteGeometry.projectOntoRoute(route, wpPoint)
+            projected += CorridorTimelineItem(
+                id = "waypoint-$idx-${wpPoint.latitude}-${wpPoint.longitude}",
+                type = CorridorItemType.WAYPOINT,
+                routeDistanceMeters = proj.alongTrackMeters,
+                label = wpLabel.ifBlank { "Waypoint ${idx + 1}" },
+                details = "Stop ${idx + 1}",
+                location = wpPoint,
+            )
         }
 
         return projected.sortedWith(

@@ -198,6 +198,19 @@ class RouteBarPresentationPolicyTest {
         assertFalse(scrolledPast.isVisible)
     }
 
+    @Test
+    fun formatsTurnDistanceWithRoundedSteps() {
+        assertEquals("18.7 km", RouteBarPresentationPolicy.formatTurnDistance(18_740.0))
+        assertEquals("1.0 km", RouteBarPresentationPolicy.formatTurnDistance(1_000.0))
+        assertEquals("1.0 km", RouteBarPresentationPolicy.formatTurnDistance(950.0))
+        assertEquals("900 m", RouteBarPresentationPolicy.formatTurnDistance(949.0))
+        assertEquals("500 m", RouteBarPresentationPolicy.formatTurnDistance(540.0))
+        assertEquals("100 m", RouteBarPresentationPolicy.formatTurnDistance(120.0))
+        assertEquals("50 m", RouteBarPresentationPolicy.formatTurnDistance(74.0))
+        assertEquals("50 m", RouteBarPresentationPolicy.formatTurnDistance(15.0))
+        assertEquals("0 m", RouteBarPresentationPolicy.formatTurnDistance(0.0))
+    }
+
     private fun parseMeters(label: String): Double = when {
         label.endsWith("km") -> label.removeSuffix("km").toDouble() * 1_000.0
         label.endsWith("m") -> label.removeSuffix("m").toDouble()

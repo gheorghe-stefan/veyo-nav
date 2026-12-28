@@ -144,6 +144,107 @@ object RouteGeometry {
         )
     }
 
+    fun forwardProjectMeters(
+        origin: GeoPoint,
+        bearingDegrees: Double,
+        distanceMeters: Double,
+    ): GeoPoint {
+        val rad = Math.toRadians(bearingDegrees)
+        return offsetPointMeters(
+            origin = origin,
+            northMeters = cos(rad) * distanceMeters,
+            eastMeters = sin(rad) * distanceMeters,
+        )
+    }
+
+    /**
+     * Windowed + heading-weighted map matching around [hintAlongTrackMeters].
+     * Prevents snap-jumps on self-intersecting cloverleafs, service loops (e.g. Heidiland),
+     * and tight Alpine hairpins where opposite-direction legs run close together.
+     * Falls back to global [projectOntoRoute] if no local candidate sits within 60 m.
+     */
+    fun projectOntoRouteWindowed(
+        route: Route,
+        point: GeoPoint,
+        hintAlongTrackMeters: Double,
+        vehicleBearingDegrees: Double? = null,
+        searchBackwardMeters: Double = 40.0,
+        searchForwardMeters: Double = 220.0,
+        maxHeadingPenaltyMeters: Double = 35.0,
+    ): RouteProjection {
+        val geometry = route.geometry
+        require(geometry.isNotEmpty()) { "Route geometry must not be empty" }
+        if (geometry.size == 1) {
+            return projectOntoRoute(route, point)
+        }
+
+        val index = indexFor(geometry)
+        val pLat = point.latitude
+        val pLon = point.longitude
+        val cosRefLat = cos(Math.toRadians(pLat)).coerceAtLeast(1e-6)
+        val lonScale = METERS_PER_DEGREE_LAT * cosRefLat
+        val winStart = (hintAlongTrackMeters - searchBackwardMeters).coerceAtLeast(0.0)
+        val winEnd = (hintAlongTrackMeters + searchForwardMeters).coerceAtLeast(winStart)
+
+        var bestSegIdx = -1
+        var bestT = 0.0
+        var bestScore = Double.POSITIVE_INFINITY
+        var bestCrossTrack = Double.POSITIVE_INFINITY
+
+        for (i in 0 until index.segCount) {
+            val segStartDist = index.cumDistMeters[i]
+            val segEndDist = index.cumDistMeters[i + 1]
+            if (segEndDist < winStart || segStartDist > winEnd) continue
+
+            val ax = (index.lons[i] - pLon) * lonScale
+            val ay = (index.lats[i] - pLat) * METERS_PER_DEGREE_LAT
+            val bx = (index.lons[i + 1] - pLon) * lonScale
+            val by = (index.lats[i + 1] - pLat) * METERS_PER_DEGREE_LAT
+
+            val dx = bx - ax
+            val dy = by - ay
+            val lenSq = dx * dx + dy * dy
+            val t = if (lenSq <= 1e-9) 0.0 else (-(ax * dx + ay * dy) / lenSq).coerceIn(0.0, 1.0)
+            val px = ax + dx * t
+            val py = ay + dy * t
+            val crossTrack = sqrt(px * px + py * py)
+
+            val headingPenalty = if (vehicleBearingDegrees != null) {
+                val segBearing = bearingDegrees(geometry[i], geometry[i + 1])
+                val diffDeg = kotlin.math.abs(((segBearing - vehicleBearingDegrees + 540.0) % 360.0) - 180.0)
+                (diffDeg / 180.0) * maxHeadingPenaltyMeters + if (diffDeg > 90.0) 25.0 else 0.0
+            } else {
+                0.0
+            }
+
+            val score = crossTrack + headingPenalty
+            if (score < bestScore) {
+                bestScore = score
+                bestSegIdx = i
+                bestT = t
+                bestCrossTrack = crossTrack
+            }
+        }
+
+        if (bestSegIdx >= 0 && bestCrossTrack <= 60.0) {
+            val a = geometry[bestSegIdx]
+            val b = geometry[bestSegIdx + 1]
+            val segLen = index.cumDistMeters[bestSegIdx + 1] - index.cumDistMeters[bestSegIdx]
+            val snapped = GeoPoint(
+                latitude = a.latitude + (b.latitude - a.latitude) * bestT,
+                longitude = a.longitude + (b.longitude - a.longitude) * bestT,
+            )
+            return RouteProjection(
+                snappedLocation = snapped,
+                alongTrackMeters = index.cumDistMeters[bestSegIdx] + segLen * bestT,
+                crossTrackMeters = distanceMeters(point, snapped),
+                segmentBearingDegrees = bearingDegrees(a, b),
+            )
+        }
+
+        return projectOntoRoute(route, point)
+    }
+
     fun projectOntoRoute(route: Route, point: GeoPoint): RouteProjection {
         val geometry = route.geometry
         require(geometry.isNotEmpty()) { "Route geometry must not be empty" }
