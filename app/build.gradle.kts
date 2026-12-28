@@ -115,6 +115,8 @@ dependencies {
     implementation(libs.androidx.graphics.path)
     implementation(libs.maplibre.android.sdk)
     implementation(libs.valhalla.mobile)
+    implementation(libs.androidx.car.app)
+    implementation(libs.androidx.car.app.projected)
 
     testImplementation(libs.junit.jupiter.api)
     testRuntimeOnly(libs.junit.jupiter.engine)

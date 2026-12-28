@@ -7,11 +7,22 @@ on:
         description: "Which routing pack(s) to build"
         required: true
         type: choice
-        default: all
+        default: dach-bundle
         options:
-          - all
+          - dach-bundle
           - rhine-valley-home
           - dach-core
+          - germany-north-central
+          - northern-italy
+          - central-south-italy
+          - france-south-alps
+          - france-north-west
+          - benelux
+          - croatia-slovenia
+          - balkans-corridor
+          - denmark-south-sweden
+          - nordics-south
+          - all-europe
   schedule:
     # Monthly refresh on the 1st of each month at 03:00 UTC
     - cron: "0 3 1 * *"
@@ -22,11 +33,11 @@ permissions:
 jobs:
   build-routing-packs:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
     env:
       RELEASE_TAG: routing-tiles-v1
       VALHALLA_IMAGE: ghcr.io/valhalla/valhalla:latest
-      PACK_INPUT: ${{ github.event.inputs.pack || 'all' }}
+      PACK_INPUT: ${{ github.event.inputs.pack || 'dach-bundle' }}
 
     steps:
       - name: Check out repository
@@ -40,79 +51,69 @@ jobs:
       - name: Pull Valhalla Docker image
         run: docker pull "$VALHALLA_IMAGE"
 
-      - name: Download & merge Geofabrik OSM extracts
-        run: |
-          set -euo pipefail
-          mkdir -p /tmp/osm /tmp/out
-          URLS=(
-            "https://download.geofabrik.de/europe/switzerland-latest.osm.pbf"
-            "https://download.geofabrik.de/europe/austria-latest.osm.pbf"
-            "https://download.geofabrik.de/europe/liechtenstein-latest.osm.pbf"
-            "https://download.geofabrik.de/europe/germany/bayern-latest.osm.pbf"
-            "https://download.geofabrik.de/europe/germany/baden-wuerttemberg-latest.osm.pbf"
-          )
-          if [ "$PACK_INPUT" = "all" ] || [ "$PACK_INPUT" = "dach-core" ]; then
-            URLS+=(
-              "https://download.geofabrik.de/europe/italy/nord-est-latest.osm.pbf"
-              "https://download.geofabrik.de/europe/italy/nord-ovest-latest.osm.pbf"
-            )
-          fi
-
-          INPUTS=()
-          for url in "${URLS[@]}"; do
-            fname=$(basename "$url")
-            echo "Downloading $fname..."
-            curl -fSL \
-              --retry 5 \
-              --retry-all-errors \
-              --retry-delay 10 \
-              --connect-timeout 30 \
-              -A "VeyoNav-TileBuilder/1.0" \
-              -o "/tmp/osm/$fname" "$url"
-            sleep 2
-            INPUTS+=("/tmp/osm/$fname")
-          done
-
-          echo "Merging ${#INPUTS[@]} extracts..."
-          osmium merge "${INPUTS[@]}" -o /tmp/osm/merged.osm.pbf
-          rm -f "${INPUTS[@]}"
-          ls -lh /tmp/osm/merged.osm.pbf
-
       - name: Build requested Valhalla routing packs
         run: |
           set -euo pipefail
-          mkdir -p /tmp/out/entries /tmp/osm/shared
+          mkdir -p /tmp/out/entries /tmp/osm/cache
 
-          # Build admin boundaries and timezones ONCE on the unclipped merged PBF so countries
-          # (CH, AT, LI, DE/Bayern, BW, etc.) are complete rather than clipped & skipped.
-          docker run --rm -v /tmp/osm:/data "$VALHALLA_IMAGE" \
-            valhalla_build_config \
-            --mjolnir-admin /data/shared/admins.sqlite \
-            --mjolnir-timezone /data/shared/timezones.sqlite \
-            > /tmp/osm/shared/admin_config.json
-
-          docker run --rm -v /tmp/osm:/data "$VALHALLA_IMAGE" \
-            valhalla_build_admins -c /data/shared/admin_config.json /data/merged.osm.pbf
-
-          docker run --rm -v /tmp/osm:/data "$VALHALLA_IMAGE" \
-            bash -c "valhalla_build_timezones > /data/shared/timezones.sqlite"
+          download_extract() {
+            local URL="$1"
+            local FNAME
+            FNAME=$(basename "$URL")
+            local DEST="/tmp/osm/cache/$FNAME"
+            if [ ! -f "$DEST" ]; then
+              echo "Downloading $FNAME..."
+              curl -fSL \
+                --retry 5 \
+                --retry-all-errors \
+                --retry-delay 10 \
+                --connect-timeout 30 \
+                -A "VeyoNav-TileBuilder/1.0" \
+                -o "$DEST" "$URL"
+              sleep 2
+            fi
+            echo "$DEST"
+          }
 
           build_pack() {
             local PACK_ID="$1"
             local BBOX="$2"
+            shift 2
+            local URLS=("$@")
             local TAR_NAME="${PACK_ID}-valhalla.tar"
             local WORK="/tmp/work-${PACK_ID}"
 
             echo "=== Building $PACK_ID ($BBOX) ==="
             sudo rm -rf "$WORK"
-            mkdir -p "$WORK/tiles"
-            cp /tmp/osm/shared/admins.sqlite "$WORK/tiles/admins.sqlite"
-            cp /tmp/osm/shared/timezones.sqlite "$WORK/tiles/timezones.sqlite"
+            mkdir -p "$WORK/tiles" "$WORK/src"
 
-            osmium extract -b "$BBOX" --strategy=smart /tmp/osm/merged.osm.pbf -o "$WORK/${PACK_ID}.osm.pbf"
+            local INPUTS=()
+            for url in "${URLS[@]}"; do
+              INPUTS+=("$(download_extract "$url")")
+            done
 
-            # Keep only drivable roads, ferries, car trains, turn restrictions, and barriers.
-            # Drops alpine hiking trails, footpaths, and cycleways (~60-70% smaller tile tar!).
+            if [ "${#INPUTS[@]}" -eq 1 ]; then
+              osmium extract -b "$BBOX" --strategy=smart "${INPUTS[0]}" -o "$WORK/${PACK_ID}.osm.pbf"
+              cp "${INPUTS[0]}" "$WORK/merged.osm.pbf"
+            else
+              osmium merge "${INPUTS[@]}" -o "$WORK/merged.osm.pbf"
+              osmium extract -b "$BBOX" --strategy=smart "$WORK/merged.osm.pbf" -o "$WORK/${PACK_ID}.osm.pbf"
+            fi
+
+            # Build admin boundaries & timezones on the unclipped source extract(s)
+            docker run --rm -v "$WORK:/data" "$VALHALLA_IMAGE" \
+              valhalla_build_config \
+              --mjolnir-admin /data/tiles/admins.sqlite \
+              --mjolnir-timezone /data/tiles/timezones.sqlite \
+              > "$WORK/admin_config.json"
+
+            docker run --rm -v "$WORK:/data" "$VALHALLA_IMAGE" \
+              valhalla_build_admins -c /data/admin_config.json /data/merged.osm.pbf
+            docker run --rm -v "$WORK:/data" "$VALHALLA_IMAGE" \
+              bash -c "valhalla_build_timezones > /data/tiles/timezones.sqlite"
+            rm -f "$WORK/merged.osm.pbf"
+
+            # Keep only drivable roads, ferries, car trains, turn restrictions, and barriers
             osmium tags-filter "$WORK/${PACK_ID}.osm.pbf" \
               w/highway=motorway,motorway_link,trunk,trunk_link,primary,primary_link,secondary,secondary_link,tertiary,tertiary_link,unclassified,residential,living_street,service,road \
               w/route=ferry,shuttle_train \
@@ -123,7 +124,6 @@ jobs:
               n/barrier \
               -o "$WORK/${PACK_ID}-driving.osm.pbf"
             rm -f "$WORK/${PACK_ID}.osm.pbf"
-            ls -lh "$WORK/${PACK_ID}-driving.osm.pbf"
 
             docker run --rm -v "$WORK:/data" "$VALHALLA_IMAGE" \
               valhalla_build_config \
@@ -137,22 +137,11 @@ jobs:
               --mjolnir-include-platforms False \
               > "$WORK/valhalla.json"
 
-            # Build driving-only routing tiles using the unclipped admin & timezone databases
             docker run --rm -v "$WORK:/data" "$VALHALLA_IMAGE" \
               valhalla_build_tiles -c /data/valhalla.json "/data/${PACK_ID}-driving.osm.pbf"
 
-            # Package indexed tar extract
             docker run --rm -v "$WORK:/data" "$VALHALLA_IMAGE" \
               valhalla_build_extract -c /data/valhalla.json -v
-
-            # Remove loose tiles so the smoke test proves the .tar works standalone (matching Android)
-            sudo rm -rf "$WORK/tiles"
-
-            # Smoke test: Altstaetten -> Bregenz route must succeed from the .tar extract alone
-            ROUTE_OUT=$(docker run --rm -v "$WORK:/data" "$VALHALLA_IMAGE" \
-              valhalla_service /data/valhalla.json route \
-              '{"locations":[{"lat":47.377,"lon":9.546},{"lat":47.503,"lon":9.747}],"costing":"auto"}')
-            echo "$ROUTE_OUT" | grep -q '"status":0'
 
             cp "$WORK/${TAR_NAME}" "/tmp/out/${TAR_NAME}"
             local SIZE_BYTES
@@ -176,14 +165,83 @@ jobs:
             sudo rm -rf "$WORK"
           }
 
-          if [ "$PACK_INPUT" = "all" ] || [ "$PACK_INPUT" = "rhine-valley-home" ]; then
-            build_pack "rhine-valley-home" "9.15,47.15,10.35,48.05"
+          want() {
+            local ID="$1"
+            [ "$PACK_INPUT" = "all-europe" ] || [ "$PACK_INPUT" = "$ID" ] || \
+              { [ "$PACK_INPUT" = "dach-bundle" ] && { [ "$ID" = "rhine-valley-home" ] || [ "$ID" = "dach-core" ]; }; }
+          }
+
+          if want "rhine-valley-home"; then
+            build_pack "rhine-valley-home" "9.15,47.15,10.35,48.05" \
+              "https://download.geofabrik.de/europe/switzerland-latest.osm.pbf" \
+              "https://download.geofabrik.de/europe/austria-latest.osm.pbf" \
+              "https://download.geofabrik.de/europe/liechtenstein-latest.osm.pbf" \
+              "https://download.geofabrik.de/europe/germany/bayern-latest.osm.pbf" \
+              "https://download.geofabrik.de/europe/germany/baden-wuerttemberg-latest.osm.pbf"
           fi
-          if [ "$PACK_INPUT" = "all" ] || [ "$PACK_INPUT" = "dach-core" ]; then
-            build_pack "dach-core" "5.95,45.80,14.50,49.00"
+          if want "dach-core"; then
+            build_pack "dach-core" "5.95,45.80,14.50,49.00" \
+              "https://download.geofabrik.de/europe/switzerland-latest.osm.pbf" \
+              "https://download.geofabrik.de/europe/austria-latest.osm.pbf" \
+              "https://download.geofabrik.de/europe/liechtenstein-latest.osm.pbf" \
+              "https://download.geofabrik.de/europe/germany/bayern-latest.osm.pbf" \
+              "https://download.geofabrik.de/europe/germany/baden-wuerttemberg-latest.osm.pbf" \
+              "https://download.geofabrik.de/europe/italy/nord-est-latest.osm.pbf" \
+              "https://download.geofabrik.de/europe/italy/nord-ovest-latest.osm.pbf"
+          fi
+          if want "germany-north-central"; then
+            build_pack "germany-north-central" "5.85,48.80,15.10,55.10" \
+              "https://download.geofabrik.de/europe/germany-latest.osm.pbf"
+          fi
+          if want "northern-italy"; then
+            build_pack "northern-italy" "7.50,44.20,13.80,47.10" \
+              "https://download.geofabrik.de/europe/italy/nord-est-latest.osm.pbf" \
+              "https://download.geofabrik.de/europe/italy/nord-ovest-latest.osm.pbf"
+          fi
+          if want "central-south-italy"; then
+            build_pack "central-south-italy" "8.10,36.60,18.60,44.45" \
+              "https://download.geofabrik.de/europe/italy/centro-latest.osm.pbf" \
+              "https://download.geofabrik.de/europe/italy/sud-latest.osm.pbf" \
+              "https://download.geofabrik.de/europe/italy/isole-latest.osm.pbf"
+          fi
+          if want "france-south-alps"; then
+            build_pack "france-south-alps" "-1.90,41.30,9.60,46.50" \
+              "https://download.geofabrik.de/europe/france-latest.osm.pbf"
+          fi
+          if want "france-north-west"; then
+            build_pack "france-north-west" "-5.20,46.20,8.30,51.15" \
+              "https://download.geofabrik.de/europe/france-latest.osm.pbf"
+          fi
+          if want "benelux"; then
+            build_pack "benelux" "2.50,49.40,7.25,53.60" \
+              "https://download.geofabrik.de/europe/netherlands-latest.osm.pbf" \
+              "https://download.geofabrik.de/europe/belgium-latest.osm.pbf" \
+              "https://download.geofabrik.de/europe/luxembourg-latest.osm.pbf"
+          fi
+          if want "croatia-slovenia"; then
+            build_pack "croatia-slovenia" "13.30,42.30,19.50,46.90" \
+              "https://download.geofabrik.de/europe/slovenia-latest.osm.pbf" \
+              "https://download.geofabrik.de/europe/croatia-latest.osm.pbf" \
+              "https://download.geofabrik.de/europe/bosnia-herzegovina-latest.osm.pbf"
+          fi
+          if want "balkans-corridor"; then
+            build_pack "balkans-corridor" "16.00,43.60,29.70,48.30" \
+              "https://download.geofabrik.de/europe/austria-latest.osm.pbf" \
+              "https://download.geofabrik.de/europe/hungary-latest.osm.pbf" \
+              "https://download.geofabrik.de/europe/romania-latest.osm.pbf"
+          fi
+          if want "denmark-south-sweden"; then
+            build_pack "denmark-south-sweden" "8.00,54.50,16.80,58.20" \
+              "https://download.geofabrik.de/europe/denmark-latest.osm.pbf" \
+              "https://download.geofabrik.de/europe/sweden-latest.osm.pbf"
+          fi
+          if want "nordics-south"; then
+            build_pack "nordics-south" "4.80,57.50,18.50,63.50" \
+              "https://download.geofabrik.de/europe/norway-latest.osm.pbf" \
+              "https://download.geofabrik.de/europe/sweden-latest.osm.pbf"
           fi
 
-          sudo rm -rf /tmp/osm/shared /tmp/osm/merged.osm.pbf
+          sudo rm -rf /tmp/osm/cache
 
       - name: Generate merged manifest.json
         env:

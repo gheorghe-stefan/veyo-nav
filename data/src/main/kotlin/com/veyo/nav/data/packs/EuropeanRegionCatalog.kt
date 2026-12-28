@@ -64,6 +64,8 @@ object EuropeanRegionCatalog {
             minZoom = 4.0,
             maxZoom = 12.0,
             group = "DACH",
+            routingTarFileName = "germany-north-central-valhalla.tar",
+            routingEstimatedSizeMb = 520L,
         ),
 
         // ── Western Europe & British Isles ──
@@ -80,6 +82,8 @@ object EuropeanRegionCatalog {
             minZoom = 4.0,
             maxZoom = 12.0,
             group = "West",
+            routingTarFileName = "france-north-west-valhalla.tar",
+            routingEstimatedSizeMb = 480L,
         ),
         RegionPack(
             id = "france-south-alps",
@@ -94,6 +98,8 @@ object EuropeanRegionCatalog {
             minZoom = 4.0,
             maxZoom = 12.0,
             group = "West",
+            routingTarFileName = "france-south-alps-valhalla.tar",
+            routingEstimatedSizeMb = 420L,
         ),
         RegionPack(
             id = "benelux",
@@ -108,6 +114,8 @@ object EuropeanRegionCatalog {
             minZoom = 4.0,
             maxZoom = 12.0,
             group = "West",
+            routingTarFileName = "benelux-valhalla.tar",
+            routingEstimatedSizeMb = 210L,
         ),
         RegionPack(
             id = "uk-ireland",
@@ -168,6 +176,8 @@ object EuropeanRegionCatalog {
             minZoom = 4.0,
             maxZoom = 12.0,
             group = "Italy",
+            routingTarFileName = "northern-italy-valhalla.tar",
+            routingEstimatedSizeMb = 320L,
         ),
         RegionPack(
             id = "central-south-italy",
@@ -182,6 +192,8 @@ object EuropeanRegionCatalog {
             minZoom = 4.0,
             maxZoom = 11.0,
             group = "Italy",
+            routingTarFileName = "central-south-italy-valhalla.tar",
+            routingEstimatedSizeMb = 420L,
         ),
 
         // ── Adriatic, Balkans & Greece ──
@@ -198,6 +210,8 @@ object EuropeanRegionCatalog {
             minZoom = 4.0,
             maxZoom = 12.0,
             group = "Balkans & GR",
+            routingTarFileName = "croatia-slovenia-valhalla.tar",
+            routingEstimatedSizeMb = 190L,
         ),
         RegionPack(
             id = "balkans-corridor",
@@ -212,6 +226,8 @@ object EuropeanRegionCatalog {
             minZoom = 4.0,
             maxZoom = 11.0,
             group = "Balkans & GR",
+            routingTarFileName = "balkans-corridor-valhalla.tar",
+            routingEstimatedSizeMb = 280L,
         ),
         RegionPack(
             id = "western-balkans-bulgaria",
@@ -286,6 +302,8 @@ object EuropeanRegionCatalog {
             minZoom = 4.0,
             maxZoom = 12.0,
             group = "Scandinavia",
+            routingTarFileName = "denmark-south-sweden-valhalla.tar",
+            routingEstimatedSizeMb = 190L,
         ),
         RegionPack(
             id = "nordics-south",
@@ -300,6 +318,8 @@ object EuropeanRegionCatalog {
             minZoom = 4.0,
             maxZoom = 11.0,
             group = "Scandinavia",
+            routingTarFileName = "nordics-south-valhalla.tar",
+            routingEstimatedSizeMb = 260L,
         ),
         RegionPack(
             id = "nordics-north-finland",

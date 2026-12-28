@@ -6,7 +6,9 @@ import com.veyo.nav.data.network.NetworkTrafficCategory
 import com.veyo.nav.data.network.NetworkTrafficTracker
 import com.veyo.nav.data.packs.EuropeanRegionCatalog
 import com.veyo.nav.domain.model.GeoPoint
+import com.veyo.nav.domain.model.MultiPackRoutingPlanner
 import com.veyo.nav.domain.model.PackDownloadState
+import com.veyo.nav.domain.model.PackRoutePlan
 import com.veyo.nav.domain.model.RegionPack
 import com.veyo.nav.domain.model.RegionPackStatus
 import com.veyo.nav.domain.port.IRoutingPackManager
@@ -264,25 +266,38 @@ class RoutingPackDownloadManager(
             status.state is PackDownloadState.Installed && status.pack.bounds.contains(point)
         }
 
-    override fun isRouteCoveredOffline(waypoints: List<GeoPoint>): Boolean =
-        findBestInstalledPackId(waypoints) != null
-
-    override fun findBestInstalledPackId(waypoints: List<GeoPoint>): String? {
-        if (waypoints.isEmpty()) return null
-        return _routingPacks.value
-            .filter { status ->
-                status.state is PackDownloadState.Installed &&
-                    waypoints.all { wp -> status.pack.bounds.contains(wp) } &&
-                    getInstalledTarFile(status.pack.id) != null
-            }
-            .minByOrNull { it.pack.routingEstimatedSizeMb ?: Long.MAX_VALUE }
-            ?.pack
-            ?.id
+    fun planOfflineRoute(waypoints: List<GeoPoint>): PackRoutePlan {
+        val installed = _routingPacks.value
+            .filter { it.state is PackDownloadState.Installed && getInstalledTarFile(it.pack.id) != null }
+            .map { it.pack }
+        return MultiPackRoutingPlanner.plan(
+            waypoints = waypoints,
+            installedPacks = installed,
+            allCatalogPacks = routingCatalog,
+        )
     }
+
+    override fun isRouteCoveredOffline(waypoints: List<GeoPoint>): Boolean =
+        when (planOfflineRoute(waypoints)) {
+            is PackRoutePlan.SinglePack, is PackRoutePlan.MultiPackChain -> true
+            is PackRoutePlan.MissingPacks -> false
+        }
+
+    override fun findBestInstalledPackId(waypoints: List<GeoPoint>): String? =
+        when (val plan = planOfflineRoute(waypoints)) {
+            is PackRoutePlan.SinglePack -> plan.pack.id
+            is PackRoutePlan.MultiPackChain -> plan.packs.firstOrNull()?.id
+            is PackRoutePlan.MissingPacks -> null
+        }
 
     override fun findSuggestedPackName(waypoints: List<GeoPoint>): String? {
         if (waypoints.isEmpty()) return null
-        return _routingPacks.value
+        return when (val plan = planOfflineRoute(waypoints)) {
+            is PackRoutePlan.MissingPacks -> plan.missingPackIds.firstOrNull()?.let { id ->
+                routingCatalog.firstOrNull { it.id == id }?.name
+            }
+            else -> null
+        } ?: _routingPacks.value
             .filter { status -> waypoints.all { wp -> status.pack.bounds.contains(wp) } }
             .minByOrNull { it.pack.routingEstimatedSizeMb ?: Long.MAX_VALUE }
             ?.pack

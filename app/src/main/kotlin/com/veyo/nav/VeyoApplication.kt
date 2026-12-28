@@ -97,6 +97,12 @@ class VeyoApplication : Application() {
             resolveAnyInstalledTar = {
                 routingPackManager.getAnyInstalledTarFile()
             },
+            planRoutePacks = { pts ->
+                routingPackManager.planOfflineRoute(pts)
+            },
+            resolveTarForPackId = { packId ->
+                routingPackManager.getInstalledTarFile(packId)
+            },
         )
         offlineTransportRef = offlineTransport
         val onlineEngine = ValhallaOnlineRoutingEngine()

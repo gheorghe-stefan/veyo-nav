@@ -11,6 +11,7 @@ androidxActivityCompose = "1.9.3"
 composeBom = "2025.04.01"
 maplibre = "11.13.5"
 valhallaMobile = "0.6.6"
+androidxCarApp = "1.4.0"
 
 [libraries]
 kotlinx-coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "coroutines" }
@@ -34,6 +35,8 @@ androidx-compose-material-icons = { module = "androidx.compose.material:material
 androidx-graphics-path = { module = "androidx.graphics:graphics-path", version = "1.0.1" }
 maplibre-android-sdk = { module = "org.maplibre.gl:android-sdk", version.ref = "maplibre" }
 valhalla-mobile = { module = "io.github.rallista:valhalla-mobile", version.ref = "valhallaMobile" }
+androidx-car-app = { module = "androidx.car.app:app", version.ref = "androidxCarApp" }
+androidx-car-app-projected = { module = "androidx.car.app:app-projected", version.ref = "androidxCarApp" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
