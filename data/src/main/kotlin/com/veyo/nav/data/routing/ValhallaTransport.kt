@@ -51,7 +51,7 @@ class HttpValhallaTransport(
             doOutput = true
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
             setRequestProperty("Accept", "application/json")
-            setRequestProperty("User-Agent", "VeyoNav/0.9.9")
+            setRequestProperty("User-Agent", "VeyoNav/1.0.0")
         }
 
         return try {

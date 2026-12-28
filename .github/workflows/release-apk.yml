@@ -1,0 +1,79 @@
+name: Release APK
+
+on:
+  push:
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. 1.0.0)'
+        required: true
+        default: '1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure Android SDK platform 36
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"
+
+      - name: Build and test APK (clean, no private API keys)
+        run: |
+          chmod +x gradlew
+          ./gradlew :domain:test :data:test :app:testDebugUnitTest :app:assembleDebug
+
+      - name: Package release asset and checksum
+        id: pkg
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          ASSET="veyo-nav-${TAG}.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$ASSET"
+          SHA256=$(sha256sum "$ASSET" | awk '{print $1}')
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "asset=$ASSET" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update GitHub Release
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.pkg.outputs.tag }}"
+          ASSET="${{ steps.pkg.outputs.asset }}"
+          SHA256="${{ steps.pkg.outputs.sha256 }}"
+          NOTES=$(cat <<EOF
+          Veyo Nav ${TAG}
+
+          Highlights:
+          - **Positioning & Map-Matching Milestone**: windowed heading-weighted map matching, accuracy/heading-aware off-route detection with forward-projected reroute origin, multipath spike filter & pipeline latency lead, IMU-aware tunnel dead reckoning, circular bearing stabilization, and GNSS satellite-lock gate.
+          - **Drive-Test UX Improvements**: strict on-route traffic/hazard filtering on the Route Bar, smart waypoint lifecycle with auto-clear & numbered amber pin, car arrow riding directly on the vertical Route Bar spine, rounded turn distances (1-decimal km, hundreds of meters, final 50 m), tap-to-cycle waypoint/destination ETA box, thicker routes/roads & bigger car cursor, lower portrait car placement, and auto-dismiss GPS lost/regained banners.
+
+          Asset: \`${ASSET}\`
+          SHA-256: \`${SHA256}\`
+          *(Built cleanly in CI without private \`local.properties\` API keys.)*
+          EOF
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET" --clobber
+            gh release edit "$TAG" --title "Veyo Nav ${TAG}" --notes "$NOTES"
+          else
+            gh release create "$TAG" "$ASSET" --title "Veyo Nav ${TAG}" --notes "$NOTES"
+          fi

@@ -326,7 +326,7 @@ class RoutingPackDownloadManager(
                 requestMethod = "GET"
                 connectTimeout = connectTimeoutMs
                 readTimeout = readTimeoutMs
-                setRequestProperty("User-Agent", "VeyoNav/0.9.9")
+                setRequestProperty("User-Agent", "VeyoNav/1.0.0")
                 if (rangeStartBytes > 0L) {
                     setRequestProperty("Range", "bytes=$rangeStartBytes-")
                 }
