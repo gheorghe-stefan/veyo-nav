@@ -2,10 +2,8 @@
 <data-extraction-rules>
     <cloud-backup>
         <include domain="file" path="veyo_session.properties" />
-        <exclude domain="external" path="." />
     </cloud-backup>
     <device-transfer>
         <include domain="file" path="veyo_session.properties" />
-        <exclude domain="external" path="." />
     </device-transfer>
 </data-extraction-rules>
