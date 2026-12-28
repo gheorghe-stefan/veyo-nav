@@ -62,7 +62,7 @@ jobs:
             FNAME=$(basename "$URL")
             local DEST="/tmp/osm/cache/$FNAME"
             if [ ! -f "$DEST" ]; then
-              echo "Downloading $FNAME..."
+              echo "Downloading $FNAME..." >&2
               curl -fSL \
                 --retry 5 \
                 --retry-all-errors \
@@ -94,7 +94,7 @@ jobs:
 
             if [ "${#INPUTS[@]}" -eq 1 ]; then
               osmium extract -b "$BBOX" --strategy=smart "${INPUTS[0]}" -o "$WORK/${PACK_ID}.osm.pbf"
-              cp "${INPUTS[0]}" "$WORK/merged.osm.pbf"
+              ln -sf "${INPUTS[0]}" "$WORK/merged.osm.pbf"
             else
               osmium merge "${INPUTS[@]}" -o "$WORK/merged.osm.pbf"
               osmium extract -b "$BBOX" --strategy=smart "$WORK/merged.osm.pbf" -o "$WORK/${PACK_ID}.osm.pbf"
@@ -107,7 +107,7 @@ jobs:
               --mjolnir-timezone /data/tiles/timezones.sqlite \
               > "$WORK/admin_config.json"
 
-            docker run --rm -v "$WORK:/data" "$VALHALLA_IMAGE" \
+            docker run --rm -v "$WORK:/data" -v /tmp/osm/cache:/tmp/osm/cache:ro "$VALHALLA_IMAGE" \
               valhalla_build_admins -c /data/admin_config.json /data/merged.osm.pbf
             docker run --rm -v "$WORK:/data" "$VALHALLA_IMAGE" \
               bash -c "valhalla_build_timezones > /data/tiles/timezones.sqlite"
