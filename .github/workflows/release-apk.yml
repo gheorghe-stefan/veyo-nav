@@ -37,17 +37,41 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"
 
+      - name: Decode persistent signing keystore (if configured)
+        id: keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.VEYO_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            printf '%s' "$KEYSTORE_B64" | base64 -d > /tmp/veyo-release.jks
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "VEYO_KEYSTORE_PATH=/tmp/veyo-release.jks" >> "$GITHUB_ENV"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::VEYO_KEYSTORE_BASE64 secret not set; falling back to default debug signing."
+          fi
+
       - name: Build and test APK (clean, no private API keys)
+        env:
+          VEYO_KEYSTORE_PASSWORD: ${{ secrets.VEYO_KEYSTORE_PASSWORD }}
+          VEYO_KEY_ALIAS: ${{ secrets.VEYO_KEY_ALIAS }}
+          VEYO_KEY_PASSWORD: ${{ secrets.VEYO_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew :domain:test :data:test :app:testDebugUnitTest :app:assembleDebug
+          if [ "${{ steps.keystore.outputs.signed }}" = "true" ]; then
+            ./gradlew :domain:test :data:test :app:testDebugUnitTest :app:assembleRelease
+            echo "apk_path=app/build/outputs/apk/release/app-release.apk" >> "$GITHUB_ENV"
+          else
+            ./gradlew :domain:test :data:test :app:testDebugUnitTest :app:assembleDebug
+            echo "apk_path=app/build/outputs/apk/debug/app-debug.apk" >> "$GITHUB_ENV"
+          fi
 
       - name: Package release asset and checksum
         id: pkg
         run: |
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
           ASSET="veyo-nav-${TAG}.apk"
-          cp app/build/outputs/apk/debug/app-debug.apk "$ASSET"
+          cp "$apk_path" "$ASSET"
           SHA256=$(sha256sum "$ASSET" | awk '{print $1}')
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "asset=$ASSET" >> "$GITHUB_OUTPUT"
@@ -59,6 +83,7 @@ jobs:
           TAG="${{ steps.pkg.outputs.tag }}"
           ASSET="${{ steps.pkg.outputs.asset }}"
           SHA256="${{ steps.pkg.outputs.sha256 }}"
+          SIGN_NOTE=$([ "${{ steps.keystore.outputs.signed }}" = "true" ] && echo "Signed with persistent Veyo release keystore (supports in-place upgrades)." || echo "Signed with CI debug keystore (set VEYO_KEYSTORE_* secrets for in-place upgrades).")
           NOTES=$(cat <<EOF
           Veyo Nav ${TAG}
 
@@ -68,6 +93,7 @@ jobs:
 
           Asset: \`${ASSET}\`
           SHA-256: \`${SHA256}\`
+          ${SIGN_NOTE}
           *(Built cleanly in CI without private \`local.properties\` API keys.)*
           EOF
           )
@@ -77,3 +103,7 @@ jobs:
           else
             gh release create "$TAG" "$ASSET" --title "Veyo Nav ${TAG}" --notes "$NOTES"
           fi
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f /tmp/veyo-release.jks

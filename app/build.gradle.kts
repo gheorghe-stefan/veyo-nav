@@ -19,6 +19,16 @@ fun escapeBuildConfigString(value: String): String =
 val defaultTomTomKey = escapeBuildConfigString(localProps.getProperty("veyo.tomtom.apiKey", "").trim())
 val defaultMapTilerKey = escapeBuildConfigString(localProps.getProperty("veyo.maptiler.apiKey", "").trim())
 
+val signingStorePath = (System.getenv("VEYO_KEYSTORE_PATH") ?: localProps.getProperty("veyo.keystore.path", "")).trim()
+val signingStorePassword = (System.getenv("VEYO_KEYSTORE_PASSWORD") ?: localProps.getProperty("veyo.keystore.password", "")).trim()
+val signingKeyAlias = (System.getenv("VEYO_KEY_ALIAS") ?: localProps.getProperty("veyo.key.alias", "")).trim()
+val signingKeyPassword = (System.getenv("VEYO_KEY_PASSWORD") ?: localProps.getProperty("veyo.key.password", "")).trim()
+val hasVeyoSigningKey = signingStorePath.isNotBlank() &&
+    file(signingStorePath).exists() &&
+    signingStorePassword.isNotBlank() &&
+    signingKeyAlias.isNotBlank() &&
+    signingKeyPassword.isNotBlank()
+
 android {
     namespace = "com.veyo.nav"
     compileSdk = 36
@@ -36,6 +46,17 @@ android {
         }
     }
 
+    signingConfigs {
+        if (hasVeyoSigningKey) {
+            create("veyoRelease") {
+                storeFile = file(signingStorePath)
+                storePassword = signingStorePassword
+                keyAlias = signingKeyAlias
+                keyPassword = signingKeyPassword
+            }
+        }
+    }
+
     packaging {
         jniLibs {
             useLegacyPackaging = false
@@ -43,8 +64,16 @@ android {
     }
 
     buildTypes {
+        debug {
+            if (hasVeyoSigningKey) {
+                signingConfig = signingConfigs.getByName("veyoRelease")
+            }
+        }
         release {
             isMinifyEnabled = false
+            if (hasVeyoSigningKey) {
+                signingConfig = signingConfigs.getByName("veyoRelease")
+            }
         }
     }
 

@@ -15,7 +15,12 @@ import android.graphics.Shader
 import android.graphics.Typeface
 import android.view.Choreographer
 import android.view.Gravity
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -27,11 +32,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlin.math.roundToInt
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -557,18 +565,31 @@ fun MapLibreCanvas(
         updateManeuverArrowOverlay(style = style, maneuverArrow = maneuverArrow)
     }
 
+    val gnssCursorBitmap = remember { createGlowingCarCursorBitmap(isLostOrDr = false).asImageBitmap() }
+    val drCursorBitmap = remember { createGlowingCarCursorBitmap(isLostOrDr = true).asImageBitmap() }
+    var overlayPositionSource by remember { mutableStateOf(positionSource) }
+    var overlayInTunnel by remember { mutableStateOf(false) }
+
     LaunchedEffect(mapLibreMap, styleLoadedVersion, isActivelyNavigating, isCameraFollowing) {
         val style = mapLibreMap?.style ?: return@LaunchedEffect
         if (!style.isFullyLoaded) return@LaunchedEffect
         val layer = style.getLayerAs<SymbolLayer>(VEHICLE_CURSOR_LAYER_ID) ?: return@LaunchedEffect
         if (isActivelyNavigating && isCameraFollowing) {
-            layer.setProperties(
-                PropertyFactory.iconRotationAlignment(Property.ICON_ROTATION_ALIGNMENT_VIEWPORT),
-                PropertyFactory.iconPitchAlignment(Property.ICON_PITCH_ALIGNMENT_VIEWPORT),
-                PropertyFactory.iconRotate(0f),
-            )
+            // Use the screen-locked Compose overlay during follow mode so the arrow never bobs
+            // due to async GeoJsonSource.setGeoJson() worker-thread lag vs. synchronous moveCamera().
+            layer.setProperties(PropertyFactory.visibility(Property.NONE))
         } else {
+            val z = mapLibreMap?.cameraPosition?.zoom ?: 15.0
+            updateVehiclePrismOverlay(
+                style = style,
+                vehiclePosition = latestVehiclePosition,
+                vehicleBearingDegrees = latestVehicleBearing,
+                positionSource = latestPositionSource,
+                zoom = z,
+                isInTunnel = lastPrismInTunnel[0],
+            )
             layer.setProperties(
+                PropertyFactory.visibility(Property.VISIBLE),
                 PropertyFactory.iconRotationAlignment(Property.ICON_ROTATION_ALIGNMENT_MAP),
                 PropertyFactory.iconPitchAlignment(Property.ICON_PITCH_ALIGNMENT_MAP),
                 PropertyFactory.iconRotate(Expression.get("bearing")),
@@ -578,6 +599,10 @@ fun MapLibreCanvas(
 
     LaunchedEffect(mapLibreMap, styleLoadedVersion, vehiclePosition, vehicleBearingDegrees, positionSource) {
         if (motionFrameFlow != null) return@LaunchedEffect
+        if (isActivelyNavigating && isCameraFollowing) {
+            overlayPositionSource = positionSource
+            return@LaunchedEffect
+        }
         val map = mapLibreMap ?: return@LaunchedEffect
         val style = map.style ?: return@LaunchedEffect
         if (!style.isFullyLoaded) return@LaunchedEffect
@@ -626,6 +651,9 @@ fun MapLibreCanvas(
             }
             var dispatchedFrame = false
             if (style != null && style.isFullyLoaded) {
+                overlayPositionSource = frame.positionSource
+                overlayInTunnel = frame.isInTunnel
+                val useScreenLockedCursor = isActivelyNavigating && isCameraFollowing
                 val movedEnough = lastPrismLat[0].isNaN() ||
                     RouteGeometry.distanceMeters(
                         GeoPoint(lastPrismLat[0], lastPrismLon[0]),
@@ -637,7 +665,9 @@ fun MapLibreCanvas(
                     kotlin.math.abs(((frame.bearingDegrees - lastPrismBearing[0] + 540.0) % 360.0) - 180.0)
                 }
                 val zoomChanged = kotlin.math.abs(currentZoom - lastPrismZoom[0]) >= 0.15
-                if (movedEnough || bearingDelta >= 0.5 || sourceChanged || tunnelChanged || zoomChanged) {
+                if (!useScreenLockedCursor &&
+                    (movedEnough || bearingDelta >= 0.5 || sourceChanged || tunnelChanged || zoomChanged)
+                ) {
                     lastPrismLat[0] = frame.position.latitude
                     lastPrismLon[0] = frame.position.longitude
                     lastPrismBearing[0] = frame.bearingDegrees
@@ -653,6 +683,12 @@ fun MapLibreCanvas(
                         isInTunnel = frame.isInTunnel,
                     )
                     dispatchedFrame = true
+                } else if (useScreenLockedCursor) {
+                    lastPrismLat[0] = frame.position.latitude
+                    lastPrismLon[0] = frame.position.longitude
+                    lastPrismBearing[0] = frame.bearingDegrees
+                    lastPrismSource[0] = frame.positionSource
+                    lastPrismInTunnel[0] = frame.isInTunnel
                 }
                 if (isActivelyNavigating && isCameraFollowing) {
                     val bDiff = if (lastBorderCameraBearing[0].isNaN()) {
@@ -970,8 +1006,9 @@ fun MapLibreCanvas(
         map.animateCamera(CameraUpdateFactory.newCameraPosition(builder.build()), 450)
     }
 
+    BoxWithConstraints(modifier = modifier) {
     AndroidView(
-        modifier = modifier,
+        modifier = Modifier.fillMaxSize(),
         factory = {
             mapView.addOnDidFailLoadingMapListener {
                 latestOnStyleLoadFailed()
@@ -1249,6 +1286,33 @@ fun MapLibreCanvas(
             mapView
         },
     )
+
+    if (isActivelyNavigating && isCameraFollowing) {
+        val topPadPx = if (cameraMode == CameraMode.THREE_D) naviHorizonPadding3dPx else naviHorizonPadding2dPx
+        val anchorXPx = (constraints.maxWidth + naviLeftPaddingPx - naviRightPaddingPx) / 2.0
+        val anchorYPx = (constraints.maxHeight + topPadPx - naviBottomPaddingPx) / 2.0
+        val cursorSizePx = 224f * 0.80f
+        val cursorSizeDp = with(density) { cursorSizePx.toDp() }
+        val cursorAlpha = when {
+            overlayInTunnel && overlayPositionSource != PositionSource.GNSS -> 0.55f
+            overlayInTunnel -> 0.72f
+            else -> 1.0f
+        }
+        Image(
+            bitmap = if (overlayPositionSource == PositionSource.GNSS) gnssCursorBitmap else drCursorBitmap,
+            contentDescription = null,
+            alpha = cursorAlpha,
+            modifier = Modifier
+                .size(cursorSizeDp)
+                .offset {
+                    IntOffset(
+                        x = (anchorXPx - cursorSizePx / 2f).roundToInt(),
+                        y = (anchorYPx - cursorSizePx / 2f).roundToInt(),
+                    )
+                },
+        )
+    }
+    }
 }
 
 private fun ensureTerrainAnd3dLayers(

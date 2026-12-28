@@ -4,6 +4,8 @@ import com.veyo.nav.data.corridor.EuropeanCorridorCatalog
 import com.veyo.nav.data.map.DefaultMapStyleProvider
 import com.veyo.nav.data.packs.InMemoryRoutingPackManager
 import com.veyo.nav.data.positioning.SimulatedPositioningEngine
+import com.veyo.nav.data.session.SettingsBackupCodec
+import com.veyo.nav.data.session.SettingsImportResult
 import com.veyo.nav.domain.model.AvoidedRouteSection
 import com.veyo.nav.domain.model.BearingStabilizer
 import com.veyo.nav.domain.model.BoundingBox
@@ -4190,9 +4192,73 @@ class NavigationController(
         return hour < 6 || hour >= 20
     }
 
-    private fun persistCurrentState() {
-        val state = _uiState.value
-        val snapshot = NavigationSessionSnapshot(
+    fun exportSettingsToJson(): String {
+        val snapshot = buildCurrentSessionSnapshot(_uiState.value)
+        val json = SettingsBackupCodec.encode(snapshot)
+        showTransientBanner("Settings exported to clipboard", durationMs = 3_500L)
+        onLogEvent("SETTINGS_EXPORTED", mapOf("savedPlaces" to snapshot.savedPlaces.size))
+        return json
+    }
+
+    fun importSettingsFromJson(rawJson: String?): Boolean {
+        val current = buildCurrentSessionSnapshot(_uiState.value)
+        return when (val result = SettingsBackupCodec.applyJson(rawJson, current)) {
+            is SettingsImportResult.Invalid -> {
+                showTransientBanner(result.reason, durationMs = 4_500L)
+                onLogEvent("SETTINGS_IMPORT_INVALID", mapOf("reason" to result.reason))
+                false
+            }
+            is SettingsImportResult.Success -> {
+                val m = result.merged
+                val newMapTilerKey = m.mapTilerApiKey.orEmpty().trim()
+                val newTomTomKey = m.tomTomApiKey.orEmpty().trim()
+                val chain = resolveChain(
+                    theme = m.mapTheme,
+                    preferredProvider = m.preferredProvider,
+                    apiKey = newMapTilerKey,
+                )
+                _uiState.update { cur ->
+                    cur.copy(
+                        vehicleProfile = m.vehicleProfile,
+                        carProfile = m.carProfile ?: cur.carProfile,
+                        camperProfile = m.camperProfile ?: cur.camperProfile,
+                        mapTheme = m.mapTheme,
+                        preferredProvider = m.preferredProvider,
+                        mapTilerApiKey = newMapTilerKey,
+                        tomTomApiKey = newTomTomKey,
+                        activeStyle = chain.first(),
+                        styleFallbackIndex = 0,
+                        tollHandling = m.tollHandling,
+                        countryTollOverrides = m.countryTollOverrides,
+                        corridorLookaheadMeters = m.corridorLookaheadMeters,
+                        corridorProximity = m.corridorProximity,
+                        voiceGuidanceMode = m.voiceGuidanceMode,
+                        panPoiCategories = m.panPoiCategories,
+                        enabledCorridorTypes = m.enabledCorridorTypes,
+                        terrainHillshadeEnabled = m.terrainHillshadeEnabled,
+                        autoZoomEnabled = m.autoZoomEnabled,
+                        preferred3dTiltDegrees = m.preferred3dTiltDegrees,
+                        routeOptimization = m.routeOptimization,
+                        savedPlaces = m.savedPlaces,
+                    )
+                }
+                persistCurrentState()
+                val placesNote = result.importedSavedPlacesCount?.let { " ($it places)" }.orEmpty()
+                showTransientBanner(
+                    "Imported ${result.appliedKeysCount} settings$placesNote",
+                    durationMs = 4_000L,
+                )
+                onLogEvent(
+                    "SETTINGS_IMPORTED",
+                    mapOf("keys" to result.appliedKeysCount, "places" to (result.importedSavedPlacesCount ?: -1)),
+                )
+                true
+            }
+        }
+    }
+
+    private fun buildCurrentSessionSnapshot(state: NavigationUiState): NavigationSessionSnapshot =
+        NavigationSessionSnapshot(
             origin = state.origin,
             destination = state.destination,
             intermediateWaypoints = state.intermediateWaypoints,
@@ -4222,6 +4288,9 @@ class NavigationController(
             demoSpeedMultiplier = state.demoSpeedMultiplier,
             savedAtEpochMs = System.currentTimeMillis(),
         )
+
+    private fun persistCurrentState() {
+        val snapshot = buildCurrentSessionSnapshot(_uiState.value)
         scope.launch {
             runCatching { sessionRepository.save(snapshot) }
         }

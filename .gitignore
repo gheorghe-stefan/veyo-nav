@@ -39,3 +39,8 @@ local.properties
 captures/
 *.apk
 *.aab
+
+# Signing keystores (never commit)
+*.jks
+*.keystore
+*.p12

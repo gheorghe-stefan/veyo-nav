@@ -412,16 +412,49 @@ fun SettingsFlowPanel(
     onRenameSavedPlace: (String, String) -> Unit = { _, _ -> },
     onDeleteSavedPlace: (String) -> Unit = {},
     onOpenOfflinePacks: () -> Unit = {},
+    onExportSettingsJson: () -> String = { "" },
+    onImportSettingsJson: (String?) -> Boolean = { false },
     onApplyDraft: (SettingsDraft) -> Unit,
     onCancelAll: () -> Unit,
 ) {
-    val baseDraft = remember(initialScreen) { state.toSettingsDraft() }
+    var baseDraft by remember(initialScreen) { mutableStateOf(state.toSettingsDraft()) }
     var draft by remember(initialScreen) { mutableStateOf(baseDraft) }
     val stack = remember(initialScreen) {
         mutableStateListOf<SettingsStackEntry>().apply {
             add(SettingsStackEntry(SettingsScreen.HUB, baseDraft))
             if (initialScreen != SettingsScreen.HUB) {
                 add(SettingsStackEntry(initialScreen, baseDraft))
+            }
+        }
+    }
+
+    LaunchedEffect(
+        state.mapTilerApiKey,
+        state.tomTomApiKey,
+        state.mapTheme,
+        state.preferredProvider,
+        state.savedPlaces,
+        state.tollHandling,
+        state.countryTollOverrides,
+        state.corridorLookaheadMeters,
+        state.corridorProximity,
+        state.voiceGuidanceMode,
+        state.panPoiCategories,
+        state.enabledCorridorTypes,
+        state.terrainHillshadeEnabled,
+        state.autoZoomEnabled,
+        state.preferred3dTiltDegrees,
+        state.routeOptimization,
+        state.carProfile,
+        state.camperProfile,
+        state.vehicleProfile,
+    ) {
+        val fresh = state.toSettingsDraft()
+        if (fresh != baseDraft && draft == baseDraft) {
+            baseDraft = fresh
+            draft = fresh
+            for (i in stack.indices) {
+                stack[i] = stack[i].copy(entrySnapshot = fresh)
             }
         }
     }
@@ -615,6 +648,15 @@ fun SettingsFlowPanel(
                     powerSnapshot = powerSnapshot,
                     onDumpThreads = onDumpThreads,
                     onResetNetworkCounters = onResetNetworkCounters,
+                    onExportSettingsJson = onExportSettingsJson,
+                    onImportSettingsJson = { raw ->
+                        val ok = onImportSettingsJson(raw)
+                        if (ok) {
+                            // Clear local draft diff so LaunchedEffect syncs cleanly to imported state
+                            draft = baseDraft
+                        }
+                        ok
+                    },
                     onOpenRouting = { pushScreen(SettingsScreen.PLANNING) },
                     onOpenMapDisplay = { pushScreen(SettingsScreen.MAP_DISPLAY) },
                     onOpenApiKeys = { pushScreen(SettingsScreen.SERVICES_KEYS) },
@@ -1998,11 +2040,15 @@ private fun ServicesAndOtherScreen(
     powerSnapshot: PowerDiagnosticsSnapshot,
     onDumpThreads: () -> Unit,
     onResetNetworkCounters: () -> Unit,
+    onExportSettingsJson: () -> String,
+    onImportSettingsJson: (String?) -> Boolean,
     onOpenRouting: () -> Unit,
     onOpenMapDisplay: () -> Unit,
     onOpenApiKeys: () -> Unit,
 ) {
     var showNerdStats by remember { mutableStateOf(false) }
+    var backupStatus by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+    val context = androidx.compose.ui.platform.LocalContext.current
 
     val keysSubtitle = buildList {
         add(if (draft.tomTomApiKey.isNotBlank()) "TomTom: Configured ✓" else "TomTom: Not set")
@@ -2034,6 +2080,77 @@ private fun ServicesAndOtherScreen(
                 modified = false,
                 onClick = onOpenApiKeys,
             )
+        }
+
+        item {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = "Backup & Transfer (Clipboard JSON)",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "Exports profiles, saved places, API keys, POIs, vignettes & Route Bar. Offline maps and routing packs stay untouched.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Button(
+                            onClick = {
+                                val json = onExportSettingsJson()
+                                val cm = context.getSystemService(android.content.ClipboardManager::class.java)
+                                cm?.setPrimaryClip(android.content.ClipData.newPlainText("Veyo Settings JSON", json))
+                                backupStatus = true to "Copied settings JSON to clipboard"
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = ACCENT_BLUE),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Export JSON", maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val cm = context.getSystemService(android.content.ClipboardManager::class.java)
+                                val clipText = cm?.primaryClip
+                                    ?.takeIf { it.itemCount > 0 }
+                                    ?.getItemAt(0)
+                                    ?.coerceToText(context)
+                                    ?.toString()
+                                val ok = onImportSettingsJson(clipText)
+                                backupStatus = if (ok) {
+                                    true to "Settings imported from clipboard"
+                                } else {
+                                    false to "No or invalid data found in clipboard"
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Import JSON", maxLines = 1)
+                        }
+                    }
+                    backupStatus?.let { (isSuccess, msg) ->
+                        Text(
+                            text = msg,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isSuccess) ACCENT_EMERALD else ACCENT_CRIMSON,
+                        )
+                    }
+                }
+            }
         }
 
         item {

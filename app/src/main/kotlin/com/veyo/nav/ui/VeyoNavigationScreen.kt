@@ -3358,6 +3358,8 @@ private fun FullScreenPanelModal(
                         onRenameSavedPlace = controller::renameSavedPlace,
                         onDeleteSavedPlace = controller::deleteSavedPlace,
                         onOpenOfflinePacks = { controller.togglePanel(NavPanel.PACKS) },
+                        onExportSettingsJson = controller::exportSettingsToJson,
+                        onImportSettingsJson = controller::importSettingsFromJson,
                         onApplyDraft = controller::applySettingsDraft,
                         onCancelAll = onClose,
                     )
