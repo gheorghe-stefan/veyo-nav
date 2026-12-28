@@ -110,7 +110,6 @@ class MainActivity : ComponentActivity() {
                 VeyoNavigationScreen(
                     controller = controller,
                     appVersion = BuildConfig.VERSION_NAME,
-                    nativeCoreStatus = veyoApp.nativeCoreStatus,
                     freeStorageGb = freeStorageGb,
                     powerSnapshot = powerState,
                     isInPipMode = pipActive,

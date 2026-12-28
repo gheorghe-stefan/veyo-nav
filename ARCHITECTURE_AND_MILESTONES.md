@@ -17,7 +17,7 @@ Current release: **`1.0.0`** (`versionCode = 100`).
 ## 3. Tech Stack (v1.0.0)
 - **App / UI Layer:** Kotlin, Jetpack Compose, Material 3, Coroutines / Flow, Set 3 Minimalist Neon HUD.
 - **Domain Core:** Pure Kotlin (JVM) + JUnit 5.
-- **Native Engine Boundary:** C++17 via CMake / Android NDK (JNI) for dead-reckoning kinematics (`NativeCoreBridge`).
+- **Dead-Reckoning Kinematics:** Pure Kotlin (`DefaultDeadReckoningKinematics` with IMU yaw/accel integration via `AndroidImuMotionTracker`).
 - **Map Rendering (2D/3D + Terrain):** MapLibre Native (`11.13.5`) with Terrarium DEM hillshade (256 MB persistent ambient cache), optional 3D buildings, and `HorizonLodController` FPS guard.
 - **Routing & Crossing Schedules:** Hybrid Valhalla (`HybridValhallaRoutingEngine`: online Valhalla with automatic fallback to local downloadable regional `.tar` packs built via GitHub Actions) + `SwissOpenDataCrossingScheduleProvider` for car-train schedules (e.g. Vereina).
 - **Traffic & POIs:** TomTom Traffic Incident Details v5 + TomTom Search/Reverse Geocoding with Nominatim fallback and offline POI JSON cache.

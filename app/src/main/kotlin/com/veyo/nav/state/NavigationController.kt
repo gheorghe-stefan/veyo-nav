@@ -92,8 +92,6 @@ import java.util.Calendar
 enum class NavPanel {
     NONE,
     ROUTE,
-    GUIDANCE,
-    TRAFFIC,
     VEHICLE,
     SETTINGS,
     PLANNING_CRITERIA,
@@ -241,9 +239,6 @@ data class NavigationUiState(
     val corridorLookaheadMeters: Double = 25_000.0,
     val corridorProximity: CorridorProximityPreset = CorridorProximityPreset.TIGHT,
     val corridorScrollOffsetMeters: Double = 0.0,
-    val corridorWindowStartMeters: Double = 0.0,
-    val corridorAdaptiveHorizonMeters: Double = 25_000.0,
-    val corridorReachesDestination: Boolean = false,
     val enabledCorridorTypes: Set<CorridorItemType> = CorridorItemType.entries.toSet(),
     val panPoiCategories: Set<PoiCategory> = setOf(
         PoiCategory.CAMPING,
@@ -253,7 +248,6 @@ data class NavigationUiState(
     ),
     val mapPanPois: List<Poi> = emptyList(),
     val allCorridorItems: List<CorridorTimelineItem> = emptyList(),
-    val visibleCorridorItems: List<CorridorTimelineItem> = emptyList(),
     val selectedCorridorItem: CorridorTimelineItem? = null,
     val selectedCorridorOpenedFromOverview: Boolean = false,
     val avoidedRouteSections: List<AvoidedRouteSection> = emptyList(),
@@ -396,7 +390,6 @@ class NavigationController(
     private val imuYawRateProvider: () -> Double = { 0.0 },
     private val waypointTracker: WaypointProgressTracker = WaypointProgressTracker(),
     private val corridorProjector: CorridorEventProjector = CorridorEventProjector(),
-    private val corridorBuilder: CorridorTimelineBuilder = CorridorTimelineBuilder(),
     private val corridorLandmarks: List<CorridorLandmark> = EuropeanCorridorCatalog.allLandmarks,
     private val onSpeakInstruction: (TurnInstruction) -> Unit = {},
     private val onLogEvent: (String, Map<String, Any?>) -> Unit = { _, _ -> },
@@ -586,27 +579,13 @@ class NavigationController(
                 val needsHudSync = kotlin.math.abs(playback.distanceMeters - lastDemoCorridorDist) >= 25.0 ||
                     (nowMs - lastDemoUiSyncMs) >= 250L ||
                     activelyMovingDemo != curState.isDemoDriving ||
-                    playback.speedKmh.toInt() != curState.currentSpeedKmh ||
-                    curState.visibleCorridorItems.isEmpty()
+                    playback.speedKmh.toInt() != curState.currentSpeedKmh
                 if (!needsHudSync) return@collect
                 lastDemoUiSyncMs = nowMs
 
                 _uiState.update { state ->
-                    val needsCorridorRebuild = kotlin.math.abs(playback.distanceMeters - lastDemoCorridorDist) >= 25.0 ||
-                        state.visibleCorridorItems.isEmpty()
-                    val window = if (needsCorridorRebuild) {
+                    if (kotlin.math.abs(playback.distanceMeters - lastDemoCorridorDist) >= 25.0) {
                         lastDemoCorridorDist = playback.distanceMeters
-                        val routeLen = state.activeRoute?.totalDistanceMeters ?: 0.0
-                        corridorBuilder.buildAdaptiveWindow(
-                            currentRouteDistanceMeters = playback.distanceMeters,
-                            scrollOffsetMeters = state.corridorScrollOffsetMeters,
-                            totalRouteLengthMeters = routeLen,
-                            items = state.allCorridorItems,
-                            enabledTypes = effectiveCorridorTypes(state),
-                            maxHorizonMeters = state.corridorLookaheadMeters,
-                        )
-                    } else {
-                        null
                     }
                     state.copy(
                         currentSpeedKmh = if (activelyMovingDemo) playback.speedKmh.toInt() else 0,
@@ -617,10 +596,6 @@ class NavigationController(
                             playback.distanceMeters,
                             activelyMovingDemo,
                         ),
-                        corridorWindowStartMeters = window?.windowStartMeters ?: state.corridorWindowStartMeters,
-                        corridorAdaptiveHorizonMeters = window?.horizonMeters ?: state.corridorAdaptiveHorizonMeters,
-                        corridorReachesDestination = window?.reachesDestination ?: state.corridorReachesDestination,
-                        visibleCorridorItems = window?.items ?: state.visibleCorridorItems,
                         isDemoDriving = activelyMovingDemo,
                     )
                 }
@@ -748,22 +723,11 @@ class NavigationController(
                             proximityPreset = cur.corridorProximity,
                             waypoints = waypointPairs(remainingWps, remainingLabels),
                         )
-                        val window = corridorBuilder.buildAdaptiveWindow(
-                            currentRouteDistanceMeters = cur.demoProgressMeters,
-                            scrollOffsetMeters = cur.corridorScrollOffsetMeters,
-                            totalRouteLengthMeters = route.totalDistanceMeters,
-                            items = projected,
-                            enabledTypes = effectiveCorridorTypes(cur),
-                            maxHorizonMeters = cur.corridorLookaheadMeters,
-                        )
                         cur.copy(
                             intermediateWaypoints = remainingWps,
                             intermediateWaypointLabels = remainingLabels,
                             nextWaypointRouteDistanceMeters = nextWpDist,
                             allCorridorItems = projected,
-                            corridorWindowStartMeters = window.windowStartMeters,
-                            corridorAdaptiveHorizonMeters = window.horizonMeters,
-                            visibleCorridorItems = window.items,
                             statusBanner = "Passed waypoint $activeWpName",
                         )
                     }
@@ -824,15 +788,6 @@ class NavigationController(
                 }
 
                 val progress = smoothed.alongTrackMeters
-                val routeLen = route.totalDistanceMeters
-                val window = corridorBuilder.buildAdaptiveWindow(
-                    currentRouteDistanceMeters = progress,
-                    scrollOffsetMeters = state.corridorScrollOffsetMeters,
-                    totalRouteLengthMeters = routeLen,
-                    items = state.allCorridorItems,
-                    enabledTypes = effectiveCorridorTypes(state),
-                    maxHorizonMeters = state.corridorLookaheadMeters,
-                )
 
                 publishMotionFrame(
                     position = smoothed.location,
@@ -854,9 +809,6 @@ class NavigationController(
                         activeInstruction = if (cur.isActivelyNavigating) instruction?.copy(shouldSpeak = false) else null,
                         cachedManeuverArrow = computeCachedArrow(route, progress, cur.isActivelyNavigating),
                         demoProgressMeters = progress,
-                        corridorWindowStartMeters = window.windowStartMeters,
-                        corridorAdaptiveHorizonMeters = window.horizonMeters,
-                        visibleCorridorItems = window.items,
                         isOriginCoveredOffline = offlinePackManager.isPointCoveredOffline(position.location),
                         isOriginRoutingCoveredOffline = routingPackManager.isPointCoveredOffline(position.location),
                         statusBanner = if (smoothed.isPassingDestination) {
@@ -1202,13 +1154,6 @@ class NavigationController(
                 saved.intermediateWaypoints.firstOrNull()?.let { RouteGeometry.projectOntoRoute(r, it).alongTrackMeters }
             }
             val summary = route?.let { corridorProjector.summarizeJurisdictions(it, landmarksForRoute(it)) }
-            val window = corridorBuilder.buildAdaptiveWindow(
-                currentRouteDistanceMeters = saved.demoProgressMeters,
-                scrollOffsetMeters = 0.0,
-                totalRouteLengthMeters = route?.totalDistanceMeters ?: 0.0,
-                items = projected,
-                maxHorizonMeters = saved.corridorLookaheadMeters,
-            )
             _uiState.update { state ->
                 state.copy(
                     origin = saved.origin,
@@ -1220,9 +1165,6 @@ class NavigationController(
                     plannedRouteSlots = listOfNotNull(route),
                     allCorridorItems = projected,
                     corridorScrollOffsetMeters = 0.0,
-                    corridorWindowStartMeters = window.windowStartMeters,
-                    corridorAdaptiveHorizonMeters = window.horizonMeters,
-                    visibleCorridorItems = window.items,
                     routeJurisdictionSummary = summary,
                     vehiclePosition = sampled?.location ?: saved.origin,
                     vehicleBearingDegrees = sampled?.bearingDegrees ?: 0.0,
@@ -1704,14 +1646,6 @@ class NavigationController(
             waypoints = waypointPairs(state.intermediateWaypoints, state.intermediateWaypointLabels),
         )
         val summary = corridorProjector.summarizeJurisdictions(detour, landmarksForRoute(detour))
-        val window = corridorBuilder.buildAdaptiveWindow(
-            currentRouteDistanceMeters = 0.0,
-            scrollOffsetMeters = 0.0,
-            totalRouteLengthMeters = detour.totalDistanceMeters,
-            items = projected,
-            enabledTypes = effectiveCorridorTypes(state),
-            maxHorizonMeters = state.corridorLookaheadMeters,
-        )
 
         guidanceArbiter.reset()
         offRouteDetector.reset()
@@ -1741,10 +1675,6 @@ class NavigationController(
                 activeTrafficIncidents = emptyList(),
                 allCorridorItems = projected,
                 corridorScrollOffsetMeters = 0.0,
-                corridorWindowStartMeters = window.windowStartMeters,
-                corridorAdaptiveHorizonMeters = window.horizonMeters,
-                corridorReachesDestination = window.reachesDestination,
-                visibleCorridorItems = window.items,
                 routeJurisdictionSummary = summary,
                 demoProgressMeters = 0.0,
                 statusBanner = "Detour active — saved ~${(proposal.timeSavedSeconds / 60L).coerceAtLeast(1L)} min",
@@ -1899,7 +1829,7 @@ class NavigationController(
             val nextWpDist = intermediateWaypoints.firstOrNull()?.let {
                 RouteGeometry.projectOntoRoute(route, it).alongTrackMeters
             }
-            val (projected, summary, window) = kotlinx.coroutines.withContext(Dispatchers.Default) {
+            val (projected, summary) = kotlinx.coroutines.withContext(Dispatchers.Default) {
                 val lm = landmarksForRoute(route)
                 val p = corridorProjector.projectOntoRoute(
                     route = route,
@@ -1909,15 +1839,7 @@ class NavigationController(
                     waypoints = waypointPairs(intermediateWaypoints, resolvedWpLabels),
                 )
                 val s = corridorProjector.summarizeJurisdictions(route, lm)
-                val w = corridorBuilder.buildAdaptiveWindow(
-                    currentRouteDistanceMeters = 0.0,
-                    scrollOffsetMeters = 0.0,
-                    totalRouteLengthMeters = route.totalDistanceMeters,
-                    items = p,
-                    enabledTypes = effectiveCorridorTypes(state),
-                    maxHorizonMeters = state.corridorLookaheadMeters,
-                )
-                Triple(p, s, w)
+                Pair(p, s)
             }
             guidanceArbiter.reset()
             offRouteDetector.reset()
@@ -1993,9 +1915,6 @@ class NavigationController(
                     offlineRoutingMissingPackHint = null,
                     allCorridorItems = projected,
                     corridorScrollOffsetMeters = 0.0,
-                    corridorWindowStartMeters = window.windowStartMeters,
-                    corridorAdaptiveHorizonMeters = window.horizonMeters,
-                    visibleCorridorItems = window.items,
                     routeJurisdictionSummary = summary,
                     elevationProfile = null,
                     isRouting = false,
@@ -2662,15 +2581,11 @@ class NavigationController(
                             cur
                         }
                     }
-                    val updatedVisible = state.visibleCorridorItems.map { cur ->
-                        updatedAll.firstOrNull { it.id == cur.id } ?: cur
-                    }
                     val updatedSelected = state.selectedCorridorItem?.let { sel ->
                         if (sel.id == item.id) updatedAll.firstOrNull { it.id == sel.id } else sel
                     }
                     state.copy(
                         allCorridorItems = updatedAll,
-                        visibleCorridorItems = updatedVisible,
                         selectedCorridorItem = updatedSelected,
                     )
                 }
@@ -2824,14 +2739,6 @@ class NavigationController(
             waypoints = waypointPairs(state.intermediateWaypoints, state.intermediateWaypointLabels),
         )
         val summary = corridorProjector.summarizeJurisdictions(route, landmarksForRoute(route))
-        val window = corridorBuilder.buildAdaptiveWindow(
-            currentRouteDistanceMeters = 0.0,
-            scrollOffsetMeters = 0.0,
-            totalRouteLengthMeters = route.totalDistanceMeters,
-            items = projected,
-            enabledTypes = effectiveCorridorTypes(state),
-            maxHorizonMeters = state.corridorLookaheadMeters,
-        )
         guidanceArbiter.reset()
         offRouteDetector.reset()
         simulator.stop()
@@ -2844,10 +2751,6 @@ class NavigationController(
                 plannedRouteSlots = slots,
                 allCorridorItems = projected,
                 corridorScrollOffsetMeters = 0.0,
-                corridorWindowStartMeters = window.windowStartMeters,
-                corridorAdaptiveHorizonMeters = window.horizonMeters,
-                corridorReachesDestination = window.reachesDestination,
-                visibleCorridorItems = window.items,
                 routeJurisdictionSummary = summary,
                 elevationProfile = null,
                 demoProgressMeters = 0.0,
@@ -3133,21 +3036,9 @@ class NavigationController(
                 proximityPreset = state.corridorProximity,
                 waypoints = waypointPairs(state.intermediateWaypoints, state.intermediateWaypointLabels),
             )
-            val window = corridorBuilder.buildAdaptiveWindow(
-                currentRouteDistanceMeters = state.demoProgressMeters,
-                scrollOffsetMeters = state.corridorScrollOffsetMeters,
-                totalRouteLengthMeters = route.totalDistanceMeters,
-                items = projected,
-                enabledTypes = effectiveCorridorTypes(state),
-                maxHorizonMeters = state.corridorLookaheadMeters,
-            )
             state.copy(
                 activeTrafficIncidents = activeIncidents,
                 allCorridorItems = projected,
-                corridorWindowStartMeters = window.windowStartMeters,
-                corridorAdaptiveHorizonMeters = window.horizonMeters,
-                corridorReachesDestination = window.reachesDestination,
-                visibleCorridorItems = window.items,
             )
         }
     }
@@ -3402,7 +3293,6 @@ class NavigationController(
                 routingEngineSource = null,
                 offlineRoutingMissingPackHint = null,
                 allCorridorItems = emptyList(),
-                visibleCorridorItems = emptyList(),
                 selectedCorridorItem = null,
                 selectedCorridorOpenedFromOverview = false,
                 avoidedRouteSections = emptyList(),
@@ -3647,78 +3537,9 @@ class NavigationController(
         }
     }
 
-    fun scrollCorridorBy(deltaMeters: Double) {
-        _uiState.update { state ->
-            val routeLen = state.activeRoute?.totalDistanceMeters ?: return@update state
-            val enabled = effectiveCorridorTypes(state)
-            val nextOffset = corridorBuilder.computeSmartScrollOffset(
-                currentRouteDistanceMeters = state.demoProgressMeters,
-                currentScrollOffsetMeters = state.corridorScrollOffsetMeters,
-                deltaMeters = deltaMeters,
-                totalRouteLengthMeters = routeLen,
-                items = state.allCorridorItems,
-                enabledTypes = enabled,
-                currentVisibleCount = state.visibleCorridorItems.size,
-                currentHorizonMeters = state.corridorAdaptiveHorizonMeters,
-                maxHorizonMeters = state.corridorLookaheadMeters,
-            )
-            val window = corridorBuilder.buildAdaptiveWindow(
-                currentRouteDistanceMeters = state.demoProgressMeters,
-                scrollOffsetMeters = nextOffset,
-                totalRouteLengthMeters = routeLen,
-                items = state.allCorridorItems,
-                enabledTypes = enabled,
-                maxHorizonMeters = state.corridorLookaheadMeters,
-            )
-            state.copy(
-                corridorScrollOffsetMeters = nextOffset,
-                corridorWindowStartMeters = window.windowStartMeters,
-                corridorAdaptiveHorizonMeters = window.horizonMeters,
-                corridorReachesDestination = window.reachesDestination,
-                visibleCorridorItems = window.items,
-            )
-        }
-    }
-
-    fun resetCorridorScroll() {
-        _uiState.update { state ->
-            val routeLen = state.activeRoute?.totalDistanceMeters ?: return@update state
-            val window = corridorBuilder.buildAdaptiveWindow(
-                currentRouteDistanceMeters = state.demoProgressMeters,
-                scrollOffsetMeters = 0.0,
-                totalRouteLengthMeters = routeLen,
-                items = state.allCorridorItems,
-                enabledTypes = effectiveCorridorTypes(state),
-                maxHorizonMeters = state.corridorLookaheadMeters,
-            )
-            state.copy(
-                corridorScrollOffsetMeters = 0.0,
-                corridorWindowStartMeters = window.windowStartMeters,
-                corridorAdaptiveHorizonMeters = window.horizonMeters,
-                corridorReachesDestination = window.reachesDestination,
-                visibleCorridorItems = window.items,
-            )
-        }
-    }
-
     fun setCorridorLookaheadMeters(lookaheadMeters: Double) {
         _uiState.update { state ->
-            val routeLen = state.activeRoute?.totalDistanceMeters ?: 0.0
-            val window = corridorBuilder.buildAdaptiveWindow(
-                currentRouteDistanceMeters = state.demoProgressMeters,
-                scrollOffsetMeters = state.corridorScrollOffsetMeters,
-                totalRouteLengthMeters = routeLen,
-                items = state.allCorridorItems,
-                enabledTypes = effectiveCorridorTypes(state),
-                maxHorizonMeters = lookaheadMeters,
-            )
-            state.copy(
-                corridorLookaheadMeters = lookaheadMeters,
-                corridorWindowStartMeters = window.windowStartMeters,
-                corridorAdaptiveHorizonMeters = window.horizonMeters,
-                corridorReachesDestination = window.reachesDestination,
-                visibleCorridorItems = window.items,
-            )
+            state.copy(corridorLookaheadMeters = lookaheadMeters)
         }
         persistCurrentState()
     }
@@ -3730,22 +3551,7 @@ class NavigationController(
             } else {
                 state.enabledCorridorTypes + type
             }
-            val routeLen = state.activeRoute?.totalDistanceMeters ?: 0.0
-            val window = corridorBuilder.buildAdaptiveWindow(
-                currentRouteDistanceMeters = state.demoProgressMeters,
-                scrollOffsetMeters = state.corridorScrollOffsetMeters,
-                totalRouteLengthMeters = routeLen,
-                items = state.allCorridorItems,
-                enabledTypes = nextTypes,
-                maxHorizonMeters = state.corridorLookaheadMeters,
-            )
-            state.copy(
-                enabledCorridorTypes = nextTypes,
-                corridorWindowStartMeters = window.windowStartMeters,
-                corridorAdaptiveHorizonMeters = window.horizonMeters,
-                corridorReachesDestination = window.reachesDestination,
-                visibleCorridorItems = window.items,
-            )
+            state.copy(enabledCorridorTypes = nextTypes)
         }
     }
 

@@ -24,8 +24,7 @@ See [ARCHITECTURE_AND_MILESTONES.md](ARCHITECTURE_AND_MILESTONES.md) for the ful
 | --- | --- | --- |
 | `:domain` | Pure Kotlin / JVM | Immutable models, Ports (`IRoutingEngine`, `IMapStyleProvider`, `IPositioningEngine`, `IGuidanceArbiter`, `ITrafficProvider`, `IPoiRepository`, `ICrossingScheduleProvider`, `ISessionRepository`), and pure algorithms (`RouteGeometry`, `RouteMotionSmoother`, `OffRouteDetector`, `GnssOutlierFilter`, `GnssFixAcceptancePolicy`, `ImuTunnelMotionClassifier`, `BearingStabilizer`, `OnRouteTrafficMatcher`, `WaypointProgressTracker`, `CorridorTimelineBuilder`, `RouteBarPresentationPolicy`, `HorizonLodController`). **Zero Android SDK imports.** |
 | `:data` | Kotlin / JVM | Valhalla online/offline routing transports, TomTom Traffic/Search/Geocoding providers, Open-Meteo weather, Swiss OpenData crossing schedules, MapLibre style chains, `SettingsBackupCodec` (JSON clipboard transfer with Saved Places merge), and `SimulatedPositioningEngine`. |
-| `:native-core` | Android Library + CMake / NDK (C++17) | Native engine boundary and JNI kinematics bridge (`NativeCoreBridge.advanceDeadReckoning`, `healthCheck()`). |
-| `:app` | Android Application (Jetpack Compose) | `NavigationController` + decoupled 60 Hz `VehicleMotionFrame` StateFlow, `MapLibreCanvas`, Set 3 HUD (`VeyoNavigationScreen`), `SettingsFlowPanel`, `AndroidGnssPositioningEngine`, `AndroidImuMotionTracker`, offline pack download managers, TTS voice guidance, and drive telemetry logger. |
+| `:app` | Android Application (Jetpack Compose) | `NavigationController` + decoupled 60 Hz `VehicleMotionFrame` StateFlow, `MapLibreCanvas` + `MapLibreBitmaps`, Set 3 HUD (`VeyoNavigationScreen`, `PanelsOverlay`, `RouteBarAndGlyphs`), `SettingsFlowPanel`, Android Auto projection, `AndroidGnssPositioningEngine`, `AndroidImuMotionTracker`, offline pack download managers, TTS voice guidance, and drive telemetry logger. |
 
 ## Local Configuration (`local.properties`)
 

@@ -14,12 +14,9 @@ import com.veyo.nav.data.routing.ValhallaOnlineRoutingEngine
 import com.veyo.nav.data.session.AtomicFileSessionRepository
 import com.veyo.nav.data.traffic.TomTomTrafficProvider
 import com.veyo.nav.diagnostics.DriveTelemetryLogger
-import com.veyo.nav.domain.model.DeadReckoningKinematics
-import com.veyo.nav.domain.model.DeadReckoningStepResult
 import com.veyo.nav.domain.model.RouteMotionSmoother
 import com.veyo.nav.domain.model.RoutingEngineSource
 import com.veyo.nav.guidance.VoiceGuidanceSpeaker
-import com.veyo.nav.nativecore.NativeCoreBridge
 import com.veyo.nav.packs.MapLibreOfflinePackManager
 import com.veyo.nav.packs.RoutingPackDownloadManager
 import com.veyo.nav.positioning.AndroidGnssPositioningEngine
@@ -49,8 +46,6 @@ class VeyoApplication : Application() {
         private set
     lateinit var liveGnssEngine: AndroidGnssPositioningEngine
         private set
-    lateinit var nativeCoreStatus: String
-        private set
 
     private var voiceSpeaker: VoiceGuidanceSpeaker? = null
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -71,15 +66,6 @@ class VeyoApplication : Application() {
         liveGnssEngine = AndroidGnssPositioningEngine(applicationContext)
         val speaker = VoiceGuidanceSpeaker(applicationContext)
         voiceSpeaker = speaker
-
-        val nativeKinematics = DeadReckoningKinematics { dist, speed, accel, dt, outage, total ->
-            val res = NativeCoreBridge.advanceDeadReckoning(dist, speed, accel, dt, outage, total)
-            DeadReckoningStepResult(
-                nextDistanceMeters = res[0],
-                nextSpeedMps = res[1],
-                confidence = res[2],
-            )
-        }
 
         val sessionFile = File(filesDir, "veyo_session.properties")
         var offlineTransportRef: ValhallaMobileTransport? = null
@@ -154,11 +140,10 @@ class VeyoApplication : Application() {
             motionSmoother = RouteMotionSmoother(pipelineLatencySeconds = 0.45),
             imuMotionCueProvider = { liveGnssEngine.imuTracker.currentMotionCue },
             imuYawRateProvider = { liveGnssEngine.imuTracker.currentYawRateDegPerSec },
-            simulator = SimulatedPositioningEngine(kinematics = nativeKinematics),
+            simulator = SimulatedPositioningEngine(),
         )
 
         telemetryLogger.start { controller.telemetrySnapshot() }
-        nativeCoreStatus = NativeCoreBridge.healthCheck()
 
         // Automatically switch map tiles to installed offline OpenFreeMap pack when offline
         appScope.launch {

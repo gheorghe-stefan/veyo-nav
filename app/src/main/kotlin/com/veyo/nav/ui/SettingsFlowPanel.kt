@@ -404,7 +404,6 @@ fun SettingsFlowPanel(
     state: NavigationUiState,
     initialScreen: SettingsScreen,
     appVersion: String,
-    nativeCoreStatus: String,
     powerSnapshot: PowerDiagnosticsSnapshot,
     onDumpThreads: () -> Unit,
     onResetNetworkCounters: () -> Unit = {},
@@ -644,7 +643,6 @@ fun SettingsFlowPanel(
                     state = state,
                     draft = draft,
                     appVersion = appVersion,
-                    nativeCoreStatus = nativeCoreStatus,
                     powerSnapshot = powerSnapshot,
                     onDumpThreads = onDumpThreads,
                     onResetNetworkCounters = onResetNetworkCounters,
@@ -2036,7 +2034,6 @@ private fun ServicesAndOtherScreen(
     state: NavigationUiState,
     draft: SettingsDraft,
     appVersion: String,
-    nativeCoreStatus: String,
     powerSnapshot: PowerDiagnosticsSnapshot,
     onDumpThreads: () -> Unit,
     onResetNetworkCounters: () -> Unit,
@@ -2348,7 +2345,7 @@ private fun ServicesAndOtherScreen(
             SectionTitle("About Veyo")
             Spacer(Modifier.height(4.dp))
             Text(
-                text = "Veyo v$appVersion • $nativeCoreStatus",
+                text = "Veyo v$appVersion • Kotlin + Valhalla",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

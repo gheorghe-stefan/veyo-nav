@@ -12,7 +12,7 @@ data class DeadReckoningStepResult(
 )
 
 /**
- * Pluggable kinematics solver (pure Kotlin default; backed by C++17 JNI in `:native-core` on Android).
+ * Pluggable kinematics solver (pure Kotlin default).
  */
 fun interface DeadReckoningKinematics {
     fun advance(

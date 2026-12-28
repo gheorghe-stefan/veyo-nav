@@ -20,5 +20,4 @@ include(
     ":app",
     ":domain",
     ":data",
-    ":native-core",
 )
