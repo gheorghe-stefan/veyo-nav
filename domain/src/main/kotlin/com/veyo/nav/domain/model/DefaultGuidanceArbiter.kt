@@ -42,18 +42,19 @@ class DefaultGuidanceArbiter(
         val projection = RouteGeometry.projectOntoRoute(route, position.location)
         val alongMeters = projection.alongTrackMeters
 
-        // Find the next upcoming maneuver ahead of our current along-track position.
+        // Find the next upcoming maneuver strictly ahead of our current along-track position.
+        // Do NOT stop on intermediate leg ARRIVE steps from multi-waypoint routes.
         val nextIndex = route.steps.indexOfFirst { step ->
-            step.distanceFromStartMeters > alongMeters + 12.0 ||
-                step.maneuver == ManeuverType.ARRIVE
+            step.distanceFromStartMeters > alongMeters + 12.0
         }.takeIf { it >= 0 } ?: route.steps.lastIndex
 
         val step = route.steps[nextIndex]
+        val isFinalStep = nextIndex == route.steps.lastIndex
         val distanceToManeuver = (step.distanceFromStartMeters - alongMeters).coerceAtLeast(0.0)
         // Use the approach road's speed limit (the road we are currently driving on), not the road we turn onto.
         val approachStep = route.steps.getOrNull(nextIndex - 1)
         val roadSpeedKmh = approachStep?.speedLimitKmh?.toDouble() ?: (position.speedMps * 3.6)
-        val stage = classifyStage(step.maneuver, distanceToManeuver, roadSpeedKmh)
+        val stage = classifyStage(step.maneuver, distanceToManeuver, roadSpeedKmh, isFinalStep)
 
         val nextStep = route.steps.getOrNull(nextIndex + 1)
         val mergedHint = if (
@@ -138,8 +139,9 @@ class DefaultGuidanceArbiter(
         maneuver: ManeuverType,
         distanceMeters: Double,
         roadSpeedKmh: Double,
+        isFinalStep: Boolean,
     ): PromptStage {
-        if (maneuver == ManeuverType.ARRIVE && distanceMeters <= 35.0) return PromptStage.ARRIVE
+        if (isFinalStep && maneuver == ManeuverType.ARRIVE && distanceMeters <= 35.0) return PromptStage.ARRIVE
         val t = thresholdsForSpeed(roadSpeedKmh)
         return when {
             distanceMeters <= t.actionMeters -> PromptStage.ACTION_80M

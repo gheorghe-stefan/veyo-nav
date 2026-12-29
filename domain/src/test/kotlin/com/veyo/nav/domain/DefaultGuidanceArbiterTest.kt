@@ -132,4 +132,36 @@ class DefaultGuidanceArbiterTest {
         assertNotNull(cityFar)
         assertFalse(cityFar!!.shouldSpeak)
     }
+
+    @Test
+    fun `does not get stuck on intermediate ARRIVE step in multi-waypoint route`() {
+        val start = GeoPoint(47.3860, 9.5178)
+        val wp = RouteGeometry.offsetPointMeters(start, northMeters = 500.0, eastMeters = 0.0)
+        val nextTurn = RouteGeometry.offsetPointMeters(wp, northMeters = 500.0, eastMeters = 0.0)
+        val end = RouteGeometry.offsetPointMeters(nextTurn, northMeters = 0.0, eastMeters = 500.0)
+        val route = Route(
+            id = "multi-leg",
+            summary = "Multi-leg route",
+            totalDistanceMeters = 1_500.0,
+            estimatedDurationSeconds = 120L,
+            geometry = listOf(start, wp, nextTurn, end),
+            steps = listOf(
+                RouteStep(0.0, 500.0, ManeuverType.DEPART, speedLimitKmh = 50),
+                RouteStep(500.0, 0.0, ManeuverType.ARRIVE, instructionHint = "Arrive at waypoint", speedLimitKmh = 50),
+                RouteStep(500.0, 500.0, ManeuverType.DEPART, speedLimitKmh = 50),
+                RouteStep(1_000.0, 500.0, ManeuverType.RIGHT, instructionHint = "Turn right onto Main St", speedLimitKmh = 50),
+                RouteStep(1_500.0, 0.0, ManeuverType.ARRIVE, instructionHint = "Arrive", speedLimitKmh = 50),
+            ),
+        )
+        val arbiter = DefaultGuidanceArbiter()
+        val pastWaypoint = RouteGeometry.offsetPointMeters(start, northMeters = 650.0, eastMeters = 0.0)
+        val instr = arbiter.evaluate(
+            route = route,
+            position = FusedPosition(pastWaypoint, 14.0, 0.0, 5.0, 1.0, PositionSource.GNSS, 1_000L),
+            nowEpochMs = 1_000L,
+        )
+        assertNotNull(instr)
+        assertTrue(instr!!.maneuver == ManeuverType.RIGHT, "Expected RIGHT after waypoint, got: ${instr.maneuver} (${instr.displayText})")
+        assertTrue(instr.displayText.contains("Main St"), "Got: ${instr.displayText}")
+    }
 }
