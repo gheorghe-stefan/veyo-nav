@@ -22,6 +22,7 @@ on:
           - balkans-corridor
           - denmark-south-sweden
           - nordics-south
+          - nordics-north-finland
           - all-europe
   schedule:
     # Monthly refresh on the 1st of each month at 03:00 UTC
@@ -239,6 +240,12 @@ jobs:
             build_pack "nordics-south" "4.80,57.50,18.50,63.50" \
               "https://download.geofabrik.de/europe/norway-latest.osm.pbf" \
               "https://download.geofabrik.de/europe/sweden-latest.osm.pbf"
+          fi
+          if want "nordics-north-finland"; then
+            build_pack "nordics-north-finland" "10.50,59.80,31.60,71.20" \
+              "https://download.geofabrik.de/europe/norway-latest.osm.pbf" \
+              "https://download.geofabrik.de/europe/sweden-latest.osm.pbf" \
+              "https://download.geofabrik.de/europe/finland-latest.osm.pbf"
           fi
 
           sudo rm -rf /tmp/osm/cache

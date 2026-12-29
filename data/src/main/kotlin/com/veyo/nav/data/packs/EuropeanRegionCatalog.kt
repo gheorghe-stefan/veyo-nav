@@ -334,6 +334,8 @@ object EuropeanRegionCatalog {
             minZoom = 4.0,
             maxZoom = 10.0,
             group = "Scandinavia",
+            routingTarFileName = "nordics-north-finland-valhalla.tar",
+            routingEstimatedSizeMb = 290L,
         ),
     )
 }
