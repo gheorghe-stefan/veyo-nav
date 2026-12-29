@@ -270,9 +270,22 @@ internal fun CorridorRailOverlay(
     }
 
     val vehicleTrackDp = track.distanceToTrackDp(currentRouteDistanceMeters).toFloat()
-    val nearestUpcomingMeters = track.nodes
-        .firstOrNull { it.item.routeDistanceMeters >= currentRouteDistanceMeters }
-        ?.let { (it.item.routeDistanceMeters - currentRouteDistanceMeters).coerceAtLeast(0.0) }
+    val nextRelevantNode = track.nodes.firstOrNull { node ->
+        val endM = node.item.routeDistanceMeters + node.item.lengthMeters.coerceAtLeast(0.0)
+        endM > currentRouteDistanceMeters
+    }
+    val bottomDistanceMeters: Double = if (nextRelevantNode != null) {
+        val startM = nextRelevantNode.item.routeDistanceMeters
+        val endM = startM + nextRelevantNode.item.lengthMeters.coerceAtLeast(0.0)
+        if (currentRouteDistanceMeters >= startM && endM > currentRouteDistanceMeters) {
+            (endM - currentRouteDistanceMeters).coerceAtLeast(0.0)
+        } else {
+            (startM - currentRouteDistanceMeters).coerceAtLeast(0.0)
+        }
+    } else {
+        (totalRouteLengthMeters - currentRouteDistanceMeters).coerceAtLeast(0.0)
+    }
+    val bottomIndicatorColor: Color? = nextRelevantNode?.let { corridorAccentColor(it.item.type) }
 
     Surface(
         shape = RoundedCornerShape(22.dp),
@@ -714,19 +727,32 @@ internal fun CorridorRailOverlay(
                                 }
                             },
                     ) {
-                        Text(
-                            text = if (isScrolled) {
-                                "+${RouteBarPresentationPolicy.formatDistance(scrolledAheadMeters)}"
-                            } else {
-                                nearestUpcomingMeters?.let { RouteBarPresentationPolicy.formatDistance(it) } ?: "—"
-                            },
-                            fontSize = if (wideMode) 14.sp else 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            softWrap = false,
-                            color = if (isScrolled) VeyoHudCyanGlow else Color.White,
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
                             modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
-                        )
+                        ) {
+                            if (!isScrolled && bottomIndicatorColor != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(bottomIndicatorColor),
+                                )
+                            }
+                            Text(
+                                text = if (isScrolled) {
+                                    "+${RouteBarPresentationPolicy.formatDistance(scrolledAheadMeters)}"
+                                } else {
+                                    RouteBarPresentationPolicy.formatDistance(bottomDistanceMeters)
+                                },
+                                fontSize = if (wideMode) 13.sp else 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false,
+                                color = if (isScrolled) VeyoHudCyanGlow else Color.White,
+                            )
+                        }
                     }
                 }
             }
