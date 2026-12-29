@@ -1590,7 +1590,7 @@ class NavigationController(
                 incident = incident,
                 detourRoute = detourResult.primary,
                 timeSavedSeconds = 660L, // ~11 min saved
-                remainingCountdownSeconds = 5,
+                remainingCountdownSeconds = 30,
             )
             startDetourCountdown(proposal)
         }
@@ -1635,8 +1635,31 @@ class NavigationController(
 
     private fun startDetourCountdown(proposal: DetourProposal) {
         detourCountdownJob?.cancel()
-        // Add a DIVERSION icon onto the TomTom Route Bar at the detour branch point
-        _uiState.update { it.copy(detourProposal = proposal) }
+        // Frame BOTH the original affected route section and the proposed detour centered on screen
+        val currentState = _uiState.value
+        val focusPoints = buildList {
+            fun addSampled(pts: List<GeoPoint>) {
+                if (pts.isEmpty()) return
+                val step = (pts.size / 40).coerceAtLeast(1)
+                var i = 0
+                while (i < pts.size) {
+                    add(pts[i])
+                    i += step
+                }
+                if (last() != pts.last()) add(pts.last())
+            }
+            currentState.activeRoute?.geometry?.let { addSampled(it) }
+            addSampled(proposal.detourRoute.geometry)
+            add(proposal.incident.location)
+        }
+        _uiState.update {
+            it.copy(
+                detourProposal = proposal,
+                isCameraFollowing = false,
+                cameraFocusBounds = focusPoints,
+                cameraFocusRequestId = it.cameraFocusRequestId + 1L,
+            )
+        }
         detourCountdownJob = scope.launch {
             var remaining = proposal.remainingCountdownSeconds
             while (remaining > 0) {
@@ -1689,6 +1712,9 @@ class NavigationController(
                 alternativeRoutes = emptyList(),
                 plannedRouteSlots = listOf(detour),
                 detourProposal = null,
+                cameraFocusBounds = emptyList(),
+                isCameraFollowing = it.isActivelyNavigating,
+                cameraCenterRequestId = if (it.isActivelyNavigating) it.cameraCenterRequestId + 1L else it.cameraCenterRequestId,
                 activeTrafficIncidents = emptyList(),
                 allCorridorItems = projected,
                 corridorScrollOffsetMeters = 0.0,
@@ -1705,6 +1731,9 @@ class NavigationController(
         _uiState.update {
             it.copy(
                 detourProposal = null,
+                cameraFocusBounds = emptyList(),
+                isCameraFollowing = it.isActivelyNavigating,
+                cameraCenterRequestId = if (it.isActivelyNavigating) it.cameraCenterRequestId + 1L else it.cameraCenterRequestId,
                 statusBanner = "Staying on current route",
             )
         }
@@ -2216,7 +2245,11 @@ class NavigationController(
 
                     val state = _uiState.value
                     val dest = state.destination
-                    if (dest != null && autoClosureRerouteAttempts < 2 && !state.isRouting) {
+                    val isUserInspectingMap = state.pendingMapTap != null ||
+                        state.selectedCorridorItem != null ||
+                        state.selectedMapIncident != null ||
+                        state.detourProposal != null
+                    if (dest != null && autoClosureRerouteAttempts < 2 && !state.isRouting && !isUserInspectingMap) {
                         val blocking = blockingRoadClosuresOnRoute(
                             route = route,
                             incidents = incidents,
@@ -2459,7 +2492,7 @@ class NavigationController(
                         incident = jam,
                         detourRoute = detourResult.primary,
                         timeSavedSeconds = decision.estimatedSavedSeconds,
-                        remainingCountdownSeconds = 5,
+                        remainingCountdownSeconds = 30,
                     ),
                 )
             }

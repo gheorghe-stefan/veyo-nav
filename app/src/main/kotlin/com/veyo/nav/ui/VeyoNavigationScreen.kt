@@ -288,7 +288,7 @@ fun VeyoNavigationScreen(
                 pendingMapTapPoi = state.pendingMapTapPoi,
                 pendingMapTapSavedPlace = state.pendingMapTapSavedPlace,
                 activeRoute = state.activeRoute,
-                alternativeRoutes = state.alternativeRoutes,
+                alternativeRoutes = state.detourProposal?.detourRoute?.let { listOf(it) } ?: state.alternativeRoutes,
                 trafficIncidents = state.allDisplayTrafficIncidents,
                 panPois = state.mapPanPois,
                 savedPlaces = state.savedPlaces,
@@ -877,6 +877,13 @@ private fun PortraitHudOverlay(
                 )
             }
 
+            if (state.activeRoute != null && state.isActivelyNavigating) {
+                ActiveStretchBanner(
+                    allCorridorItems = state.allCorridorItems,
+                    currentProgressMeters = state.demoProgressMeters,
+                )
+            }
+
             val proposal = state.detourProposal
             if (proposal != null) {
                 DetourProposalCard(
@@ -973,6 +980,7 @@ private fun PortraitHudOverlay(
                     hasActiveRoute = state.activeRoute != null,
                     onAvoid = controller::avoidSelectedMapIncident,
                     onDismiss = controller::dismissSelectedMapIncident,
+                    modifier = Modifier.align(Alignment.End),
                 )
             } else if (selectedCorridor != null) {
                 CorridorEventDetailCard(
@@ -983,6 +991,7 @@ private fun PortraitHudOverlay(
                     onBackToOverview = controller::returnToRouteOverview,
                     onAddStop = controller::addSelectedCorridorItemAsStop,
                     onDismiss = controller::dismissSelectedCorridorItem,
+                    modifier = Modifier.align(Alignment.End),
                 )
             } else if (tapped != null) {
                 MapTapActionMenu(
@@ -1097,6 +1106,12 @@ private fun LandscapeHudOverlay(
                             instruction = activeInstruction,
                         )
                     }
+                    if (state.activeRoute != null && state.isActivelyNavigating) {
+                        ActiveStretchBanner(
+                            allCorridorItems = state.allCorridorItems,
+                            currentProgressMeters = state.demoProgressMeters,
+                        )
+                    }
                     val proposal = state.detourProposal
                     if (proposal != null) {
                         DetourProposalCard(
@@ -1155,6 +1170,7 @@ private fun LandscapeHudOverlay(
                         hasActiveRoute = state.activeRoute != null,
                         onAvoid = controller::avoidSelectedMapIncident,
                         onDismiss = controller::dismissSelectedMapIncident,
+                        modifier = Modifier.align(Alignment.End),
                     )
                 } else if (selectedCorridor != null) {
                     CorridorEventDetailCard(
@@ -1165,6 +1181,7 @@ private fun LandscapeHudOverlay(
                         onBackToOverview = controller::returnToRouteOverview,
                         onAddStop = controller::addSelectedCorridorItemAsStop,
                         onDismiss = controller::dismissSelectedCorridorItem,
+                        modifier = Modifier.align(Alignment.End),
                     )
                 } else if (tapped != null) {
                     MapTapActionMenu(
@@ -1494,41 +1511,63 @@ private fun TopRightEtaRibbon(
     onOpenOverview: () -> Unit,
 ) {
     val activeRoute = state.activeRoute ?: return
-    val wpRouteDist = state.nextWaypointRouteDistanceMeters
-    val hasWaypoint = state.intermediateWaypoints.isNotEmpty() &&
-        wpRouteDist != null &&
-        wpRouteDist > state.demoProgressMeters
-    var showWaypointEta by rememberSaveable(activeRoute.id) { mutableStateOf(true) }
-    val effectiveShowWaypoint = hasWaypoint && showWaypointEta
+    val allWaypointDistances = remember(activeRoute.id, state.intermediateWaypoints) {
+        state.intermediateWaypoints.mapIndexed { idx, wp ->
+            val dist = RouteGeometry.projectOntoRoute(activeRoute, wp).alongTrackMeters
+            val label = state.intermediateWaypointLabels.getOrNull(idx)?.takeIf { it.isNotBlank() } ?: "Stop ${idx + 1}"
+            Triple(idx + 1, label, dist)
+        }
+    }
+    val aheadWaypoints = allWaypointDistances.filter { it.third > state.demoProgressMeters + 30.0 }
+    val hasWaypoints = aheadWaypoints.isNotEmpty()
+    // Target index: 0..aheadWaypoints.lastIndex = waypoints, aheadWaypoints.size = Final Destination
+    var etaTargetIdx by rememberSaveable(activeRoute.id) { mutableIntStateOf(0) }
+    val totalTargets = aheadWaypoints.size + 1
+    val safeIdx = etaTargetIdx.coerceIn(0, aheadWaypoints.size)
+    val showingWaypoint = hasWaypoints && safeIdx < aheadWaypoints.size
 
-    val destDistM = state.remainingDistanceMeters.coerceAtLeast(0.0)
-    val destDurationSec = if (activeRoute.totalDistanceMeters > 1.0) {
-        val ratio = (destDistM / activeRoute.totalDistanceMeters).coerceIn(0.0, 1.0)
+    fun durationForMeters(meters: Double): Long = if (activeRoute.totalDistanceMeters > 1.0) {
+        val ratio = (meters / activeRoute.totalDistanceMeters).coerceIn(0.0, 1.0)
         (activeRoute.estimatedDurationSeconds * ratio).toLong().coerceAtLeast(60L)
     } else {
         activeRoute.estimatedDurationSeconds
     }
-    val wpDistM = if (hasWaypoint) (wpRouteDist!! - state.demoProgressMeters).coerceAtLeast(0.0) else 0.0
-    val wpDurationSec = if (hasWaypoint && activeRoute.totalDistanceMeters > 1.0) {
-        val ratio = (wpDistM / activeRoute.totalDistanceMeters).coerceIn(0.0, 1.0)
-        (activeRoute.estimatedDurationSeconds * ratio).toLong().coerceAtLeast(60L)
-    } else {
-        60L
-    }
 
-    val primaryDistM = if (effectiveShowWaypoint) wpDistM else destDistM
-    val primaryDurationSec = if (effectiveShowWaypoint) wpDurationSec else destDurationSec
-    val primaryEtaText = remember(primaryDurationSec) { formatEtaClock(primaryDurationSec) }
-    val wpBadgeText = shortEtaTargetLabel(state.intermediateWaypointLabels.firstOrNull(), "STOP 1")
+    val destDistM = state.remainingDistanceMeters.coerceAtLeast(0.0)
+    val destDurationSec = durationForMeters(destDistM)
     val destBadgeText = shortEtaTargetLabel(state.destinationLabel, "DEST")
-    val primaryBadgeText = if (effectiveShowWaypoint) wpBadgeText else destBadgeText
-    val primaryBadgeColor = if (effectiveShowWaypoint) Color(0xFFF59E0B) else Color(0xFF0EA5E9)
 
-    val secondaryLine = if (hasWaypoint) {
-        if (effectiveShowWaypoint) {
-            "$destBadgeText ${formatEtaClock(destDurationSec)} • ${formatDistance(destDistM)}"
+    val primaryDistM: Double
+    val primaryDurationSec: Long
+    val primaryBadgeText: String
+    if (showingWaypoint) {
+        val (_, wpLabel, wpRouteDist) = aheadWaypoints[safeIdx]
+        primaryDistM = (wpRouteDist - state.demoProgressMeters).coerceAtLeast(0.0)
+        primaryDurationSec = durationForMeters(primaryDistM)
+        val shortName = shortEtaTargetLabel(wpLabel, "STOP ${safeIdx + 1}")
+        primaryBadgeText = if (aheadWaypoints.size > 1) {
+            "WP ${safeIdx + 1}/${aheadWaypoints.size} • $shortName"
         } else {
-            "$wpBadgeText ${formatEtaClock(wpDurationSec)} • ${formatDistance(wpDistM)}"
+            shortName
+        }
+    } else {
+        primaryDistM = destDistM
+        primaryDurationSec = destDurationSec
+        primaryBadgeText = if (hasWaypoints) "FINAL • $destBadgeText" else destBadgeText
+    }
+    val primaryEtaText = remember(primaryDurationSec) { formatEtaClock(primaryDurationSec) }
+    val primaryBadgeColor = if (showingWaypoint) Color(0xFFF59E0B) else Color(0xFF0EA5E9)
+
+    val secondaryLine = if (hasWaypoints) {
+        val nextIdx = (safeIdx + 1) % totalTargets
+        if (nextIdx < aheadWaypoints.size) {
+            val (_, nextLabel, nextRouteDist) = aheadWaypoints[nextIdx]
+            val nextDistM = (nextRouteDist - state.demoProgressMeters).coerceAtLeast(0.0)
+            val nextDur = durationForMeters(nextDistM)
+            val shortNext = shortEtaTargetLabel(nextLabel, "STOP ${nextIdx + 1}")
+            "WP ${nextIdx + 1}/${aheadWaypoints.size} $shortNext • ${formatEtaClock(nextDur)} • ${formatDistance(nextDistM)}"
+        } else {
+            "$destBadgeText ${formatEtaClock(destDurationSec)} • ${formatDistance(destDistM)}"
         }
     } else {
         null
@@ -1539,14 +1578,14 @@ private fun TopRightEtaRibbon(
         color = VeyoHudGlassBg,
         border = BorderStroke(
             1.2.dp,
-            if (effectiveShowWaypoint) Color(0xFFF59E0B).copy(alpha = 0.65f) else VeyoHudGlassBorder,
+            if (showingWaypoint) Color(0xFFF59E0B).copy(alpha = 0.65f) else VeyoHudGlassBorder,
         ),
         shadowElevation = 10.dp,
         modifier = Modifier
             .clip(RoundedCornerShape(22.dp))
             .clickable {
-                if (hasWaypoint) {
-                    showWaypointEta = !showWaypointEta
+                if (hasWaypoints) {
+                    etaTargetIdx = (safeIdx + 1) % totalTargets
                 } else {
                     onOpenOverview()
                 }
@@ -1586,7 +1625,7 @@ private fun TopRightEtaRibbon(
                     text = formatDuration(primaryDurationSec),
                     fontSize = 22.sp,
                     fontWeight = FontWeight.ExtraBold,
-                    color = if (effectiveShowWaypoint) Color(0xFFFBBF24) else Color(0xFF34D399),
+                    color = if (showingWaypoint) Color(0xFFFBBF24) else Color(0xFF34D399),
                     maxLines = 1,
                 )
                 Text(
@@ -2759,29 +2798,51 @@ private fun DetourProposalCard(
     onAccept: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val savedMin = (proposal.timeSavedSeconds / 60L).coerceAtLeast(1L)
+    val progress = (proposal.remainingCountdownSeconds / 30f).coerceIn(0f, 1f)
     Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = Color(0xFF7F1D1D).copy(alpha = 0.96f),
+        shape = RoundedCornerShape(18.dp),
+        color = VeyoHudGlassBg,
         contentColor = Color.White,
-        border = BorderStroke(1.dp, Color(0xFFFCA5A5).copy(alpha = 0.65f)),
-        shadowElevation = 8.dp,
+        border = BorderStroke(1.3.dp, Color(0xFF34D399).copy(alpha = 0.65f)),
+        shadowElevation = 12.dp,
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text(
-                text = "${proposal.incident.description} • Detour saves ~${(proposal.timeSavedSeconds / 60L).coerceAtLeast(1L)} min",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold,
-                color = Color.White,
-            )
-            LinearProgressIndicator(
-                progress = { (proposal.remainingCountdownSeconds / 5f).coerceIn(0f, 1f) },
-                color = Color(0xFF34D399),
-                trackColor = Color.White.copy(alpha = 0.25f),
+            Row(
                 modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = proposal.incident.description,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFFFBBF24),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "Detour saves ~$savedMin min • auto-OK in ${proposal.remainingCountdownSeconds}s",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color(0xFF34D399),
+                        maxLines = 1,
+                    )
+                }
+            }
+            LinearProgressIndicator(
+                progress = { progress },
+                color = Color(0xFF34D399),
+                trackColor = Color.White.copy(alpha = 0.16f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(3.dp)
+                    .clip(RoundedCornerShape(2.dp)),
             )
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -2789,15 +2850,22 @@ private fun DetourProposalCard(
             ) {
                 Button(
                     onClick = onAccept,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFF059669),
+                        contentColor = Color.White,
+                    ),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                     modifier = Modifier.weight(1f),
                 ) {
-                    Text("Take Detour (${proposal.remainingCountdownSeconds}s)")
+                    Text("OK (${proposal.remainingCountdownSeconds}s)", fontWeight = FontWeight.Bold)
                 }
                 OutlinedButton(
                     onClick = onDismiss,
-                    modifier = Modifier.weight(1f),
+                    border = BorderStroke(1.dp, VeyoHudGlassBorder),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.weight(0.85f),
                 ) {
-                    Text("Keep Current", color = Color.White)
+                    Text("Cancel", color = Color(0xFFE2E8F0))
                 }
             }
         }
@@ -3342,8 +3410,16 @@ private fun MapTapActionMenu(
     onDeleteSavedPlace: (SavedPlace) -> Unit = {},
     onDismiss: () -> Unit,
 ) {
+    val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val btnPadding = if (isLandscape) {
+        PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+    } else {
+        ButtonDefaults.ContentPadding
+    }
+    val btnHeightMod = if (isLandscape) Modifier.heightIn(min = 34.dp) else Modifier
+
     Surface(
-        shape = RoundedCornerShape(22.dp),
+        shape = RoundedCornerShape(if (isLandscape) 16.dp else 22.dp),
         color = VeyoHudGlassBg,
         contentColor = Color(0xFFE2E8F0),
         border = BorderStroke(
@@ -3354,8 +3430,11 @@ private fun MapTapActionMenu(
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(
+                horizontal = if (isLandscape) 10.dp else 12.dp,
+                vertical = if (isLandscape) 7.dp else 12.dp,
+            ),
+            verticalArrangement = Arrangement.spacedBy(if (isLandscape) 5.dp else 8.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -3526,15 +3605,52 @@ private fun MapTapActionMenu(
                 ) {
                     Button(
                         onClick = onRouteHere,
-                        modifier = Modifier.weight(1f),
+                        contentPadding = btnPadding,
+                        modifier = Modifier.weight(1f).then(btnHeightMod),
                     ) {
-                        Text("Route here")
+                        Text("Route here", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     OutlinedButton(
                         onClick = onSetAsStart,
-                        modifier = Modifier.weight(1f),
+                        contentPadding = btnPadding,
+                        modifier = Modifier.weight(1f).then(btnHeightMod),
                     ) {
-                        Text("Set as start")
+                        Text("Set as start", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            } else if (isLandscape) {
+                // Single crisp row of 4 buttons in landscape so nothing is ever vertically clipped
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Button(
+                        onClick = onAddStop,
+                        contentPadding = btnPadding,
+                        modifier = Modifier.weight(1.2f).then(btnHeightMod),
+                    ) {
+                        Text("Add stop (A→C→B)", fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Button(
+                        onClick = onExtendDestination,
+                        contentPadding = btnPadding,
+                        modifier = Modifier.weight(1.2f).then(btnHeightMod),
+                    ) {
+                        Text("End here (A→B→C)", fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    OutlinedButton(
+                        onClick = onRouteHere,
+                        contentPadding = btnPadding,
+                        modifier = Modifier.weight(0.95f).then(btnHeightMod),
+                    ) {
+                        Text("Direct (A→C)", fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    OutlinedButton(
+                        onClick = onSetAsStart,
+                        contentPadding = btnPadding,
+                        modifier = Modifier.weight(0.85f).then(btnHeightMod),
+                    ) {
+                        Text("Start here", fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             } else {
@@ -3546,13 +3662,13 @@ private fun MapTapActionMenu(
                         onClick = onAddStop,
                         modifier = Modifier.weight(1f),
                     ) {
-                        Text("Add stop (A→C→B)")
+                        Text("Add stop (A→C→B)", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     Button(
                         onClick = onExtendDestination,
                         modifier = Modifier.weight(1f),
                     ) {
-                        Text("End here (A→B→C)")
+                        Text("End here (A→B→C)", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
                 Row(
@@ -3563,13 +3679,13 @@ private fun MapTapActionMenu(
                         onClick = onRouteHere,
                         modifier = Modifier.weight(1f),
                     ) {
-                        Text("Direct (A→C)")
+                        Text("Direct (A→C)", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     OutlinedButton(
                         onClick = onSetAsStart,
                         modifier = Modifier.weight(1f),
                     ) {
-                        Text("Set as start")
+                        Text("Set as start", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }

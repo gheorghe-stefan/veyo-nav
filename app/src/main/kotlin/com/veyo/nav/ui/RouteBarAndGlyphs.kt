@@ -1551,34 +1551,59 @@ internal fun TomTomCorridorBadge(
 }
 
 @Composable
-internal fun TrafficIncidentDetailCard(
-    incident: TrafficIncident,
-    hasActiveRoute: Boolean,
-    onAvoid: () -> Unit,
-    onDismiss: () -> Unit,
+/**
+ * Semi-permanent HUD pill displayed while driving inside a Tunnel, Traffic/Roadworks stretch,
+ * Ferry, or Car Train — shows name, remaining distance, and live progress bar, and disappears
+ * automatically upon exiting the stretch.
+ */
+internal fun ActiveStretchBanner(
+    allCorridorItems: List<CorridorTimelineItem>,
+    currentProgressMeters: Double,
+    modifier: Modifier = Modifier,
 ) {
-    val hazardKind = incident.resolvedHazardKind
-    val accentColor = hazardAccentColor(hazardKind)
-    val categoryTitle = incident.categoryLabel ?: when (incident.severity) {
-        TrafficSeverity.CLOSED -> "Road Closed"
-        TrafficSeverity.SEVERE -> "Severe Traffic"
-        TrafficSeverity.MODERATE -> "Traffic Delay"
-        TrafficSeverity.LOW -> "Minor Traffic"
+    val activeItem = allCorridorItems.firstOrNull { item ->
+        val isStretchType = item.type == CorridorItemType.TUNNEL ||
+            item.type == CorridorItemType.TRAFFIC ||
+            item.type == CorridorItemType.CLOSED_LANE ||
+            item.type == CorridorItemType.FERRY ||
+            item.type == CorridorItemType.CAR_TRAIN
+        isStretchType &&
+            item.lengthMeters >= 50.0 &&
+            currentProgressMeters >= item.routeDistanceMeters &&
+            currentProgressMeters < (item.routeDistanceMeters + item.lengthMeters)
+    } ?: return
+
+    val remainingMeters = (activeItem.routeDistanceMeters + activeItem.lengthMeters - currentProgressMeters)
+        .coerceAtLeast(0.0)
+    val fraction = ((currentProgressMeters - activeItem.routeDistanceMeters) / activeItem.lengthMeters)
+        .toFloat()
+        .coerceIn(0f, 1f)
+    val accent = activeItem.hazardKind?.let { hazardAccentColor(it) } ?: corridorAccentColor(activeItem.type)
+    val glyph = activeItem.hazardKind?.let { hazardGlyph(it) } ?: when (activeItem.type) {
+        CorridorItemType.TUNNEL -> Set3NeonGlyph.TUNNEL
+        CorridorItemType.CAR_TRAIN, CorridorItemType.FERRY -> Set3NeonGlyph.CAR_TRAIN
+        CorridorItemType.CLOSED_LANE -> Set3NeonGlyph.ROAD_CLOSED
+        else -> Set3NeonGlyph.TRAFFIC_QUEUE
+    }
+    val title = activeItem.label.takeIf { it.isNotBlank() } ?: when (activeItem.type) {
+        CorridorItemType.TUNNEL -> "Tunnel"
+        CorridorItemType.CAR_TRAIN -> "Car Train"
+        CorridorItemType.FERRY -> "Ferry"
+        CorridorItemType.CLOSED_LANE -> "Roadworks"
+        else -> "Traffic"
     }
 
     Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.97f),
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        border = BorderStroke(1.5.dp, accentColor),
+        shape = RoundedCornerShape(14.dp),
+        color = VeyoHudGlassBg,
+        contentColor = Color.White,
+        border = BorderStroke(1.1.dp, accent.copy(alpha = 0.65f)),
         shadowElevation = 8.dp,
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
     ) {
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1587,71 +1612,123 @@ internal fun TrafficIncidentDetailCard(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
                     modifier = Modifier.weight(1f),
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = accentColor,
-                        contentColor = if (incident.severity == TrafficSeverity.LOW) Color.Black else Color.White,
-                    ) {
-                        Text(
-                            text = categoryTitle,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                        )
-                    }
-                    if (incident.delaySeconds >= 60L) {
-                        Text(
-                            text = "+${incident.delaySeconds / 60L} min",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = accentColor,
-                        )
-                    }
-                }
-                IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier.size(32.dp),
-                ) {
-                    Icon(Icons.Default.Close, contentDescription = "Close incident")
-                }
-            }
-
-            Text(
-                text = incident.description,
-                style = MaterialTheme.typography.bodySmall,
-                fontWeight = FontWeight.SemiBold,
-            )
-
-            val meta = buildList {
-                if (incident.lengthMeters > 0.0) add("Stretch ${formatDistance(incident.lengthMeters)}")
-                incident.routeDistanceMeters?.let { add("At ${formatDistance(it)} along route") }
-                if (incident.isPersistentHazard) add("Persistent hazard / closure")
-            }.joinToString(" • ")
-            if (meta.isNotBlank()) {
-                Text(
-                    text = meta,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-
-            if (hasActiveRoute) {
-                Button(
-                    onClick = onAvoid,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = Color(0xFFDC2626),
-                        contentColor = Color.White,
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
+                    Set3NeonGlyphCanvas(
+                        glyph = glyph,
+                        accentColor = accent,
+                        modifier = Modifier.size(18.dp),
+                    )
                     Text(
-                        text = if (incident.severity == TrafficSeverity.CLOSED) "Avoid closure" else "Avoid this incident",
-                        fontWeight = FontWeight.SemiBold,
+                        text = title,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
+                Text(
+                    text = "${formatDistance(remainingMeters)} left",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = accent,
+                    maxLines = 1,
+                )
+            }
+            LinearProgressIndicator(
+                progress = { fraction },
+                color = accent,
+                trackColor = Color.White.copy(alpha = 0.14f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(3.dp)
+                    .clip(RoundedCornerShape(2.dp)),
+            )
+        }
+    }
+}
+
+@Composable
+internal fun TrafficIncidentDetailCard(
+    incident: TrafficIncident,
+    hasActiveRoute: Boolean,
+    onAvoid: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val hazardKind = incident.resolvedHazardKind
+    val accentColor = hazardAccentColor(hazardKind)
+    val title = incident.categoryLabel ?: incident.description.take(26)
+    val meta = buildList {
+        if (incident.lengthMeters > 0.0) add(formatDistance(incident.lengthMeters))
+        if (incident.delaySeconds >= 60L) add("+${incident.delaySeconds / 60L} min")
+    }.joinToString(" • ").ifBlank { incident.description.take(32) }
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = VeyoHudGlassBg,
+        contentColor = Color.White,
+        border = BorderStroke(1.3.dp, accentColor.copy(alpha = 0.75f)),
+        shadowElevation = 10.dp,
+        modifier = modifier.widthIn(max = 310.dp),
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 7.dp, bottom = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Set3NeonGlyphCanvas(
+                glyph = hazardGlyph(hazardKind),
+                accentColor = accentColor,
+                modifier = Modifier.size(20.dp),
+            )
+            Column(modifier = Modifier.weight(1f, fill = false)) {
+                Text(
+                    text = title,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = meta,
+                    fontSize = 11.sp,
+                    color = Color(0xFFCBD5E1),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (hasActiveRoute) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = accentColor.copy(alpha = 0.24f),
+                    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.85f)),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onAvoid),
+                ) {
+                    Text(
+                        text = "Avoid?",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    )
+                }
+            }
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.size(28.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "Dismiss",
+                    tint = Color(0xFF94A3B8),
+                    modifier = Modifier.size(16.dp),
+                )
             }
         }
     }
@@ -1666,18 +1743,11 @@ internal fun CorridorEventDetailCard(
     onBackToOverview: () -> Unit,
     onAddStop: () -> Unit,
     onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val canAddAsStop = item.type == CorridorItemType.FUEL || item.type == CorridorItemType.PARKING
     val canAvoidThisSection = item.type.isAvoidableSection
-    val avoidButtonLabel = when (item.type) {
-        CorridorItemType.TOLL -> "Avoid this toll"
-        CorridorItemType.CAR_TRAIN -> "Avoid this car train"
-        CorridorItemType.FERRY -> "Avoid this ferry"
-        CorridorItemType.TUNNEL -> "Avoid this tunnel"
-        CorridorItemType.TRAFFIC -> "Avoid traffic"
-        CorridorItemType.CLOSED_LANE -> "Avoid closure"
-        else -> "Avoid section"
-    }
+    val accent = item.hazardKind?.let { hazardAccentColor(it) } ?: corridorAccentColor(item.type)
     val fromCode = item.fromCountryCode
     val toCode = item.toCountryCode
     val titlePrefix = if (item.type == CorridorItemType.BORDER && fromCode != null && toCode != null) {
@@ -1685,75 +1755,104 @@ internal fun CorridorEventDetailCard(
     } else {
         ""
     }
+    val sub = buildList {
+        add("${formatDistance(distanceAheadMeters)} ahead")
+        if (item.lengthMeters > 0.0) add(formatDistance(item.lengthMeters))
+    }.joinToString(" • ")
+
     Surface(
         shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.97f),
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
-        shadowElevation = 8.dp,
-        modifier = Modifier.fillMaxWidth(),
+        color = VeyoHudGlassBg,
+        contentColor = Color.White,
+        border = BorderStroke(1.3.dp, accent.copy(alpha = 0.72f)),
+        shadowElevation = 10.dp,
+        modifier = modifier.widthIn(max = 320.dp),
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+        Row(
+            modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 7.dp, bottom = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
+            Column(modifier = Modifier.weight(1f, fill = false)) {
+                Text(
+                    text = "$titlePrefix${item.label}",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = sub,
+                    fontSize = 11.sp,
+                    color = Color(0xFFCBD5E1),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (canAvoidThisSection) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = accent.copy(alpha = 0.24f),
+                    border = BorderStroke(1.dp, accent.copy(alpha = 0.85f)),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onAvoidSection),
+                ) {
                     Text(
-                        text = "$titlePrefix${item.label}",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    val extra = buildList {
-                        add("${formatDistance(distanceAheadMeters)} ahead")
-                        if (item.lengthMeters > 0.0) add("Length ${formatDistance(item.lengthMeters)}")
-                        item.details?.let { add(it) }
-                    }.joinToString(" • ")
-                    Text(
-                        text = extra,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        text = "Avoid?",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                     )
                 }
-                if (canAddAsStop) {
-                    OutlinedButton(onClick = onAddStop) {
-                        Text("Add stop")
-                    }
-                }
-                IconButton(onClick = onDismiss) {
-                    Icon(Icons.Default.Close, contentDescription = "Close event")
+            } else if (canAddAsStop) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = VeyoHudCyanGlow.copy(alpha = 0.20f),
+                    border = BorderStroke(1.dp, VeyoHudCyanGlow.copy(alpha = 0.75f)),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onAddStop),
+                ) {
+                    Text(
+                        text = "Add stop",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                    )
                 }
             }
-
-            if (canAvoidThisSection || openedFromOverview) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+            if (openedFromOverview) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = VeyoHudGlassOrb,
+                    border = BorderStroke(1.dp, VeyoHudGlassBorder),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onBackToOverview),
                 ) {
-                    if (canAvoidThisSection) {
-                        Button(
-                            onClick = onAvoidSection,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = Color(0xFFDC2626),
-                                contentColor = Color.White,
-                            ),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text(avoidButtonLabel, fontWeight = FontWeight.SemiBold)
-                        }
-                    }
-                    if (openedFromOverview) {
-                        OutlinedButton(onClick = onBackToOverview) {
-                            Text("Route list")
-                        }
-                    }
+                    Text(
+                        text = "List",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color(0xFFE2E8F0),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                    )
                 }
+            }
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.size(28.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "Dismiss",
+                    tint = Color(0xFF94A3B8),
+                    modifier = Modifier.size(16.dp),
+                )
             }
         }
     }
