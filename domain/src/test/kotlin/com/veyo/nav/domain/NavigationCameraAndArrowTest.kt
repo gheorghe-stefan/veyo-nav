@@ -167,4 +167,47 @@ class NavigationCameraAndArrowTest {
         )
         assertEquals(44.0, manualZoom3d.tiltDegrees, 0.5)
     }
+
+    @Test
+    fun `zoomBias shifts closer or farther and clamps safely`() {
+        val base = NavigationCameraPolicy.computeTarget(
+            cameraMode = CameraMode.THREE_D,
+            speedKmh = 80.0,
+            upcomingManeuver = null,
+            distanceToManeuverMeters = null,
+        )
+        val closer = NavigationCameraPolicy.computeTarget(
+            cameraMode = CameraMode.THREE_D,
+            speedKmh = 80.0,
+            upcomingManeuver = null,
+            distanceToManeuverMeters = null,
+            zoomBias = 1.5,
+        )
+        val farther = NavigationCameraPolicy.computeTarget(
+            cameraMode = CameraMode.THREE_D,
+            speedKmh = 80.0,
+            upcomingManeuver = null,
+            distanceToManeuverMeters = null,
+            zoomBias = -2.0,
+        )
+        val clampedHigh = NavigationCameraPolicy.computeTarget(
+            cameraMode = CameraMode.THREE_D,
+            speedKmh = 30.0,
+            upcomingManeuver = null,
+            distanceToManeuverMeters = null,
+            zoomBias = 10.0,
+        )
+        val clampedLow = NavigationCameraPolicy.computeTarget(
+            cameraMode = CameraMode.TWO_D,
+            speedKmh = 130.0,
+            upcomingManeuver = null,
+            distanceToManeuverMeters = null,
+            zoomBias = -10.0,
+        )
+
+        assertEquals(base.zoom + 1.5, closer.zoom, 0.01)
+        assertEquals(base.zoom - 2.0, farther.zoom, 0.01)
+        assertTrue(clampedHigh.zoom <= NavigationCameraPolicy.MAX_NAV_ZOOM)
+        assertTrue(clampedLow.zoom >= NavigationCameraPolicy.MIN_NAV_ZOOM)
+    }
 }

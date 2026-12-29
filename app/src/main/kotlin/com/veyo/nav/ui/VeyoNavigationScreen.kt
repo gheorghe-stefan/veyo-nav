@@ -2276,14 +2276,14 @@ private fun DemoDriveBar(
                         val velY = velocityTracker.calculateVelocity().y
                         val cur = dragOffsetY.value
                         when {
-                            cur < -48f || (velY < -650f && cur < -16f) -> {
+                            (cur < -48f && velY <= 200f) || (velY < -650f && cur < -16f) -> {
                                 barScope.launch {
                                     dragOffsetY.animateTo(-barHeightPx * 0.5f, tween(120))
                                     latestOnMaximize()
                                     dragOffsetY.snapTo(0f)
                                 }
                             }
-                            cur > 48f || (velY > 650f && cur > 16f) -> {
+                            (cur > 48f && velY >= -200f) || (velY > 650f && cur > 16f) -> {
                                 barScope.launch {
                                     dragOffsetY.animateTo(barHeightPx, tween(150))
                                     latestOnMinimize()
@@ -2877,7 +2877,7 @@ private fun MinimizedControlsPill(
                     onDragEnd = {
                         val velY = velocityTracker.calculateVelocity().y
                         val cur = dragOffsetY.value
-                        if (cur < -36f || (velY < -550f && cur < -12f)) {
+                        if ((cur < -36f && velY <= 200f) || (velY < -550f && cur < -12f)) {
                             pillScope.launch {
                                 dragOffsetY.animateTo(-72f, tween(110))
                                 latestOnExpand()
@@ -3224,7 +3224,7 @@ private fun FullScreenPanelModal(
                                     onDragEnd = {
                                         val velY = velocityTracker.calculateVelocity().y
                                         val cur = sheetDragY.value
-                                        if (cur > sheetHeightPx * 0.24f || (velY > 750f && cur > 24f)) {
+                                        if ((cur > sheetHeightPx * 0.24f && velY >= -200f) || (velY > 750f && cur > 24f)) {
                                             sheetScope.launch {
                                                 sheetDragY.animateTo(sheetHeightPx, tween(180))
                                                 latestOnClose()

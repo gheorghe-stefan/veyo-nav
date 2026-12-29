@@ -24,6 +24,10 @@ object NavigationCameraPolicy {
     const val MIN_3D_TILT_DEGREES = 0.0
     const val MAX_3D_TILT_DEGREES = 65.0
     const val DEFAULT_3D_TILT_DEGREES = 58.0
+    const val MIN_ZOOM_BIAS = -3.5
+    const val MAX_ZOOM_BIAS = 2.5
+    const val MIN_NAV_ZOOM = 11.5
+    const val MAX_NAV_ZOOM = 19.5
 
     private val SPEED_KNOTS_KMH = doubleArrayOf(30.0, 50.0, 80.0, 100.0, 120.0)
     private val ZOOM_3D_KNOTS = doubleArrayOf(17.7, 17.1, 16.4, 15.8, 15.2)
@@ -42,12 +46,14 @@ object NavigationCameraPolicy {
         distanceToManeuverMeters: Double?,
         autoZoomEnabled: Boolean = true,
         preferred3dTiltDegrees: Double? = null,
+        zoomBias: Double = 0.0,
     ): CameraTargetState {
         val is3d = cameraMode == CameraMode.THREE_D
         val clampedPreferred = preferred3dTiltDegrees?.coerceIn(MIN_3D_TILT_DEGREES, MAX_3D_TILT_DEGREES)
+        val clampedBias = zoomBias.coerceIn(MIN_ZOOM_BIAS, MAX_ZOOM_BIAS)
         if (!autoZoomEnabled) {
             return CameraTargetState(
-                zoom = if (is3d) 16.9 else 15.9,
+                zoom = ((if (is3d) 16.9 else 15.9) + clampedBias).coerceIn(MIN_NAV_ZOOM, MAX_NAV_ZOOM),
                 tiltDegrees = if (is3d) (clampedPreferred ?: 60.0) else 0.0,
             )
         }
@@ -65,7 +71,10 @@ object NavigationCameraPolicy {
         }
 
         if (!isImportantManeuver(upcomingManeuver) || distanceToManeuverMeters == null) {
-            return CameraTargetState(zoom = baseZoom, tiltDegrees = baseTilt)
+            return CameraTargetState(
+                zoom = (baseZoom + clampedBias).coerceIn(MIN_NAV_ZOOM, MAX_NAV_ZOOM),
+                tiltDegrees = baseTilt,
+            )
         }
 
         val (windowStartM, windowEndM, maneuverZoom3d, maneuverZoom2d, maneuverTilt3d) = when (upcomingManeuver) {
@@ -88,21 +97,28 @@ object NavigationCameraPolicy {
             ManeuverType.MERGE,
             -> ManeuverZoomSpec(500.0, 100.0, 16.2, 15.4, 56.0)
 
-            else -> return CameraTargetState(zoom = baseZoom, tiltDegrees = baseTilt)
+            else -> return CameraTargetState(
+                zoom = (baseZoom + clampedBias).coerceIn(MIN_NAV_ZOOM, MAX_NAV_ZOOM),
+                tiltDegrees = baseTilt,
+            )
         }
 
         if (distanceToManeuverMeters > windowStartM || distanceToManeuverMeters < -15.0) {
-            return CameraTargetState(zoom = baseZoom, tiltDegrees = baseTilt)
+            return CameraTargetState(
+                zoom = (baseZoom + clampedBias).coerceIn(MIN_NAV_ZOOM, MAX_NAV_ZOOM),
+                tiltDegrees = baseTilt,
+            )
         }
 
         val blend = ((windowStartM - distanceToManeuverMeters) / (windowStartM - windowEndM))
             .coerceIn(0.0, 1.0)
         val desiredManeuverZoom = if (is3d) maneuverZoom3d else maneuverZoom2d
-        val finalZoom = if (desiredManeuverZoom > baseZoom) {
+        val rawZoom = if (desiredManeuverZoom > baseZoom) {
             baseZoom + (desiredManeuverZoom - baseZoom) * blend
         } else {
             baseZoom
         }
+        val finalZoom = (rawZoom + clampedBias).coerceIn(MIN_NAV_ZOOM, MAX_NAV_ZOOM)
         val finalTilt = if (is3d) {
             val targetManeuverTilt = minOf(baseTilt, maneuverTilt3d)
             baseTilt + (targetManeuverTilt - baseTilt) * blend

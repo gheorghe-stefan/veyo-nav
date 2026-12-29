@@ -26,10 +26,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
@@ -83,6 +85,7 @@ import org.maplibre.android.camera.CameraUpdateFactory
 import org.maplibre.android.geometry.LatLng
 import org.maplibre.android.geometry.LatLngBounds
 import org.maplibre.android.gestures.ShoveGestureDetector
+import org.maplibre.android.gestures.StandardScaleGestureDetector
 import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.Style
@@ -278,6 +281,13 @@ fun MapLibreCanvas(
     val latestOn3dTiltGestureChanged by rememberUpdatedState(on3dTiltGestureChanged)
     val latestPreferred3dTilt by rememberUpdatedState(preferred3dTiltDegrees)
     val latestCameraMode by rememberUpdatedState(cameraMode)
+    val latestIsActivelyNavigating by rememberUpdatedState(isActivelyNavigating)
+    val latestIsCameraFollowing by rememberUpdatedState(isCameraFollowing)
+    val latestAutoZoomEnabled by rememberUpdatedState(autoZoomEnabled)
+    val latestNaviHorizonPadding3dPx by rememberUpdatedState(naviHorizonPadding3dPx)
+    val latestNaviHorizonPadding2dPx by rememberUpdatedState(naviHorizonPadding2dPx)
+    val latestNaviBottomPaddingPx by rememberUpdatedState(naviBottomPaddingPx)
+    val latestNaviRightPaddingPx by rememberUpdatedState(naviRightPaddingPx)
     val latestOnStyleLoadFailed by rememberUpdatedState(onStyleLoadFailed)
     val latestPanPois by rememberUpdatedState(panPois)
     val latestSavedPlaces by rememberUpdatedState(savedPlaces)
@@ -303,6 +313,11 @@ fun MapLibreCanvas(
     val isGestureActive = remember { booleanArrayOf(false) }
     val isShoveGestureActive = remember { booleanArrayOf(false) }
     val lastShoveEndMs = remember { longArrayOf(0L) }
+    val isScaleGestureActive = remember { booleanArrayOf(false) }
+    val lastScaleEndMs = remember { longArrayOf(0L) }
+    val navZoomBias = rememberSaveable { mutableDoubleStateOf(0.0) }
+    val latestNavZoomBias by rememberUpdatedState(navZoomBias.doubleValue)
+    val scalePrevSpan = remember { floatArrayOf(0f) }
     var isGestureMoving by remember { mutableStateOf(false) }
     var styleLoadedVersion by remember { mutableIntStateOf(0) }
     var routeLodTier by remember { mutableStateOf(RouteLodTier.REGIONAL) }
@@ -707,7 +722,7 @@ fun MapLibreCanvas(
                     }
                 }
             }
-            if (isActivelyNavigating && isCameraFollowing && !isShoveGestureActive[0]) {
+            if (isActivelyNavigating && isCameraFollowing && !isShoveGestureActive[0] && !isScaleGestureActive[0]) {
                 val desired = NavigationCameraPolicy.computeTarget(
                     cameraMode = cameraMode,
                     speedKmh = latestCurrentSpeedKmh.toDouble(),
@@ -715,6 +730,7 @@ fun MapLibreCanvas(
                     distanceToManeuverMeters = latestDistanceToManeuver,
                     autoZoomEnabled = autoZoomEnabled,
                     preferred3dTiltDegrees = latestPreferred3dTilt,
+                    zoomBias = latestNavZoomBias,
                 )
                 val smoothed = NavigationCameraPolicy.smoothTowards(smoothedNavCameraRef[0], desired, alpha = 0.08)
                 smoothedNavCameraRef[0] = smoothed
@@ -883,7 +899,7 @@ fun MapLibreCanvas(
         activeRoute != null,
     ) {
         if (motionFrameFlow != null) return@LaunchedEffect
-        if (!isActivelyNavigating || !isCameraFollowing || isShoveGestureActive[0]) return@LaunchedEffect
+        if (!isActivelyNavigating || !isCameraFollowing || isShoveGestureActive[0] || isScaleGestureActive[0]) return@LaunchedEffect
         val map = mapLibreMap ?: return@LaunchedEffect
         val desired = NavigationCameraPolicy.computeTarget(
             cameraMode = cameraMode,
@@ -892,6 +908,7 @@ fun MapLibreCanvas(
             distanceToManeuverMeters = distanceToManeuverMeters,
             autoZoomEnabled = autoZoomEnabled,
             preferred3dTiltDegrees = preferred3dTiltDegrees,
+            zoomBias = navZoomBias.doubleValue,
         )
         val smoothed = NavigationCameraPolicy.smoothTowards(smoothedNavCameraRef[0], desired, alpha = 0.08)
         smoothedNavCameraRef[0] = smoothed
@@ -1067,20 +1084,100 @@ fun MapLibreCanvas(
                         }
                     }
                 })
+                map.addOnScaleListener(object : MapLibreMap.OnScaleListener {
+                    override fun onScaleBegin(detector: StandardScaleGestureDetector) {
+                        if (latestIsActivelyNavigating && latestIsCameraFollowing) {
+                            isScaleGestureActive[0] = true
+                            scalePrevSpan[0] = detector.currentSpan
+                        }
+                    }
+
+                    override fun onScale(detector: StandardScaleGestureDetector) {
+                        if (!latestIsActivelyNavigating || !latestIsCameraFollowing) return
+                        val prevSpan = scalePrevSpan[0]
+                        val curSpan = detector.currentSpan
+                        scalePrevSpan[0] = curSpan
+                        if (prevSpan <= 1f || curSpan <= 1f) return
+                        val zoomDelta = kotlin.math.ln((curSpan / prevSpan).toDouble()) / kotlin.math.ln(2.0)
+                        if (kotlin.math.abs(zoomDelta) < 0.0005) return
+
+                        val baseTarget = NavigationCameraPolicy.computeTarget(
+                            cameraMode = latestCameraMode,
+                            speedKmh = latestCurrentSpeedKmh.toDouble(),
+                            upcomingManeuver = latestUpcomingManeuver,
+                            distanceToManeuverMeters = latestDistanceToManeuver,
+                            autoZoomEnabled = latestAutoZoomEnabled,
+                            preferred3dTiltDegrees = latestPreferred3dTilt,
+                            zoomBias = 0.0,
+                        )
+                        val curZoom = smoothedNavCameraRef[0]?.zoom ?: map.cameraPosition.zoom
+                        val targetZoom = (curZoom + zoomDelta).coerceIn(
+                            NavigationCameraPolicy.MIN_NAV_ZOOM,
+                            NavigationCameraPolicy.MAX_NAV_ZOOM,
+                        )
+                        val nextBias = (targetZoom - baseTarget.zoom).coerceIn(
+                            NavigationCameraPolicy.MIN_ZOOM_BIAS,
+                            NavigationCameraPolicy.MAX_ZOOM_BIAS,
+                        )
+                        navZoomBias.doubleValue = nextBias
+                        val clampedZoom = (baseTarget.zoom + nextBias).coerceIn(
+                            NavigationCameraPolicy.MIN_NAV_ZOOM,
+                            NavigationCameraPolicy.MAX_NAV_ZOOM,
+                        )
+                        val liveTilt = if (latestCameraMode == CameraMode.THREE_D) {
+                            smoothedNavCameraRef[0]?.tiltDegrees ?: map.cameraPosition.tilt
+                        } else {
+                            0.0
+                        }
+                        smoothedNavCameraRef[0] = CameraTargetState(zoom = clampedZoom, tiltDegrees = liveTilt)
+                        val topPad = if (latestCameraMode == CameraMode.THREE_D) {
+                            latestNaviHorizonPadding3dPx
+                        } else {
+                            latestNaviHorizonPadding2dPx
+                        }
+                        val livePos = motionFrameFlow?.value?.position ?: latestVehiclePosition
+                        val liveBearing = motionFrameFlow?.value?.bearingDegrees ?: latestVehicleBearing
+                        map.moveCamera(
+                            CameraUpdateFactory.newCameraPosition(
+                                CameraPosition.Builder()
+                                    .target(LatLng(livePos.latitude, livePos.longitude))
+                                    .bearing(liveBearing)
+                                    .tilt(liveTilt)
+                                    .zoom(clampedZoom)
+                                    .padding(naviLeftPaddingPx, topPad, latestNaviRightPaddingPx, latestNaviBottomPaddingPx)
+                                    .build(),
+                            ),
+                        )
+                    }
+
+                    override fun onScaleEnd(detector: StandardScaleGestureDetector) {
+                        if (isScaleGestureActive[0]) {
+                            isScaleGestureActive[0] = false
+                            lastScaleEndMs[0] = System.currentTimeMillis()
+                            scalePrevSpan[0] = 0f
+                        }
+                    }
+                })
                 map.addOnCameraMoveStartedListener { reason ->
                     if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE) {
                         isGestureActive[0] = true
                         isGestureMoving = true
                         map.style?.let { st -> setAll3dBuildingsVisibility(st, visible = false) }
+                        val nowMs = System.currentTimeMillis()
                         val is3dShove = latestCameraMode == CameraMode.THREE_D && (
                             isShoveGestureActive[0] ||
                                 runCatching { map.gesturesManager.shoveGestureDetector.isInProgress }.getOrDefault(false) ||
                                 horizonController.shouldIgnorePanAfterShove(
-                                    nowMs = System.currentTimeMillis(),
+                                    nowMs = nowMs,
                                     lastShoveEndMs = lastShoveEndMs[0],
                                 )
                             )
-                        if (!is3dShove) {
+                        val isFollowPinch = latestIsActivelyNavigating && latestIsCameraFollowing && (
+                            isScaleGestureActive[0] ||
+                                runCatching { map.gesturesManager.standardScaleGestureDetector.isInProgress }.getOrDefault(false) ||
+                                (lastScaleEndMs[0] > 0L && (nowMs - lastScaleEndMs[0]) <= 450L)
+                            )
+                        if (!is3dShove && !isFollowPinch) {
                             latestOnUserPannedMap()
                         }
                     }
