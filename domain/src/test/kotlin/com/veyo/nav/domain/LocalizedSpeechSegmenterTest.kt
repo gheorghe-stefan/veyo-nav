@@ -61,4 +61,19 @@ class LocalizedSpeechSegmenterTest {
         assertEquals(1, segments.size)
         assertEquals("de", segments[0].localeTag)
     }
+
+    @Test
+    fun `drops trailing punctuation-only tail so TTS never says dot`() {
+        val segments = LocalizedSpeechSegmenter.segment(
+            text = "Stay on Trogenerstrasse.",
+            roadName = "Trogenerstrasse",
+            localCountryCode = "CH",
+            baseLocaleTag = "en",
+        )
+        assertEquals(2, segments.size)
+        assertEquals("Stay on ", segments[0].text)
+        assertEquals("en", segments[0].localeTag)
+        assertEquals("Trogenerstrasse", segments[1].text)
+        assertEquals("de-DE", segments[1].localeTag)
+    }
 }

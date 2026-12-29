@@ -122,19 +122,19 @@ object LocalizedSpeechSegmenter {
         for (span in spans) {
             if (span.first > cursor) {
                 val prefix = clean.substring(cursor, span.first)
-                if (prefix.isNotBlank()) {
+                if (prefix.any { it.isLetterOrDigit() }) {
                     result += SpeechSegment(prefix, baseLocaleTag)
                 }
             }
             val localChunk = clean.substring(span.first, span.last + 1).trim()
-            if (localChunk.isNotEmpty()) {
+            if (localChunk.any { it.isLetterOrDigit() }) {
                 result += SpeechSegment(localChunk, localTag)
             }
             cursor = span.last + 1
         }
         if (cursor < clean.length) {
             val tail = clean.substring(cursor)
-            if (tail.isNotBlank()) {
+            if (tail.any { it.isLetterOrDigit() }) {
                 result += SpeechSegment(tail, baseLocaleTag)
             }
         }
