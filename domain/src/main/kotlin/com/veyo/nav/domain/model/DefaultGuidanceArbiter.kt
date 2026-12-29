@@ -12,6 +12,7 @@ class DefaultGuidanceArbiter(
     private val mergeWindowMeters: Double = 120.0,
     private val minSpeakLeadSeconds: Double = 1.5,
     var nearbyPoisProvider: () -> List<Poi> = { emptyList() },
+    var defaultCountryCodeProvider: () -> String? = { null },
 ) : IGuidanceArbiter {
 
     private enum class PromptStage {
@@ -92,6 +93,12 @@ class DefaultGuidanceArbiter(
             lastSpokenEpochMs = nowEpochMs
         }
 
+        val localCountry = LocalizedSpeechSegmenter.resolveCountryCodeAt(
+            route = route,
+            alongTrackMeters = step.distanceFromStartMeters,
+            fallbackCountryCode = defaultCountryCodeProvider(),
+        )
+
         return TurnInstruction(
             id = "${route.id}-step-$nextIndex-${stage.name.lowercase()}",
             distanceToManeuverMeters = distanceToManeuver,
@@ -100,6 +107,8 @@ class DefaultGuidanceArbiter(
             priority = priority,
             shouldSpeak = shouldSpeak,
             displayText = displayText,
+            roadName = step.roadName,
+            localCountryCode = localCountry,
         )
     }
 

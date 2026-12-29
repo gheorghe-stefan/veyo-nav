@@ -454,7 +454,10 @@ class NavigationController(
     private var reverseGeocodeJob: Job? = null
 
     init {
-        (guidanceArbiter as? DefaultGuidanceArbiter)?.nearbyPoisProvider = { _uiState.value.mapPanPois }
+        (guidanceArbiter as? DefaultGuidanceArbiter)?.apply {
+            nearbyPoisProvider = { _uiState.value.mapPanPois }
+            defaultCountryCodeProvider = { _uiState.value.routeJurisdictionSummary?.countries?.firstOrNull() }
+        }
         observeSimulator()
         observeLiveGnss()
         observeOfflinePacks()

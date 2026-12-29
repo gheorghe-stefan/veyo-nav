@@ -42,6 +42,8 @@ data class TurnInstruction(
     val priority: GuidancePriority = GuidancePriority.NORMAL,
     val shouldSpeak: Boolean = true,
     val displayText: String = text,
+    val roadName: String? = null,
+    val localCountryCode: String? = null,
 ) {
     init {
         require(id.isNotBlank()) { "TurnInstruction id must not be blank" }
