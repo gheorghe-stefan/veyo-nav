@@ -11,6 +11,7 @@ class DefaultGuidanceArbiter(
     private val spokenCooldownMs: Long = 4_000L,
     private val mergeWindowMeters: Double = 120.0,
     private val minSpeakLeadSeconds: Double = 1.5,
+    var nearbyPoisProvider: () -> List<Poi> = { emptyList() },
 ) : IGuidanceArbiter {
 
     private enum class PromptStage {
@@ -60,8 +61,15 @@ class DefaultGuidanceArbiter(
             null
         }
 
-        val text = formatInstruction(step, distanceToManeuver, stage, mergedHint)
-        val displayText = formatDisplayText(step, stage, mergedHint)
+        val landmarkCue = LandmarkInstructionEnricher.findCue(
+            route = route,
+            step = step,
+            nearbyPois = nearbyPoisProvider(),
+            speedKmh = position.speedMps * 3.6,
+        )
+
+        val text = formatInstruction(step, distanceToManeuver, stage, mergedHint, landmarkCue)
+        val displayText = formatDisplayText(step, stage, mergedHint, landmarkCue)
         val priority = when (stage) {
             PromptStage.ARRIVE -> GuidancePriority.CRITICAL
             PromptStage.ACTION_80M -> GuidancePriority.HIGH
@@ -141,23 +149,29 @@ class DefaultGuidanceArbiter(
         distanceMeters: Double,
         stage: PromptStage,
         mergedSuffix: String?,
+        landmarkCue: LandmarkCue?,
     ): String {
         val core = step.instructionHint?.takeIf { it.isNotBlank() } ?: shortPhrase(step)
+        val enrichedCore = if (landmarkCue != null && stage != PromptStage.ARRIVE) {
+            "$core, ${landmarkCue.voicePhrase}"
+        } else {
+            core
+        }
         val base = when (stage) {
             PromptStage.ARRIVE -> "You have arrived at your destination"
             PromptStage.ACTION_80M -> {
                 val rounded = ((distanceMeters / 10.0).roundToInt() * 10).coerceAtLeast(10)
-                "In $rounded meters, $core"
+                "In $rounded meters, $enrichedCore"
             }
             PromptStage.PREPARE_300M -> {
                 val rounded = ((distanceMeters / 50.0).roundToInt() * 50).coerceAtLeast(50)
-                "In $rounded meters, $core"
+                "In $rounded meters, $enrichedCore"
             }
             PromptStage.FAR_1000M -> {
                 val rounded = ((distanceMeters / 100.0).roundToInt() * 100).coerceAtLeast(100)
-                "In $rounded meters, $core"
+                "In $rounded meters, $enrichedCore"
             }
-            PromptStage.HUD_ONLY -> core
+            PromptStage.HUD_ONLY -> enrichedCore
         }
         return if (mergedSuffix != null && stage != PromptStage.ARRIVE) {
             "$base, $mergedSuffix"
@@ -170,6 +184,7 @@ class DefaultGuidanceArbiter(
         step: RouteStep,
         stage: PromptStage,
         mergedSuffix: String?,
+        landmarkCue: LandmarkCue?,
     ): String {
         if (stage == PromptStage.ARRIVE) return "Arrive at destination"
         val core = step.instructionHint
@@ -178,7 +193,12 @@ class DefaultGuidanceArbiter(
             ?.replace(Regex("\\.\\s*$"), "")
             ?: shortPhrase(step)
         val capitalized = core.replaceFirstChar { it.uppercaseChar() }
-        return if (mergedSuffix != null) "$capitalized, $mergedSuffix" else capitalized
+        val withLandmark = if (landmarkCue != null) {
+            "$capitalized • ${landmarkCue.displayPhrase}"
+        } else {
+            capitalized
+        }
+        return if (mergedSuffix != null) "$withLandmark, $mergedSuffix" else withLandmark
     }
 
     private fun shortPhrase(step: RouteStep): String {

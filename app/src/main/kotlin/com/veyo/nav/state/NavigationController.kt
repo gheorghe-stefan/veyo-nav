@@ -454,6 +454,7 @@ class NavigationController(
     private var reverseGeocodeJob: Job? = null
 
     init {
+        (guidanceArbiter as? DefaultGuidanceArbiter)?.nearbyPoisProvider = { _uiState.value.mapPanPois }
         observeSimulator()
         observeLiveGnss()
         observeOfflinePacks()
