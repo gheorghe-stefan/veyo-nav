@@ -117,6 +117,7 @@ data class RouteBarNode(
 data class RouteBarGapHint(
     val distanceMeters: Double,
     val centerPositionDp: Double,
+    val startDistanceMeters: Double = 0.0,
 )
 
 /**
@@ -386,6 +387,7 @@ class CorridorTimelineBuilder {
                 gapHints += RouteBarGapHint(
                     distanceMeters = delta,
                     centerPositionDp = currentDp + gap * 0.5,
+                    startDistanceMeters = prevMeters,
                 )
             }
             val nodeStartDp = currentDp + gap
@@ -402,6 +404,7 @@ class CorridorTimelineBuilder {
                 gapHints += RouteBarGapHint(
                     distanceMeters = safeTotalMeters,
                     centerPositionDp = span * 0.5,
+                    startDistanceMeters = 0.0,
                 )
             }
             span
@@ -412,6 +415,7 @@ class CorridorTimelineBuilder {
                 gapHints += RouteBarGapHint(
                     distanceMeters = tailDelta,
                     centerPositionDp = currentDp + tailGap * 0.5,
+                    startDistanceMeters = prevMeters,
                 )
             }
             currentDp + tailGap

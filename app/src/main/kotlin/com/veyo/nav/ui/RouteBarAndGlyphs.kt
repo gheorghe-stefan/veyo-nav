@@ -526,6 +526,8 @@ internal fun CorridorRailOverlay(
                     val gapMin = viewBottomTrackDp - 24f
                     val gapMax = viewTopTrackDp + 24f
                     track.gapHints.forEach { hint ->
+                        // Hide once the car enters this gap — the bottom readout already live-counts it down.
+                        if (currentRouteDistanceMeters >= hint.startDistanceMeters) return@forEach
                         val pos = hint.centerPositionDp.toFloat() * stretchScale
                         if (pos < gapMin || pos > gapMax) return@forEach
                         val pillTop = screenY(pos) - 8f
