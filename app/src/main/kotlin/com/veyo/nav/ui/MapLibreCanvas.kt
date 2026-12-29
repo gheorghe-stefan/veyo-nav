@@ -1,18 +1,8 @@
 package com.veyo.nav.ui
 
 import android.content.res.Configuration
-import android.graphics.Bitmap
-import android.graphics.BlurMaskFilter
-import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Color
-import android.graphics.CornerPathEffect
-import android.graphics.LinearGradient
-import android.graphics.Paint
-import android.graphics.Path
-import android.graphics.RadialGradient
 import android.graphics.RectF
-import android.graphics.Shader
-import android.graphics.Typeface
 import android.view.Choreographer
 import android.view.Gravity
 import androidx.compose.foundation.Image
@@ -47,7 +37,6 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.veyo.nav.data.map.DefaultMapStyleProvider
 import com.veyo.nav.domain.model.BaseLayerCategory
-import com.veyo.nav.domain.model.BorderCrossingLayout
 import com.veyo.nav.domain.model.BorderCrossingOrientation
 import com.veyo.nav.domain.model.BorderFlagPlacement
 import com.veyo.nav.domain.model.BoundingBox
@@ -76,7 +65,6 @@ import com.veyo.nav.domain.model.SavedPlace
 import com.veyo.nav.domain.model.TapSnapCandidate
 import com.veyo.nav.domain.model.TrafficHazardKind
 import com.veyo.nav.domain.model.TrafficIncident
-import com.veyo.nav.domain.model.TrafficSeverity
 import com.veyo.nav.domain.model.TunnelMeshGeometry
 import kotlinx.coroutines.delay
 import org.maplibre.android.MapLibre

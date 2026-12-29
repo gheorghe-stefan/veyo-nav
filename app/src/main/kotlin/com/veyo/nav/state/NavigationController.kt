@@ -14,7 +14,6 @@ import com.veyo.nav.domain.model.CorridorEventProjector
 import com.veyo.nav.domain.model.CorridorItemType
 import com.veyo.nav.domain.model.CorridorLandmark
 import com.veyo.nav.domain.model.CorridorProximityPreset
-import com.veyo.nav.domain.model.CorridorTimelineBuilder
 import com.veyo.nav.domain.model.CorridorTimelineItem
 import com.veyo.nav.domain.model.DefaultGuidanceArbiter
 import com.veyo.nav.domain.model.DetourProposal
@@ -2367,7 +2366,7 @@ class NavigationController(
                             }
                             .minByOrNull { it.second }
 
-                        if (actionableJam != null && state.detourProposal == null) {
+                        if (actionableJam != null) {
                             val (jam, _, isHighway) = actionableJam
                             autoEvaluatedTrafficJamIds += jam.id
                             evaluateSevereJamDetour(route, jam, isHighway)
