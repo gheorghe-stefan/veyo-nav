@@ -3,7 +3,7 @@
 ## 1. Vision & Scope
 **Veyo** is a paved-road-only European navigation app built for modern Android devices to replace TomTom and Google Maps for both regular car (`auto`) and campervan touring (e.g., 6.2 m length, 2.5 m height, 3.5 t). No off-road/overland routing.
 
-Current release: **`1.0.6`** (`versionCode = 106`).
+Current release: **`1.0.7`** (`versionCode = 107`).
 
 ## 2. Core Design Principles
 - **TDD & SOLID:** Pure domain logic in `:domain` with zero Android SDK imports. Every external adapter sits behind an explicit interface (Ports & Adapters). Non-trivial domain logic is developed test-first (RED → GREEN).

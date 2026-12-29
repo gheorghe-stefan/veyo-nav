@@ -443,10 +443,15 @@ class NavigationController(
     private var routingJob: Job? = null
     private var detourCountdownJob: Job? = null
     private var trafficJob: Job? = null
+    private var elevationJob: Job? = null
     private var viewportTrafficJob: Job? = null
     private var panPoiJob: Job? = null
     private var lastViewportTrafficCenter: GeoPoint? = null
     private var lastViewportTrafficFetchedAtMs: Long = 0L
+    private var lastWeatherFetchMs: Long = 0L
+    private var lastWeatherOrigin: GeoPoint? = null
+    private var lastWeatherDest: GeoPoint? = null
+    private val recentOffRouteRerouteMs = ArrayDeque<Long>()
     private var lastPanPoiCenter: GeoPoint? = null
     private var lastPanPoiZoom: Double = 0.0
     private var lastPanPoiFetchedAtMs: Long = 0L
@@ -892,8 +897,16 @@ class NavigationController(
                 hintAlongTrackMeters = state.demoProgressMeters,
             )
             if (offRoute.shouldReroute) {
-                onLogEvent("OFF_ROUTE", mapOf("crossTrackM" to offRoute.crossTrackMeters.toInt()))
-                triggerAutomaticReroute(fromLocation = position.location)
+                while (recentOffRouteRerouteMs.isNotEmpty() && (now - recentOffRouteRerouteMs.first()) > 60_000L) {
+                    recentOffRouteRerouteMs.removeFirst()
+                }
+                val lastReroute = recentOffRouteRerouteMs.lastOrNull() ?: 0L
+                val backoffMs = if (recentOffRouteRerouteMs.size >= 3) 15_000L else 0L
+                if (backoffMs == 0L || (now - lastReroute) >= backoffMs) {
+                    recentOffRouteRerouteMs.addLast(now)
+                    onLogEvent("OFF_ROUTE", mapOf("crossTrackM" to offRoute.crossTrackMeters.toInt()))
+                    triggerAutomaticReroute(fromLocation = position.location)
+                }
             }
         }
     }
@@ -2073,6 +2086,7 @@ class NavigationController(
             delay(750L)
             val result = runCatching { provider.observeInBounds(safeBounds).first() }
             val fetched = result.getOrElse { err ->
+                if (err is kotlinx.coroutines.CancellationException) throw err
                 onLogEvent(
                     "TRAFFIC_UNAVAILABLE",
                     mapOf(
@@ -2221,6 +2235,9 @@ class NavigationController(
             return
         }
         trafficJob = scope.launch {
+            if (recentOffRouteRerouteMs.size >= 2) {
+                delay(5_000L)
+            }
             _uiState.update { it.copy(isRefreshingTraffic = true) }
             runCatching {
                 provider.observeAlongRoute(route).collect { incidents ->
@@ -2375,6 +2392,7 @@ class NavigationController(
                     }
                 }
             }.onFailure { err ->
+                if (err is kotlinx.coroutines.CancellationException) throw err
                 onLogEvent(
                     "TRAFFIC_UNAVAILABLE",
                     mapOf(
@@ -2710,8 +2728,11 @@ class NavigationController(
     }
 
     private fun fetchElevationAndWeather(route: Route, origin: GeoPoint, dest: GeoPoint?) {
+        elevationJob?.cancel()
         elevationProvider?.let { provider ->
-            scope.launch {
+            val debounceMs = if (recentOffRouteRerouteMs.size >= 2) 5_000L else 0L
+            elevationJob = scope.launch {
+                if (debounceMs > 0L) delay(debounceMs)
                 val profile = runCatching { provider.fetchProfile(route) }.getOrNull()
                 if (profile != null && _uiState.value.activeRoute?.id == route.id) {
                     onLogEvent(
@@ -2725,22 +2746,32 @@ class NavigationController(
             }
         }
         weatherProvider?.let { provider ->
-            scope.launch {
-                val originW = runCatching { provider.fetchWeather(origin) }.getOrNull()
-                val destW = dest?.let { d -> runCatching { provider.fetchWeather(d) }.getOrNull() }
-                if (originW != null || destW != null) {
-                    onLogEvent(
-                        "ENV_WEATHER_LOADED",
-                        mapOf("originTempC" to originW?.temperatureCelsius, "destTempC" to destW?.temperatureCelsius),
-                    )
-                } else {
-                    onLogEvent("ENV_WEATHER_UNAVAILABLE", mapOf("source" to "OPEN_METEO"))
-                }
-                _uiState.update {
-                    it.copy(
-                        originWeather = originW ?: it.originWeather,
-                        destinationWeather = destW ?: it.destinationWeather,
-                    )
+            val nowMs = clockMs()
+            val weatherFresh = (nowMs - lastWeatherFetchMs) < 15 * 60_000L &&
+                lastWeatherOrigin?.let { RouteGeometry.distanceMeters(it, origin) <= 2_000.0 } == true &&
+                ((dest == null && lastWeatherDest == null) ||
+                    (dest != null && lastWeatherDest != null && RouteGeometry.distanceMeters(lastWeatherDest!!, dest) <= 2_000.0))
+            if (!weatherFresh) {
+                lastWeatherFetchMs = nowMs
+                lastWeatherOrigin = origin
+                lastWeatherDest = dest
+                scope.launch {
+                    val originW = runCatching { provider.fetchWeather(origin) }.getOrNull()
+                    val destW = dest?.let { d -> runCatching { provider.fetchWeather(d) }.getOrNull() }
+                    if (originW != null || destW != null) {
+                        onLogEvent(
+                            "ENV_WEATHER_LOADED",
+                            mapOf("originTempC" to originW?.temperatureCelsius, "destTempC" to destW?.temperatureCelsius),
+                        )
+                    } else {
+                        onLogEvent("ENV_WEATHER_UNAVAILABLE", mapOf("source" to "OPEN_METEO"))
+                    }
+                    _uiState.update {
+                        it.copy(
+                            originWeather = originW ?: it.originWeather,
+                            destinationWeather = destW ?: it.destinationWeather,
+                        )
+                    }
                 }
             }
         }
@@ -3312,7 +3343,9 @@ class NavigationController(
         motionSmoother.reset()
         detourCountdownJob?.cancel()
         trafficJob?.cancel()
+        elevationJob?.cancel()
         reverseGeocodeJob?.cancel()
+        recentOffRouteRerouteMs.clear()
         simulator.clear()
         guidanceArbiter.reset()
         onStopSpeech()

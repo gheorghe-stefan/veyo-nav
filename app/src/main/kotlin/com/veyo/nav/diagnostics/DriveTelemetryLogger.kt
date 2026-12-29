@@ -333,9 +333,9 @@ class DriveTelemetryLogger(
         payload.putAll(navData)
         appendJsonLine(payload)
 
-        // Automatically capture a thread dump if net battery drain > 150 mA while plugged into USB/AC!
+        // Automatically capture a thread dump if net battery drain > 150 mA while actively charging (< 98%)
         val now = System.currentTimeMillis()
-        if (snap.isCharging && snap.currentMa < -150 && (now - lastAutoDrainDumpMs) > 120_000L) {
+        if (snap.isCharging && snap.batteryPercent < 98 && snap.currentMa < -150 && (now - lastAutoDrainDumpMs) > 120_000L) {
             lastAutoDrainDumpMs = now
             dumpThreadsNow("charging_drain")
         }
@@ -367,8 +367,8 @@ class DriveTelemetryLogger(
         val rawMicroAmps = runCatching {
             batteryManager?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) ?: 0
         }.getOrDefault(0)
-        // Android devices typically report microamps (positive when charging, negative when discharging)
-        val currentMa = if (kotlin.math.abs(rawMicroAmps) > 10_000) rawMicroAmps / 1_000 else rawMicroAmps
+        // Android BATTERY_PROPERTY_CURRENT_NOW is specified in microamperes (µA)
+        val currentMa = rawMicroAmps / 1_000
 
         val runtime = Runtime.getRuntime()
         val heapUsedMb = ((runtime.totalMemory() - runtime.freeMemory()) / (1024L * 1024L)).toInt()
