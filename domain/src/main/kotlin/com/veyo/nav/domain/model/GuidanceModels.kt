@@ -44,6 +44,7 @@ data class TurnInstruction(
     val displayText: String = text,
     val roadName: String? = null,
     val localCountryCode: String? = null,
+    val nextManeuver: ManeuverType? = null,
 ) {
     init {
         require(id.isNotBlank()) { "TurnInstruction id must not be blank" }

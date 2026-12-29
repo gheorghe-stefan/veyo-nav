@@ -83,8 +83,8 @@ object LocalizedSpeechSegmenter {
         localCountryCode: String? = null,
         baseLocaleTag: String = "en",
     ): List<SpeechSegment> {
-        val clean = text.trim()
-        if (clean.isEmpty()) return emptyList()
+        val clean = text.trim().replace(Regex("[.,;\\s]+$"), "").trim()
+        if (clean.isEmpty() || clean.none { it.isLetterOrDigit() }) return emptyList()
         val localTag = localeTagForCountry(localCountryCode)
             ?: return listOf(SpeechSegment(clean, baseLocaleTag))
         val baseLang = baseLocaleTag.substringBefore('-').lowercase()
@@ -121,24 +121,33 @@ object LocalizedSpeechSegmenter {
         var cursor = 0
         for (span in spans) {
             if (span.first > cursor) {
-                val prefix = clean.substring(cursor, span.first)
+                val prefix = sanitizeChunk(clean.substring(cursor, span.first), preserveTrailingSpace = true)
                 if (prefix.any { it.isLetterOrDigit() }) {
                     result += SpeechSegment(prefix, baseLocaleTag)
                 }
             }
-            val localChunk = clean.substring(span.first, span.last + 1).trim()
+            val localChunk = sanitizeChunk(clean.substring(span.first, span.last + 1), preserveTrailingSpace = false)
             if (localChunk.any { it.isLetterOrDigit() }) {
                 result += SpeechSegment(localChunk, localTag)
             }
             cursor = span.last + 1
         }
         if (cursor < clean.length) {
-            val tail = clean.substring(cursor)
+            val tail = sanitizeChunk(clean.substring(cursor), preserveTrailingSpace = false)
             if (tail.any { it.isLetterOrDigit() }) {
                 result += SpeechSegment(tail, baseLocaleTag)
             }
         }
         return result.ifEmpty { listOf(SpeechSegment(clean, baseLocaleTag)) }
+    }
+
+    private fun sanitizeChunk(raw: String, preserveTrailingSpace: Boolean): String {
+        val noTrailingPunct = raw.replace(Regex("[.,;]+$"), "")
+        return if (preserveTrailingSpace) {
+            noTrailingPunct
+        } else {
+            noTrailingPunct.trim()
+        }
     }
 
     private fun findPrepositionSpan(text: String, prep: String): IntRange? {

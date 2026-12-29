@@ -108,6 +108,12 @@ class VoiceGuidanceSpeaker(context: Context) {
 
         runCatching {
             segments.forEachIndexed { index, seg ->
+                val spokenText = seg.text
+                    .replace(" / ", ", ")
+                    .replace("/", ", ")
+                    .replace(Regex("[.,;\\s]+$"), "")
+                    .trim()
+                if (spokenText.none { it.isLetterOrDigit() }) return@forEachIndexed
                 val targetLocale = resolveAvailableLocale(engine, seg.localeTag) ?: baseLocale
                 engine.language = targetLocale
                 val queueMode = if (index == 0 && !shouldChain) {
@@ -116,7 +122,7 @@ class VoiceGuidanceSpeaker(context: Context) {
                     TextToSpeech.QUEUE_ADD
                 }
                 val suffix = if (index == segments.lastIndex) "-seg-$index-last" else "-seg-$index"
-                engine.speak(seg.text, queueMode, null, "${instruction.id}$suffix")
+                engine.speak(spokenText, queueMode, null, "${instruction.id}$suffix")
             }
         }
     }

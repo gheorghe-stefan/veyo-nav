@@ -2778,51 +2778,86 @@ private fun DetourProposalCard(
 private fun TurnGuidanceBanner(
     instruction: TurnInstruction,
 ) {
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(22.dp))
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(VeyoHudEmeraldTop, VeyoHudEmeraldBottom),
-                ),
-            )
-            .border(BorderStroke(1.2.dp, VeyoHudEmeraldBorder), RoundedCornerShape(22.dp)),
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Row(
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                .clip(RoundedCornerShape(22.dp))
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(VeyoHudEmeraldTop, VeyoHudEmeraldBottom),
+                    ),
+                )
+                .border(BorderStroke(1.2.dp, VeyoHudEmeraldBorder), RoundedCornerShape(22.dp)),
         ) {
-            Icon(
-                imageVector = maneuverIcon(instruction.maneuver),
-                contentDescription = instruction.maneuver.name,
-                tint = Color.White,
-                modifier = Modifier.size(46.dp),
-            )
-            Column(modifier = Modifier.weight(1f)) {
-                val formattedDist = RouteBarPresentationPolicy.formatTurnDistance(instruction.distanceToManeuverMeters)
-                if (formattedDist.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Icon(
+                    imageVector = maneuverIcon(instruction.maneuver),
+                    contentDescription = instruction.maneuver.name,
+                    tint = Color.White,
+                    modifier = Modifier.size(46.dp),
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    val formattedDist = RouteBarPresentationPolicy.formatTurnDistance(instruction.distanceToManeuverMeters)
+                    if (formattedDist.isNotEmpty()) {
+                        Text(
+                            text = formattedDist,
+                            fontSize = 32.sp,
+                            lineHeight = 34.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = Color.White,
+                            maxLines = 1,
+                        )
+                    }
                     Text(
-                        text = formattedDist,
-                        fontSize = 32.sp,
-                        lineHeight = 34.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = Color.White,
-                        maxLines = 1,
+                        text = instruction.displayText,
+                        fontSize = 17.sp,
+                        lineHeight = 20.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color(0xFFE6FFFA),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
-                Text(
-                    text = instruction.displayText,
-                    fontSize = 17.sp,
-                    lineHeight = 20.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = Color(0xFFE6FFFA),
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+            }
+        }
+
+        // Compact secondary "Then [icon]" green shield when a 2nd maneuver follows closely
+        instruction.nextManeuver?.let { secondManeuver ->
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = VeyoHudEmeraldBottom.copy(alpha = 0.94f),
+                contentColor = Color.White,
+                border = BorderStroke(1.1.dp, VeyoHudEmeraldBorder),
+                shadowElevation = 6.dp,
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = "Then",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFF99F6E4),
+                    )
+                    Icon(
+                        imageVector = maneuverIcon(secondManeuver),
+                        contentDescription = "Then ${secondManeuver.name}",
+                        tint = Color.White,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
             }
         }
     }

@@ -164,4 +164,36 @@ class DefaultGuidanceArbiterTest {
         assertTrue(instr!!.maneuver == ManeuverType.RIGHT, "Expected RIGHT after waypoint, got: ${instr.maneuver} (${instr.displayText})")
         assertTrue(instr.displayText.contains("Main St"), "Got: ${instr.displayText}")
     }
+
+    @Test
+    fun `linked maneuver speaks both without stray period and exposes nextManeuver for secondary shield`() {
+        val start = GeoPoint(47.3860, 9.5178)
+        val turnA = RouteGeometry.offsetPointMeters(start, northMeters = 200.0, eastMeters = 0.0)
+        val turnB = RouteGeometry.offsetPointMeters(turnA, northMeters = 0.0, eastMeters = 80.0)
+        val end = RouteGeometry.offsetPointMeters(turnB, northMeters = 200.0, eastMeters = 0.0)
+        val route = Route(
+            id = "linked-turns",
+            summary = "Linked turns",
+            totalDistanceMeters = 480.0,
+            estimatedDurationSeconds = 40L,
+            geometry = listOf(start, turnA, turnB, end),
+            steps = listOf(
+                RouteStep(0.0, 200.0, ManeuverType.DEPART, speedLimitKmh = 50),
+                RouteStep(200.0, 80.0, ManeuverType.RIGHT, roadName = "Trogenerstrasse", instructionHint = "Turn right onto Trogenerstrasse.", speedLimitKmh = 50),
+                RouteStep(280.0, 200.0, ManeuverType.LEFT, instructionHint = "Turn left.", speedLimitKmh = 50),
+            ),
+        )
+        val arbiter = DefaultGuidanceArbiter()
+        val approach = RouteGeometry.offsetPointMeters(start, northMeters = 120.0, eastMeters = 0.0)
+        val instr = arbiter.evaluate(
+            route = route,
+            position = FusedPosition(approach, 12.0, 0.0, 5.0, 1.0, PositionSource.GNSS, 1_000L),
+            nowEpochMs = 1_000L,
+        )
+        assertNotNull(instr)
+        assertTrue(instr!!.text.contains("then turn left"), "Voice should link both: ${instr.text}")
+        assertFalse(instr.text.contains(".,"), "No stray period before comma: ${instr.text}")
+        assertFalse(instr.displayText.contains("then", ignoreCase = true), "Main banner should stay concise: ${instr.displayText}")
+        assertTrue(instr.nextManeuver == ManeuverType.LEFT, "Secondary shield should carry LEFT maneuver")
+    }
 }

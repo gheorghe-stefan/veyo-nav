@@ -75,7 +75,8 @@ class DefaultGuidanceArbiter(
         )
 
         val text = formatInstruction(step, distanceToManeuver, stage, mergedHint, landmarkCue)
-        val displayText = formatDisplayText(step, stage, mergedHint, landmarkCue)
+        val displayText = formatDisplayText(step, stage, landmarkCue)
+        val nextManeuverForShield = if (mergedHint != null) nextStep?.maneuver else null
         val priority = when (stage) {
             PromptStage.ARRIVE -> GuidancePriority.CRITICAL
             PromptStage.ACTION_80M -> GuidancePriority.HIGH
@@ -114,6 +115,7 @@ class DefaultGuidanceArbiter(
             displayText = displayText,
             roadName = step.roadName,
             localCountryCode = localCountry,
+            nextManeuver = nextManeuverForShield,
         )
     }
 
@@ -184,7 +186,8 @@ class DefaultGuidanceArbiter(
         mergedSuffix: String?,
         landmarkCue: LandmarkCue?,
     ): String {
-        val core = step.instructionHint?.takeIf { it.isNotBlank() } ?: shortPhrase(step)
+        val rawCore = step.instructionHint?.takeIf { it.isNotBlank() } ?: shortPhrase(step)
+        val core = rawCore.replace(Regex("[.,;\\s]+$"), "").trim()
         val enrichedCore = if (landmarkCue != null && stage != PromptStage.ARRIVE) {
             "$core, ${landmarkCue.voicePhrase}"
         } else {
@@ -220,22 +223,20 @@ class DefaultGuidanceArbiter(
     private fun formatDisplayText(
         step: RouteStep,
         stage: PromptStage,
-        mergedSuffix: String?,
         landmarkCue: LandmarkCue?,
     ): String {
         if (stage == PromptStage.ARRIVE) return "Arrive at destination"
         val core = step.instructionHint
             ?.takeIf { it.isNotBlank() }
             ?.replace(Regex("^In \\d+ (meters|m|km),\\s*", RegexOption.IGNORE_CASE), "")
-            ?.replace(Regex("\\.\\s*$"), "")
+            ?.replace(Regex("[.,;\\s]+$"), "")
             ?: shortPhrase(step)
         val capitalized = core.replaceFirstChar { it.uppercaseChar() }
-        val withLandmark = if (landmarkCue != null) {
+        return if (landmarkCue != null) {
             "$capitalized • ${landmarkCue.displayPhrase}"
         } else {
             capitalized
         }
-        return if (mergedSuffix != null) "$withLandmark, $mergedSuffix" else withLandmark
     }
 
     private fun shortPhrase(step: RouteStep): String {
