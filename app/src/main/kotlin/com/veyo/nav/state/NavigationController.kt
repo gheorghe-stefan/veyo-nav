@@ -49,6 +49,7 @@ import com.veyo.nav.domain.model.RoutingEngineSource
 import com.veyo.nav.domain.model.SavedPlace
 import com.veyo.nav.domain.model.TollHandling
 import com.veyo.nav.domain.model.TrafficAvoidancePolicy
+import com.veyo.nav.domain.model.TrafficHazardKind
 import com.veyo.nav.domain.model.TrafficIncident
 import com.veyo.nav.domain.model.TrafficSeverity
 import com.veyo.nav.domain.model.TurnInstruction
@@ -2248,7 +2249,7 @@ class NavigationController(
                         state.selectedCorridorItem != null ||
                         state.selectedMapIncident != null ||
                         state.detourProposal != null
-                    if (dest != null && autoClosureRerouteAttempts < 2 && !state.isRouting && !isUserInspectingMap) {
+                    if (dest != null && autoClosureRerouteAttempts < 4 && !state.isRouting && !isUserInspectingMap) {
                         val blocking = blockingRoadClosuresOnRoute(
                             route = route,
                             incidents = incidents,
@@ -2550,7 +2551,8 @@ class NavigationController(
             .asSequence()
             .filter { inc ->
                 inc.severity == TrafficSeverity.CLOSED &&
-                    inc.categoryLabel.equals("Road Closed", ignoreCase = true) &&
+                    (inc.categoryLabel.equals("Road Closed", ignoreCase = true) ||
+                        inc.hazardKind == TrafficHazardKind.ROAD_CLOSED) &&
                     inc.id !in autoAvoidedClosureIds
             }
             .mapNotNull { inc ->

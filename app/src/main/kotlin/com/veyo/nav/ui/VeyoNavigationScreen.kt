@@ -910,9 +910,11 @@ private fun PortraitHudOverlay(
             val selectedCorridor = state.selectedCorridorItem
             val tapped = state.pendingMapTap
             if (selectedIncident != null) {
+                val isInRouteBar = state.activeRoute != null &&
+                    state.activeTrafficIncidents.any { it.id == selectedIncident.id }
                 TrafficIncidentDetailCard(
                     incident = selectedIncident,
-                    hasActiveRoute = state.activeRoute != null,
+                    hasActiveRoute = isInRouteBar,
                     onAvoid = controller::avoidSelectedMapIncident,
                     onDismiss = controller::dismissSelectedMapIncident,
                     modifier = Modifier.align(Alignment.End),
@@ -1100,9 +1102,11 @@ private fun LandscapeHudOverlay(
                 val selectedCorridor = state.selectedCorridorItem
                 val tapped = state.pendingMapTap
                 if (selectedIncident != null) {
+                    val isInRouteBar = state.activeRoute != null &&
+                        state.activeTrafficIncidents.any { it.id == selectedIncident.id }
                     TrafficIncidentDetailCard(
                         incident = selectedIncident,
-                        hasActiveRoute = state.activeRoute != null,
+                        hasActiveRoute = isInRouteBar,
                         onAvoid = controller::avoidSelectedMapIncident,
                         onDismiss = controller::dismissSelectedMapIncident,
                         modifier = Modifier.align(Alignment.End),

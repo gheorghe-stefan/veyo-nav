@@ -183,4 +183,51 @@ class OnRouteTrafficMatcherTest {
         assertEquals(1, items.size)
         assertTrue(items.single().id == "on-5")
     }
+
+    @Test
+    fun `single-carriageway mountain pass closure drawn in reverse with branching leg is matched`() {
+        val origin = GeoPoint(46.5400, 10.4300)
+        // Zigzag southbound pass (like Umbrail Pass -> Bormio)
+        val passGeometry = listOf(
+            RouteGeometry.offsetPointMeters(origin, northMeters = 0.0, eastMeters = 0.0),
+            RouteGeometry.offsetPointMeters(origin, northMeters = -200.0, eastMeters = 40.0),
+            RouteGeometry.offsetPointMeters(origin, northMeters = -400.0, eastMeters = -40.0),
+            RouteGeometry.offsetPointMeters(origin, northMeters = -600.0, eastMeters = 40.0),
+            RouteGeometry.offsetPointMeters(origin, northMeters = -800.0, eastMeters = -40.0),
+            RouteGeometry.offsetPointMeters(origin, northMeters = -1_000.0, eastMeters = 0.0),
+        )
+        val route = Route(
+            id = "route-umbrail",
+            geometry = passGeometry,
+            steps = listOf(RouteStep(0.0, 1_100.0, ManeuverType.STRAIGHT, speedLimitKmh = 60)),
+            totalDistanceMeters = 1_100.0,
+            estimatedDurationSeconds = 90L,
+        )
+        // TomTom closure drawn uphill (reversed!) along the shared centerline + branching east to Stelvio
+        val closureGeom = listOf(
+            passGeometry[5],
+            passGeometry[4],
+            passGeometry[3],
+            passGeometry[2],
+            // Branching east off-route toward Stelvio Pass
+            RouteGeometry.offsetPointMeters(passGeometry[2], northMeters = 50.0, eastMeters = 300.0),
+            RouteGeometry.offsetPointMeters(passGeometry[2], northMeters = 120.0, eastMeters = 600.0),
+            RouteGeometry.offsetPointMeters(passGeometry[2], northMeters = 200.0, eastMeters = 900.0),
+        )
+        val umbrailClosure = TrafficIncident(
+            id = "umbrail-closed",
+            description = "Road Closed — Umbrail / Stelvio Pass",
+            categoryLabel = "Road Closed",
+            severity = TrafficSeverity.CLOSED,
+            location = passGeometry[3],
+            delaySeconds = 0L,
+            lengthMeters = 1_800.0,
+            geometry = closureGeom,
+            hazardKind = TrafficHazardKind.ROAD_CLOSED,
+            isPersistentHazard = true,
+        )
+
+        val matched = OnRouteTrafficMatcher.matchAlongTrackMeters(route, umbrailClosure)
+        assertNotNull(matched, "Closed single-carriageway mountain pass must be detected even if reversed & branching")
+    }
 }
