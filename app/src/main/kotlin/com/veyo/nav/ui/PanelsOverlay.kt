@@ -952,7 +952,6 @@ internal fun OfflineRoutingPacksSection(
         items(routingPacks, key = { "routing-${it.pack.id}" }) { status ->
             val dl = status.state
             val flags = status.pack.countryCodes.joinToString("") { countryFlagEmoji(it) }
-            val estMb = status.pack.routingEstimatedSizeMb ?: status.pack.estimatedSizeMb
             Column(modifier = Modifier.fillMaxWidth()) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -966,7 +965,7 @@ internal fun OfflineRoutingPacksSection(
                             fontWeight = FontWeight.SemiBold,
                         )
                         Text(
-                            text = "${status.pack.subtitle} (~$estMb MB)",
+                            text = status.pack.subtitle,
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
