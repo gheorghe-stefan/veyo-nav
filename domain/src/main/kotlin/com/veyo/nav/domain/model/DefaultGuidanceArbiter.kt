@@ -10,6 +10,7 @@ import kotlin.math.roundToInt
 class DefaultGuidanceArbiter(
     private val spokenCooldownMs: Long = 4_000L,
     private val mergeWindowMeters: Double = 120.0,
+    private val minSpeakLeadSeconds: Double = 1.5,
 ) : IGuidanceArbiter {
 
     private enum class PromptStage {
@@ -73,6 +74,8 @@ class DefaultGuidanceArbiter(
             stepIndex = nextIndex,
             stage = stage,
             priority = priority,
+            distanceToManeuverMeters = distanceToManeuver,
+            speedMps = position.speedMps,
             nowEpochMs = nowEpochMs,
         )
 
@@ -111,10 +114,19 @@ class DefaultGuidanceArbiter(
         stepIndex: Int,
         stage: PromptStage,
         priority: GuidancePriority,
+        distanceToManeuverMeters: Double,
+        speedMps: Double,
         nowEpochMs: Long,
     ): Boolean {
         if (stage == PromptStage.HUD_ONLY) return false
         if ((stepIndex to stage) in spokenStages) return false
+        // Skip impossible-to-finish prompts when moving fast (e.g. 5x/10x demo mode or highway fork)
+        if (stage != PromptStage.ARRIVE && priority != GuidancePriority.CRITICAL && speedMps >= 3.0) {
+            val timeToManeuverSec = distanceToManeuverMeters / speedMps
+            if (timeToManeuverSec < minSpeakLeadSeconds) {
+                return false
+            }
+        }
         val previous = lastSpokenEpochMs
         if (previous != null && priority != GuidancePriority.CRITICAL &&
             nowEpochMs - previous < spokenCooldownMs

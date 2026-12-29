@@ -1,0 +1,91 @@
+package com.veyo.nav.domain
+
+import com.veyo.nav.domain.model.DefaultGuidanceArbiter
+import com.veyo.nav.domain.model.FusedPosition
+import com.veyo.nav.domain.model.GeoPoint
+import com.veyo.nav.domain.model.ManeuverType
+import com.veyo.nav.domain.model.PositionSource
+import com.veyo.nav.domain.model.Route
+import com.veyo.nav.domain.model.RouteGeometry
+import com.veyo.nav.domain.model.RouteStep
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+
+class DefaultGuidanceArbiterTest {
+
+    private fun testRoute(): Route {
+        val start = GeoPoint(47.3860, 9.5178)
+        val turn = RouteGeometry.offsetPointMeters(start, northMeters = 500.0, eastMeters = 0.0)
+        val end = RouteGeometry.offsetPointMeters(turn, northMeters = 0.0, eastMeters = 500.0)
+        return Route(
+            id = "voice-test",
+            summary = "Voice timing test",
+            totalDistanceMeters = 1_000.0,
+            estimatedDurationSeconds = 60L,
+            geometry = listOf(start, turn, end),
+            steps = listOf(
+                RouteStep(
+                    distanceFromStartMeters = 0.0,
+                    lengthMeters = 500.0,
+                    maneuver = ManeuverType.DEPART,
+                    instructionHint = "Head north",
+                ),
+                RouteStep(
+                    distanceFromStartMeters = 500.0,
+                    lengthMeters = 500.0,
+                    maneuver = ManeuverType.RIGHT,
+                    instructionHint = "Turn right",
+                ),
+                RouteStep(
+                    distanceFromStartMeters = 1_000.0,
+                    lengthMeters = 0.0,
+                    maneuver = ManeuverType.ARRIVE,
+                    instructionHint = "Arrive",
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun `skips speaking when effective speed leaves less than lead time before maneuver`() {
+        val arbiter = DefaultGuidanceArbiter(minSpeakLeadSeconds = 1.5)
+        val route = testRoute()
+        val loc70mBeforeTurn = RouteGeometry.offsetPointMeters(route.geometry.first(), northMeters = 430.0, eastMeters = 0.0)
+
+        // 10x demo speed on a 100 km/h road (~278 m/s): 70 m left = 0.25 s -> must NOT speak
+        val tooFast = arbiter.evaluate(
+            route = route,
+            position = FusedPosition(
+                location = loc70mBeforeTurn,
+                speedMps = 278.0,
+                bearingDegrees = 0.0,
+                accuracyMeters = 5.0,
+                confidence = 1.0,
+                source = PositionSource.GNSS,
+                timestampEpochMs = 1_000L,
+            ),
+            nowEpochMs = 1_000L,
+        )
+        assertNotNull(tooFast)
+        assertFalse(tooFast!!.shouldSpeak)
+
+        // Normal city speed (~10 m/s): 70 m left = 7.0 s -> SHOULD speak
+        val normalSpeed = arbiter.evaluate(
+            route = route,
+            position = FusedPosition(
+                location = loc70mBeforeTurn,
+                speedMps = 10.0,
+                bearingDegrees = 0.0,
+                accuracyMeters = 5.0,
+                confidence = 1.0,
+                source = PositionSource.GNSS,
+                timestampEpochMs = 2_000L,
+            ),
+            nowEpochMs = 2_000L,
+        )
+        assertNotNull(normalSpeed)
+        assertTrue(normalSpeed!!.shouldSpeak)
+    }
+}

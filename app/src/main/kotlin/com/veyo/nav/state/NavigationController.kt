@@ -392,6 +392,8 @@ class NavigationController(
     private val corridorProjector: CorridorEventProjector = CorridorEventProjector(),
     private val corridorLandmarks: List<CorridorLandmark> = EuropeanCorridorCatalog.allLandmarks,
     private val onSpeakInstruction: (TurnInstruction) -> Unit = {},
+    private val onStopSpeech: () -> Unit = {},
+    private val onSyncSpeechStep: (String?) -> Unit = {},
     private val onLogEvent: (String, Map<String, Any?>) -> Unit = { _, _ -> },
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val onRecordGnssTrace: (FusedPosition) -> Unit = {},
@@ -648,8 +650,13 @@ class NavigationController(
             lastSimEvalMs = now
         }
         val freshlyEvaluated = activelyNavigating && shouldEvalSim
+        val evalPosition = if (isSimulated && state.demoSpeedMultiplier > 1.0) {
+            position.copy(speedMps = position.speedMps * state.demoSpeedMultiplier)
+        } else {
+            position
+        }
         val rawInstruction = if (freshlyEvaluated) {
-            guidanceArbiter.evaluate(route, position, now)
+            guidanceArbiter.evaluate(route, evalPosition, now)
         } else if (activelyNavigating) {
             state.activeInstruction?.copy(shouldSpeak = false)
         } else {
@@ -664,6 +671,11 @@ class NavigationController(
             rawInstruction.copy(text = "Reaching waypoint $activeWpName")
         } else {
             rawInstruction
+        }
+
+        // Immediately cut off any in-progress TTS utterance once the car passes that maneuver
+        if (freshlyEvaluated) {
+            onSyncSpeechStep(instruction?.id)
         }
 
         if (freshlyEvaluated &&
@@ -3264,6 +3276,7 @@ class NavigationController(
         reverseGeocodeJob?.cancel()
         simulator.clear()
         guidanceArbiter.reset()
+        onStopSpeech()
         offRouteDetector.reset()
         outlierFilter.reset()
         bearingStabilizer.reset()

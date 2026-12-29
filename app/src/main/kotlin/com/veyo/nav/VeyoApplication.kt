@@ -133,6 +133,8 @@ class VeyoApplication : Application() {
             defaultMapTilerApiKey = BuildConfig.DEFAULT_MAPTILER_API_KEY,
             defaultTomTomApiKey = BuildConfig.DEFAULT_TOMTOM_API_KEY,
             onSpeakInstruction = { instruction -> speaker.speak(instruction) },
+            onStopSpeech = { speaker.stop() },
+            onSyncSpeechStep = { instructionId -> speaker.stopIfStepChanged(instructionId) },
             onLogEvent = { event, extras -> telemetryLogger.logEvent(event, extras) },
             onRecordGnssTrace = { pos ->
                 telemetryLogger.recordGnssTrace(pos, liveGnssEngine.currentUsedSatellites)

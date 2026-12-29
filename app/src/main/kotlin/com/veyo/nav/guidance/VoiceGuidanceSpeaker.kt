@@ -2,18 +2,21 @@ package com.veyo.nav.guidance
 
 import android.content.Context
 import android.speech.tts.TextToSpeech
-import com.veyo.nav.domain.model.GuidancePriority
+import android.speech.tts.UtteranceProgressListener
 import com.veyo.nav.domain.model.TurnInstruction
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Crash-safe Android [TextToSpeech] voice guidance adapter.
- * Follows device system locale with automatic fallback to English.
+ * - Always flushes stale queued utterances so prompts never lag behind the car.
+ * - Tracks the active maneuver step key and cuts off speech immediately once that turn passes.
  */
 class VoiceGuidanceSpeaker(context: Context) {
 
     private val isReady = AtomicBoolean(false)
+    private val activeStepKey = AtomicReference<String?>(null)
     private var tts: TextToSpeech? = null
 
     init {
@@ -28,6 +31,21 @@ class VoiceGuidanceSpeaker(context: Context) {
                     ) {
                         engine.setLanguage(Locale.ENGLISH)
                     }
+                    engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                        override fun onStart(utteranceId: String?) = Unit
+                        override fun onDone(utteranceId: String?) {
+                            if (extractStepKey(utteranceId) == activeStepKey.get()) {
+                                activeStepKey.set(null)
+                            }
+                        }
+
+                        @Deprecated("Deprecated in Java")
+                        override fun onError(utteranceId: String?) {
+                            if (extractStepKey(utteranceId) == activeStepKey.get()) {
+                                activeStepKey.set(null)
+                            }
+                        }
+                    })
                     isReady.set(true)
                 }
             }
@@ -36,25 +54,46 @@ class VoiceGuidanceSpeaker(context: Context) {
 
     fun speak(instruction: TurnInstruction) {
         if (!isReady.get()) return
-        val queueMode = when (instruction.priority) {
-            GuidancePriority.HIGH, GuidancePriority.CRITICAL -> TextToSpeech.QUEUE_FLUSH
-            GuidancePriority.LOW, GuidancePriority.NORMAL -> TextToSpeech.QUEUE_ADD
-        }
+        activeStepKey.set(extractStepKey(instruction.id))
         runCatching {
-            tts?.speak(instruction.text, queueMode, null, instruction.id)
+            // Always flush so newer guidance immediately replaces stale prompts (no backlog).
+            tts?.speak(instruction.text, TextToSpeech.QUEUE_FLUSH, null, instruction.id)
+        }
+    }
+
+    /**
+     * Immediately cuts off an in-progress utterance if navigation has moved past that step.
+     */
+    fun stopIfStepChanged(currentInstructionId: String?) {
+        val speakingStep = activeStepKey.get() ?: return
+        val currentStep = extractStepKey(currentInstructionId)
+        if (currentStep == null || currentStep != speakingStep) {
+            stop()
         }
     }
 
     fun stop() {
+        activeStepKey.set(null)
         runCatching { tts?.stop() }
     }
 
     fun shutdown() {
         isReady.set(false)
+        activeStepKey.set(null)
         runCatching {
             tts?.stop()
             tts?.shutdown()
         }
         tts = null
+    }
+
+    internal companion object {
+        fun extractStepKey(instructionId: String?): String? {
+            if (instructionId.isNullOrBlank()) return null
+            val stepMarker = instructionId.indexOf("-step-")
+            if (stepMarker < 0) return null
+            val stageDash = instructionId.indexOf('-', startIndex = stepMarker + 6)
+            return if (stageDash > stepMarker) instructionId.substring(0, stageDash) else instructionId
+        }
     }
 }
