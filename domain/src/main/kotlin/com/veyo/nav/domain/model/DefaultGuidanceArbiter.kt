@@ -4,8 +4,9 @@ import com.veyo.nav.domain.port.IGuidanceArbiter
 import kotlin.math.roundToInt
 
 /**
- * Pure domain [IGuidanceArbiter] with staged approach prompts (1 km / 300 m / 80 m / arrival),
- * cooldown throttling, deduplication, and close-maneuver merging.
+ * Pure domain [IGuidanceArbiter] with speed-adaptive staged approach prompts
+ * (motorway 2.5 km / 1 km / 300 m; rural 1.5 km / 500 m / 150 m; city 400 m / 180 m / 70 m),
+ * cooldown throttling, deduplication, close-maneuver merging, and landmark enrichment.
  */
 class DefaultGuidanceArbiter(
     private val spokenCooldownMs: Long = 4_000L,
@@ -49,7 +50,10 @@ class DefaultGuidanceArbiter(
 
         val step = route.steps[nextIndex]
         val distanceToManeuver = (step.distanceFromStartMeters - alongMeters).coerceAtLeast(0.0)
-        val stage = classifyStage(step.maneuver, distanceToManeuver)
+        // Use the approach road's speed limit (the road we are currently driving on), not the road we turn onto.
+        val approachStep = route.steps.getOrNull(nextIndex - 1)
+        val roadSpeedKmh = approachStep?.speedLimitKmh?.toDouble() ?: (position.speedMps * 3.6)
+        val stage = classifyStage(step.maneuver, distanceToManeuver, roadSpeedKmh)
 
         val nextStep = route.steps.getOrNull(nextIndex + 1)
         val mergedHint = if (
@@ -118,14 +122,32 @@ class DefaultGuidanceArbiter(
         lastSpokenEpochMs = null
     }
 
-    private fun classifyStage(maneuver: ManeuverType, distanceMeters: Double): PromptStage =
-        when {
-            maneuver == ManeuverType.ARRIVE && distanceMeters <= 35.0 -> PromptStage.ARRIVE
-            distanceMeters <= 80.0 -> PromptStage.ACTION_80M
-            distanceMeters <= 300.0 -> PromptStage.PREPARE_300M
-            distanceMeters <= 1_000.0 -> PromptStage.FAR_1000M
+    private data class PromptThresholds(
+        val farMeters: Double,
+        val prepareMeters: Double,
+        val actionMeters: Double,
+    )
+
+    private fun thresholdsForSpeed(speedKmh: Double): PromptThresholds = when {
+        speedKmh >= 100.0 -> PromptThresholds(farMeters = 2_500.0, prepareMeters = 1_000.0, actionMeters = 300.0)
+        speedKmh >= 70.0 -> PromptThresholds(farMeters = 1_500.0, prepareMeters = 500.0, actionMeters = 150.0)
+        else -> PromptThresholds(farMeters = 400.0, prepareMeters = 180.0, actionMeters = 70.0)
+    }
+
+    private fun classifyStage(
+        maneuver: ManeuverType,
+        distanceMeters: Double,
+        roadSpeedKmh: Double,
+    ): PromptStage {
+        if (maneuver == ManeuverType.ARRIVE && distanceMeters <= 35.0) return PromptStage.ARRIVE
+        val t = thresholdsForSpeed(roadSpeedKmh)
+        return when {
+            distanceMeters <= t.actionMeters -> PromptStage.ACTION_80M
+            distanceMeters <= t.prepareMeters -> PromptStage.PREPARE_300M
+            distanceMeters <= t.farMeters -> PromptStage.FAR_1000M
             else -> PromptStage.HUD_ONLY
         }
+    }
 
     private fun shouldTriggerVoice(
         stepIndex: Int,
@@ -168,18 +190,9 @@ class DefaultGuidanceArbiter(
         }
         val base = when (stage) {
             PromptStage.ARRIVE -> "You have arrived at your destination"
-            PromptStage.ACTION_80M -> {
-                val rounded = ((distanceMeters / 10.0).roundToInt() * 10).coerceAtLeast(10)
-                "In $rounded meters, $enrichedCore"
-            }
-            PromptStage.PREPARE_300M -> {
-                val rounded = ((distanceMeters / 50.0).roundToInt() * 50).coerceAtLeast(50)
-                "In $rounded meters, $enrichedCore"
-            }
-            PromptStage.FAR_1000M -> {
-                val rounded = ((distanceMeters / 100.0).roundToInt() * 100).coerceAtLeast(100)
-                "In $rounded meters, $enrichedCore"
-            }
+            PromptStage.ACTION_80M -> "In ${formatSpokenDistance(distanceMeters, stepMeters = 10.0)}, $enrichedCore"
+            PromptStage.PREPARE_300M -> "In ${formatSpokenDistance(distanceMeters, stepMeters = 50.0)}, $enrichedCore"
+            PromptStage.FAR_1000M -> "In ${formatSpokenDistance(distanceMeters, stepMeters = 100.0)}, $enrichedCore"
             PromptStage.HUD_ONLY -> enrichedCore
         }
         return if (mergedSuffix != null && stage != PromptStage.ARRIVE) {
@@ -187,6 +200,19 @@ class DefaultGuidanceArbiter(
         } else {
             base
         }
+    }
+
+    private fun formatSpokenDistance(distanceMeters: Double, stepMeters: Double): String {
+        if (distanceMeters >= 950.0) {
+            val halfKm = (distanceMeters / 500.0).roundToInt() * 0.5
+            return when {
+                halfKm == 1.0 -> "1 kilometer"
+                halfKm % 1.0 == 0.0 -> "${halfKm.toInt()} kilometers"
+                else -> "${String.format(java.util.Locale.US, "%.1f", halfKm)} kilometers"
+            }
+        }
+        val rounded = ((distanceMeters / stepMeters).roundToInt() * stepMeters.toInt()).coerceAtLeast(stepMeters.toInt())
+        return "$rounded meters"
     }
 
     private fun formatDisplayText(

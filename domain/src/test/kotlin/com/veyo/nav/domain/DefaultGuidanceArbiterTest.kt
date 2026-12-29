@@ -88,4 +88,48 @@ class DefaultGuidanceArbiterTest {
         assertNotNull(normalSpeed)
         assertTrue(normalSpeed!!.shouldSpeak)
     }
+
+    @Test
+    fun `motorway warns at 2_5km and speaks kilometers naturally while city stays tight`() {
+        val start = GeoPoint(47.3860, 9.5178)
+        val exit = RouteGeometry.offsetPointMeters(start, northMeters = 3_000.0, eastMeters = 0.0)
+        val end = RouteGeometry.offsetPointMeters(exit, northMeters = 0.0, eastMeters = 500.0)
+        val motorwayRoute = Route(
+            id = "mw-test",
+            summary = "Motorway test",
+            totalDistanceMeters = 3_500.0,
+            estimatedDurationSeconds = 120L,
+            geometry = listOf(start, exit, end),
+            steps = listOf(
+                RouteStep(0.0, 3_000.0, ManeuverType.DEPART, speedLimitKmh = 120),
+                RouteStep(3_000.0, 500.0, ManeuverType.SLIGHT_RIGHT, instructionHint = "Take exit 5", speedLimitKmh = 120),
+            ),
+        )
+        val arbiter = DefaultGuidanceArbiter()
+        val at2400m = RouteGeometry.offsetPointMeters(start, northMeters = 600.0, eastMeters = 0.0)
+        val mwPreWarn = arbiter.evaluate(
+            route = motorwayRoute,
+            position = FusedPosition(at2400m, 33.0, 0.0, 5.0, 1.0, PositionSource.GNSS, 1_000L),
+            nowEpochMs = 1_000L,
+        )
+        assertNotNull(mwPreWarn)
+        assertTrue(mwPreWarn!!.shouldSpeak)
+        assertTrue(mwPreWarn.text.startsWith("In 2.5 kilometers"), "Got: ${mwPreWarn.text}")
+
+        val cityRoute = motorwayRoute.copy(
+            id = "city-test",
+            steps = listOf(
+                RouteStep(0.0, 3_000.0, ManeuverType.DEPART, speedLimitKmh = 50),
+                RouteStep(3_000.0, 500.0, ManeuverType.RIGHT, instructionHint = "Turn right", speedLimitKmh = 50),
+            ),
+        )
+        val cityArbiter = DefaultGuidanceArbiter()
+        val cityFar = cityArbiter.evaluate(
+            route = cityRoute,
+            position = FusedPosition(at2400m, 14.0, 0.0, 5.0, 1.0, PositionSource.GNSS, 1_000L),
+            nowEpochMs = 1_000L,
+        )
+        assertNotNull(cityFar)
+        assertFalse(cityFar!!.shouldSpeak)
+    }
 }
