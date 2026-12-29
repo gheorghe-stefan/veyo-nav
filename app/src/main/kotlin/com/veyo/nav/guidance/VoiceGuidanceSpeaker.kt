@@ -8,12 +8,15 @@ import com.veyo.nav.domain.model.TurnInstruction
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Crash-safe Android [TextToSpeech] voice guidance adapter.
- * - Always flushes stale queued utterances so prompts never lag behind the car.
- * - Tracks the active maneuver step key and cuts off speech immediately once that turn passes.
+ * - Estimates whether an in-progress instruction will finish before the next one arrives;
+ *   if it is still speaking, chains the new instruction smoothly (`QUEUE_ADD`, bounded to
+ *   avoid long demo-mode backlogs) instead of cutting it off mid-sentence.
  * - Speaks local road/city names using the route country's TTS locale when installed (Option A),
  *   falling back silently to the base instruction language when unavailable.
  */
@@ -21,6 +24,8 @@ class VoiceGuidanceSpeaker(context: Context) {
 
     private val isReady = AtomicBoolean(false)
     private val activeStepKey = AtomicReference<String?>(null)
+    private val estimatedSpeechEndMs = AtomicLong(0L)
+    private val queuedUtterances = AtomicInteger(0)
     private val localeCache = ConcurrentHashMap<String, Locale>()
     private val unavailableLocales = ConcurrentHashMap.newKeySet<String>()
     private var baseLocale: Locale = Locale.ENGLISH
@@ -44,19 +49,21 @@ class VoiceGuidanceSpeaker(context: Context) {
                     engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                         override fun onStart(utteranceId: String?) = Unit
                         override fun onDone(utteranceId: String?) {
-                            if (extractStepKey(utteranceId) == activeStepKey.get()) {
-                                // Only clear after the last segment of a multi-part utterance finishes
-                                if (utteranceId == null || !utteranceId.contains("-seg-") || utteranceId.endsWith("-last")) {
+                            if (utteranceId == null || !utteranceId.contains("-seg-") || utteranceId.endsWith("-last")) {
+                                val remaining = queuedUtterances.decrementAndGet().coerceAtLeast(0)
+                                queuedUtterances.set(remaining)
+                                if (remaining == 0) {
                                     activeStepKey.set(null)
+                                    estimatedSpeechEndMs.set(0L)
                                 }
                             }
                         }
 
                         @Deprecated("Deprecated in Java")
                         override fun onError(utteranceId: String?) {
-                            if (extractStepKey(utteranceId) == activeStepKey.get()) {
-                                activeStepKey.set(null)
-                            }
+                            queuedUtterances.set(0)
+                            activeStepKey.set(null)
+                            estimatedSpeechEndMs.set(0L)
                         }
                     })
                     isReady.set(true)
@@ -68,20 +75,46 @@ class VoiceGuidanceSpeaker(context: Context) {
     fun speak(instruction: TurnInstruction) {
         if (!isReady.get()) return
         val engine = tts ?: return
+        val nowMs = System.currentTimeMillis()
+        val speakingStep = activeStepKey.get()
+        val newStep = extractStepKey(instruction.id)
+        val isStillSpeaking = nowMs < estimatedSpeechEndMs.get() && queuedUtterances.get() > 0
+
+        // Chain instruction B after A if A is still speaking and backlog is small (<= 1 queued behind A).
+        val shouldChain = isStillSpeaking && queuedUtterances.get() < MAX_CHAINED_UTTERANCES
+        val textToSpeak = if (shouldChain && newStep != null && speakingStep != null && newStep != speakingStep) {
+            "Then, ${instruction.text}"
+        } else {
+            instruction.text
+        }
+
         val segments = LocalizedSpeechSegmenter.segment(
-            text = instruction.text,
+            text = textToSpeak,
             roadName = instruction.roadName,
             localCountryCode = instruction.localCountryCode,
             baseLocaleTag = baseLocale.toLanguageTag(),
         )
         if (segments.isEmpty()) return
 
-        activeStepKey.set(extractStepKey(instruction.id))
+        val estDurationMs = estimateSpeechDurationMs(textToSpeak, segments.size)
+        if (shouldChain) {
+            estimatedSpeechEndMs.set(estimatedSpeechEndMs.get().coerceAtLeast(nowMs) + estDurationMs)
+            queuedUtterances.incrementAndGet()
+        } else {
+            estimatedSpeechEndMs.set(nowMs + estDurationMs)
+            queuedUtterances.set(1)
+        }
+        activeStepKey.set(newStep)
+
         runCatching {
             segments.forEachIndexed { index, seg ->
                 val targetLocale = resolveAvailableLocale(engine, seg.localeTag) ?: baseLocale
                 engine.language = targetLocale
-                val queueMode = if (index == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+                val queueMode = if (index == 0 && !shouldChain) {
+                    TextToSpeech.QUEUE_FLUSH
+                } else {
+                    TextToSpeech.QUEUE_ADD
+                }
                 val suffix = if (index == segments.lastIndex) "-seg-$index-last" else "-seg-$index"
                 engine.speak(seg.text, queueMode, null, "${instruction.id}$suffix")
             }
@@ -108,25 +141,18 @@ class VoiceGuidanceSpeaker(context: Context) {
         }
     }
 
-    /**
-     * Immediately cuts off an in-progress utterance if navigation has moved past that step.
-     */
-    fun stopIfStepChanged(currentInstructionId: String?) {
-        val speakingStep = activeStepKey.get() ?: return
-        val currentStep = extractStepKey(currentInstructionId)
-        if (currentStep == null || currentStep != speakingStep) {
-            stop()
-        }
-    }
-
     fun stop() {
         activeStepKey.set(null)
+        estimatedSpeechEndMs.set(0L)
+        queuedUtterances.set(0)
         runCatching { tts?.stop() }
     }
 
     fun shutdown() {
         isReady.set(false)
         activeStepKey.set(null)
+        estimatedSpeechEndMs.set(0L)
+        queuedUtterances.set(0)
         runCatching {
             tts?.stop()
             tts?.shutdown()
@@ -135,6 +161,14 @@ class VoiceGuidanceSpeaker(context: Context) {
     }
 
     internal companion object {
+        private const val MAX_CHAINED_UTTERANCES = 2
+
+        fun estimateSpeechDurationMs(text: String, segmentCount: Int): Long {
+            val baseMs = (text.length * 68L).coerceAtLeast(1_200L)
+            val switchPauseMs = (segmentCount - 1).coerceAtLeast(0) * 250L
+            return baseMs + switchPauseMs
+        }
+
         fun extractStepKey(instructionId: String?): String? {
             if (instructionId.isNullOrBlank()) return null
             val stepMarker = instructionId.indexOf("-step-")

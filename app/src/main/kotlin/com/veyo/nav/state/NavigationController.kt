@@ -39,6 +39,7 @@ import com.veyo.nav.domain.model.PoiCategory
 import com.veyo.nav.domain.model.PositionSource
 import com.veyo.nav.domain.model.RegionPackStatus
 import com.veyo.nav.domain.model.Route
+import com.veyo.nav.domain.model.RouteBarPresentationPolicy
 import com.veyo.nav.domain.model.RouteElevationProfile
 import com.veyo.nav.domain.model.RouteGeometry
 import com.veyo.nav.domain.model.RouteJurisdictionSummary
@@ -393,7 +394,6 @@ class NavigationController(
     private val corridorLandmarks: List<CorridorLandmark> = EuropeanCorridorCatalog.allLandmarks,
     private val onSpeakInstruction: (TurnInstruction) -> Unit = {},
     private val onStopSpeech: () -> Unit = {},
-    private val onSyncSpeechStep: (String?) -> Unit = {},
     private val onLogEvent: (String, Map<String, Any?>) -> Unit = { _, _ -> },
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val onRecordGnssTrace: (FusedPosition) -> Unit = {},
@@ -677,11 +677,6 @@ class NavigationController(
             rawInstruction
         }
 
-        // Immediately cut off any in-progress TTS utterance once the car passes that maneuver
-        if (freshlyEvaluated) {
-            onSyncSpeechStep(instruction?.id)
-        }
-
         if (freshlyEvaluated &&
             instruction != null &&
             instruction.shouldSpeak &&
@@ -871,8 +866,14 @@ class NavigationController(
                 alongTrackMeters = simulator.playbackState.value?.distanceMeters ?: state.demoProgressMeters,
                 positionSource = position.source,
             )
-            // Keep HUD state decoupled from 30 fps simulated ticks unless instruction or source changed
-            if (position.source != state.positionSource || instruction?.id != state.activeInstruction?.id) {
+            // Keep HUD state decoupled from 30 fps simulated ticks unless source, step, text, or rounded distance changed
+            val prevInstr = state.activeInstruction
+            val instrChanged = instruction?.id != prevInstr?.id ||
+                instruction?.displayText != prevInstr?.displayText ||
+                (instruction != null && prevInstr != null &&
+                    RouteBarPresentationPolicy.formatTurnDistance(instruction.distanceToManeuverMeters) !=
+                    RouteBarPresentationPolicy.formatTurnDistance(prevInstr.distanceToManeuverMeters))
+            if (position.source != state.positionSource || instrChanged) {
                 _uiState.update {
                     it.copy(
                         positionSource = position.source,
