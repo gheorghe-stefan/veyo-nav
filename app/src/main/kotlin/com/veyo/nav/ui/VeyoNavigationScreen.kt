@@ -885,12 +885,11 @@ private fun PortraitHudOverlay(
                 )
             }
 
-            CollapsibleToolsBar(
+            UnifiedCornerMenu(
                 state = state,
                 controller = controller,
                 expanded = isToolsExpanded,
                 onToggle = { isToolsExpanded = !isToolsExpanded },
-                wrapInFlowRow = true,
                 modifier = Modifier.align(Alignment.End),
             )
         }
@@ -1038,13 +1037,6 @@ private fun PortraitHudOverlay(
                         modifier = Modifier.align(Alignment.CenterHorizontally),
                     )
                 }
-
-                MinimalIconBar(
-                    activePanel = state.activePanel,
-                    vehicleType = state.vehicleProfile.type,
-                    onSelect = controller::togglePanel,
-                    onMinimize = onToggleMinimizeBottomBar,
-                )
             }
         }
     }
@@ -1063,11 +1055,8 @@ private fun LandscapeHudOverlay(
     onRequestRenameSavedPlace: (SavedPlace) -> Unit,
     onRequestDeleteSavedPlace: (SavedPlace) -> Unit,
 ) {
-    // HUD Proposal B — 2 clean columns (Option A: inline menu flush with Turn Banner & Speed card):
+    // HUD Proposal B — 2 clean columns with unified top-right L-shaped corner menu:
     // Main highway canvas | Full-height Route Bar.
-    var isLandscapeMenuExpanded by rememberSaveable(state.isActivelyNavigating) {
-        mutableStateOf(!state.isActivelyNavigating)
-    }
     var isToolsExpanded by rememberSaveable(state.isActivelyNavigating) {
         mutableStateOf(!state.isActivelyNavigating)
     }
@@ -1142,25 +1131,14 @@ private fun LandscapeHudOverlay(
                         )
                     }
 
-                    CollapsibleToolsBar(
+                    UnifiedCornerMenu(
                         state = state,
                         controller = controller,
                         expanded = isToolsExpanded,
                         onToggle = { isToolsExpanded = !isToolsExpanded },
-                        wrapInFlowRow = false,
                     )
                 }
             }
-
-            // Middle-Left (same flush column as Turn Banner & Speed card): Inline collapsible 3-icon menu
-            LandscapeInlineMenuPill(
-                activePanel = state.activePanel,
-                vehicleType = state.vehicleProfile.type,
-                expanded = isLandscapeMenuExpanded,
-                onSelect = controller::togglePanel,
-                onToggleExpanded = { isLandscapeMenuExpanded = !isLandscapeMenuExpanded },
-                modifier = Modifier.align(Alignment.Start),
-            )
 
             // Bottom Band: Interactive cards + Bottom-left Speed/Limit (+ No GPS) + Center Alts/Hint + Bottom-right thumb Stop/X
             Column(
@@ -1343,78 +1321,149 @@ private fun NoGpsPill(positionSource: PositionSource) {
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun CollapsibleToolsBar(
+private fun UnifiedCornerMenu(
     state: NavigationUiState,
     controller: NavigationController,
     expanded: Boolean,
     onToggle: () -> Unit,
-    wrapInFlowRow: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    Surface(
-        shape = RoundedCornerShape(26.dp),
-        color = VeyoHudGlassBg,
-        border = BorderStroke(1.2.dp, VeyoHudGlassBorder),
-        shadowElevation = 10.dp,
-        modifier = modifier,
-    ) {
-        if (expanded) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                modifier = Modifier.padding(start = 7.dp, end = 5.dp, top = 6.dp, bottom = 6.dp),
-            ) {
-                if (wrapInFlowRow) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.End),
-                        verticalArrangement = Arrangement.spacedBy(5.dp),
-                        modifier = Modifier.weight(1f, fill = false),
-                    ) {
-                        QuickMapActionButtons(state, controller)
-                    }
-                } else {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        QuickMapActionButtons(state, controller)
-                    }
-                }
-                Surface(
-                    shape = CircleShape,
-                    color = VeyoHudGlassOrb,
-                    border = BorderStroke(1.dp, VeyoHudGlassBorder),
-                    modifier = Modifier
-                        .size(40.dp)
-                        .clip(CircleShape)
-                        .clickable(onClick = onToggle),
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = Icons.Default.ChevronRight,
-                            contentDescription = "Hide tools",
-                            tint = Color(0xFFE2E8F0),
-                            modifier = Modifier.size(24.dp),
-                        )
-                    }
-                }
-            }
-        } else {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(CircleShape)
-                    .clickable(onClick = onToggle),
-            ) {
+    if (!expanded) {
+        Surface(
+            shape = CircleShape,
+            color = VeyoHudGlassBg,
+            border = BorderStroke(1.2.dp, VeyoHudGlassBorder),
+            shadowElevation = 10.dp,
+            modifier = modifier
+                .size(46.dp)
+                .clip(CircleShape)
+                .clickable(onClick = onToggle),
+        ) {
+            Box(contentAlignment = Alignment.Center) {
                 Icon(
                     imageVector = Icons.Default.ChevronLeft,
-                    contentDescription = "Show tools",
+                    contentDescription = "Show menus",
                     tint = Color(0xFFE2E8F0),
                     modifier = Modifier.size(26.dp),
                 )
+            }
+        }
+        return
+    }
+
+    val keyShape = RoundedCornerShape(14.dp)
+    val orbBorder = Color(0xFF64748B).copy(alpha = 0.45f)
+    val orbTint = Color(0xFFE2E8F0)
+    val vehicleIcon = if (state.vehicleProfile.type == VehicleType.CAMPER) {
+        Icons.Outlined.AirportShuttle
+    } else {
+        Icons.Outlined.DirectionsCar
+    }
+    val vehicleLabel = if (state.vehicleProfile.type == VehicleType.CAMPER) "Camper" else "Car"
+
+    var topRowHeightPx by remember { mutableFloatStateOf(0f) }
+    var rightColWidthPx by remember { mutableFloatStateOf(0f) }
+
+    Column(
+        horizontalAlignment = Alignment.End,
+        modifier = modifier.drawBehind {
+            val w = size.width
+            val h = size.height
+            val padPx = 6.dp.toPx()
+            val topH = (topRowHeightPx + padPx).coerceIn(1f, h)
+            val rightW = (rightColWidthPx + padPx).coerceIn(1f, w)
+            val r = minOf(20.dp.toPx(), topH / 2f, rightW / 2f)
+            val ri = minOf(14.dp.toPx(), (w - rightW) / 2f, (h - topH) / 2f).coerceAtLeast(2f)
+
+            val path = Path().apply {
+                moveTo(r, 0f)
+                lineTo(w - r, 0f)
+                quadraticTo(w, 0f, w, r)
+                lineTo(w, h - r)
+                quadraticTo(w, h, w - r, h)
+                lineTo(w - rightW + r, h)
+                quadraticTo(w - rightW, h, w - rightW, h - r)
+                lineTo(w - rightW, topH + ri)
+                quadraticTo(w - rightW, topH, w - rightW - ri, topH)
+                lineTo(r, topH)
+                quadraticTo(0f, topH, 0f, topH - r)
+                lineTo(0f, r)
+                quadraticTo(0f, 0f, r, 0f)
+                close()
+            }
+            drawPath(path = path, color = VeyoHudGlassBg)
+            drawPath(
+                path = path,
+                color = VeyoHudGlassBorder,
+                style = Stroke(width = 1.2.dp.toPx()),
+            )
+        },
+    ) {
+        // Horizontal arm: 5 quick UI options + corner '>' hide toggle
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            modifier = Modifier
+                .onSizeChanged { topRowHeightPx = it.height.toFloat() }
+                .padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = 0.dp),
+        ) {
+            QuickMapActionButtons(state, controller)
+            Surface(
+                shape = keyShape,
+                color = VeyoHudGlassOrb,
+                border = BorderStroke(1.2.dp, VeyoHudCyanGlow.copy(alpha = 0.65f)),
+                modifier = Modifier
+                    .size(46.dp)
+                    .clip(keyShape)
+                    .clickable(onClick = onToggle),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Default.ChevronRight,
+                        contentDescription = "Hide menus",
+                        tint = orbTint,
+                        modifier = Modifier.size(25.dp),
+                    )
+                }
+            }
+        }
+
+        // Vertical arm: 3 app menu buttons (Route, Car/Camper, Settings)
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+            modifier = Modifier
+                .onSizeChanged { rightColWidthPx = it.width.toFloat() }
+                .padding(start = 0.dp, end = 6.dp, top = 5.dp, bottom = 6.dp),
+        ) {
+            listOf(
+                Triple(NavPanel.ROUTE, Icons.AutoMirrored.Filled.AltRoute, "Route"),
+                Triple(NavPanel.VEHICLE, vehicleIcon, vehicleLabel),
+                Triple(NavPanel.SETTINGS, Icons.Outlined.Settings, "Settings"),
+            ).forEach { (panel, icon, desc) ->
+                val isSelected = state.activePanel == panel
+                Surface(
+                    shape = keyShape,
+                    color = if (isSelected) VeyoHudCyanGlow.copy(alpha = 0.18f) else VeyoHudGlassOrb,
+                    contentColor = orbTint,
+                    border = BorderStroke(
+                        if (isSelected) 1.5.dp else 1.1.dp,
+                        if (isSelected) VeyoHudCyanGlow else orbBorder,
+                    ),
+                ) {
+                    IconButton(
+                        onClick = { controller.togglePanel(panel) },
+                        modifier = Modifier.size(46.dp),
+                    ) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = desc,
+                            modifier = Modifier.size(24.dp),
+                            tint = if (isSelected) VeyoHudCyanGlow else orbTint,
+                        )
+                    }
+                }
             }
         }
     }
@@ -2953,89 +3002,6 @@ private fun MinimalIconBar(
             }
             IconBarItem(Icons.Default.KeyboardArrowDown, "Hide", false, compact) {
                 onMinimize()
-            }
-        }
-    }
-}
-
-@Composable
-private fun LandscapeInlineMenuPill(
-    activePanel: NavPanel,
-    vehicleType: VehicleType,
-    expanded: Boolean,
-    onSelect: (NavPanel) -> Unit,
-    onToggleExpanded: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val vehicleIcon = if (vehicleType == VehicleType.CAMPER) {
-        Icons.Outlined.AirportShuttle
-    } else {
-        Icons.Outlined.DirectionsCar
-    }
-
-    if (!expanded) {
-        Surface(
-            shape = RoundedCornerShape(14.dp),
-            color = VeyoHudGlassBg,
-            contentColor = Color(0xFFE2E8F0),
-            border = BorderStroke(1.2.dp, VeyoHudGlassBorder),
-            shadowElevation = 8.dp,
-            modifier = modifier
-                .size(46.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .clickable(onClick = onToggleExpanded),
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = Icons.Default.Menu,
-                    contentDescription = "Expand menu",
-                    tint = Color(0xFFE2E8F0),
-                    modifier = Modifier.size(22.dp),
-                )
-            }
-        }
-        return
-    }
-
-    Surface(
-        shape = RoundedCornerShape(20.dp),
-        color = VeyoHudGlassBg,
-        contentColor = Color(0xFFE2E8F0),
-        border = BorderStroke(1.2.dp, VeyoHudGlassBorder),
-        shadowElevation = 10.dp,
-        modifier = modifier,
-    ) {
-        Row(
-            modifier = Modifier.padding(start = 6.dp, end = 5.dp, top = 4.dp, bottom = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            IconBarItem(Icons.AutoMirrored.Filled.AltRoute, "Route", activePanel == NavPanel.ROUTE, compact = true) {
-                onSelect(NavPanel.ROUTE)
-            }
-            IconBarItem(vehicleIcon, "Vehicle", activePanel == NavPanel.VEHICLE, compact = true) {
-                onSelect(NavPanel.VEHICLE)
-            }
-            IconBarItem(Icons.Outlined.Settings, "Settings", activePanel == NavPanel.SETTINGS, compact = true) {
-                onSelect(NavPanel.SETTINGS)
-            }
-            Surface(
-                shape = CircleShape,
-                color = VeyoHudGlassOrb,
-                border = BorderStroke(1.dp, VeyoHudGlassBorder),
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(CircleShape)
-                    .clickable(onClick = onToggleExpanded),
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.Default.ChevronLeft,
-                        contentDescription = "Collapse menu",
-                        tint = Color(0xFFE2E8F0),
-                        modifier = Modifier.size(22.dp),
-                    )
-                }
             }
         }
     }
