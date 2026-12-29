@@ -37,16 +37,17 @@ object RouteBarPresentationPolicy {
     }
 
     /**
-     * Rounds the main green turn guidance distance into calm driver-friendly steps:
+     * Rounds the main green turn guidance distance into smooth driver-friendly steps:
      * - `>= 950 m`: km with 1 decimal place (e.g. `1.0 km`, `18.7 km`).
-     * - `75 m .. 949 m`: hundreds of meters (e.g. `900 m`, `500 m`, `100 m`).
-     * - `< 75 m`: final step of `50 m` before the maneuver (`0 m` when arrived).
+     * - `100 m .. 949 m`: 100 m steps (e.g. `900 m`, `500 m`, `100 m`).
+     * - `5 m .. 99 m`: 10 m steps (e.g. `90 m`, `80 m`, ..., `10 m`).
+     * - `< 5 m`: hidden (`""`) so the final `0 m` step is not shown.
      */
     fun formatTurnDistance(meters: Double): String {
         val m = meters.coerceAtLeast(0.0)
         return when {
-            m <= 0.0 -> "0 m"
-            m < 75.0 -> "50 m"
+            m < 5.0 -> ""
+            m < 100.0 -> "${((m / 10.0).roundToInt() * 10).coerceIn(10, 100)} m"
             m < 950.0 -> "${((m / 100.0).roundToInt() * 100).coerceIn(100, 900)} m"
             else -> String.format(java.util.Locale.US, "%.1f km", m / 1_000.0)
         }

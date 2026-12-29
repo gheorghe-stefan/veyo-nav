@@ -206,9 +206,13 @@ class RouteBarPresentationPolicyTest {
         assertEquals("900 m", RouteBarPresentationPolicy.formatTurnDistance(949.0))
         assertEquals("500 m", RouteBarPresentationPolicy.formatTurnDistance(540.0))
         assertEquals("100 m", RouteBarPresentationPolicy.formatTurnDistance(120.0))
-        assertEquals("50 m", RouteBarPresentationPolicy.formatTurnDistance(74.0))
-        assertEquals("50 m", RouteBarPresentationPolicy.formatTurnDistance(15.0))
-        assertEquals("0 m", RouteBarPresentationPolicy.formatTurnDistance(0.0))
+        assertEquals("100 m", RouteBarPresentationPolicy.formatTurnDistance(96.0))
+        assertEquals("90 m", RouteBarPresentationPolicy.formatTurnDistance(94.0))
+        assertEquals("70 m", RouteBarPresentationPolicy.formatTurnDistance(74.0))
+        assertEquals("20 m", RouteBarPresentationPolicy.formatTurnDistance(15.0))
+        assertEquals("10 m", RouteBarPresentationPolicy.formatTurnDistance(8.0))
+        assertEquals("", RouteBarPresentationPolicy.formatTurnDistance(4.9))
+        assertEquals("", RouteBarPresentationPolicy.formatTurnDistance(0.0))
     }
 
     private fun parseMeters(label: String): Double = when {

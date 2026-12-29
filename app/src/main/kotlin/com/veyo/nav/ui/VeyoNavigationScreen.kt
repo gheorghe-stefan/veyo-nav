@@ -782,7 +782,8 @@ private fun PipNavigationOverlay(state: NavigationUiState) {
                 )
                 Text(
                     text = if (instr != null) {
-                        "${RouteBarPresentationPolicy.formatTurnDistance(instr.distanceToManeuverMeters)} • ${instr.text}"
+                        val d = RouteBarPresentationPolicy.formatTurnDistance(instr.distanceToManeuverMeters)
+                        if (d.isNotEmpty()) "$d • ${instr.text}" else instr.text
                     } else {
                         state.destinationLabel ?: "Navigating"
                     },
@@ -2832,14 +2833,17 @@ private fun TurnGuidanceBanner(
                 modifier = Modifier.size(46.dp),
             )
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = RouteBarPresentationPolicy.formatTurnDistance(instruction.distanceToManeuverMeters),
-                    fontSize = 32.sp,
-                    lineHeight = 34.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = Color.White,
-                    maxLines = 1,
-                )
+                val formattedDist = RouteBarPresentationPolicy.formatTurnDistance(instruction.distanceToManeuverMeters)
+                if (formattedDist.isNotEmpty()) {
+                    Text(
+                        text = formattedDist,
+                        fontSize = 32.sp,
+                        lineHeight = 34.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = Color.White,
+                        maxLines = 1,
+                    )
+                }
                 Text(
                     text = instruction.displayText,
                     fontSize = 17.sp,
