@@ -996,28 +996,52 @@ fun MapLibreCanvas(
         map.animateCamera(CameraUpdateFactory.newCameraPosition(targetPosition), 480)
     }
 
-    // Explicit Re-center / Center button press
+    // Explicit Re-center / Center button press — preserves the current scene's tilt & zoom
     LaunchedEffect(mapLibreMap, cameraCenterRequestId) {
         if (cameraCenterRequestId == 0L) return@LaunchedEffect
         val map = mapLibreMap ?: return@LaunchedEffect
+        val cur = map.cameraPosition
+        val keepTilt = if (cameraMode == CameraMode.THREE_D) {
+            cur.tilt.coerceIn(
+                NavigationCameraPolicy.MIN_3D_TILT_DEGREES,
+                NavigationCameraPolicy.MAX_3D_TILT_DEGREES,
+            )
+        } else {
+            0.0
+        }
+        val keepZoom = cur.zoom.coerceIn(
+            NavigationCameraPolicy.MIN_NAV_ZOOM,
+            NavigationCameraPolicy.MAX_NAV_ZOOM,
+        )
+        if (cameraMode == CameraMode.THREE_D) {
+            latestOn3dTiltGestureChanged(keepTilt)
+        }
         val builder = CameraPosition.Builder()
             .target(LatLng(vehiclePosition.latitude, vehiclePosition.longitude))
-        val targetTilt = preferred3dTiltDegrees.coerceIn(
-            NavigationCameraPolicy.MIN_3D_TILT_DEGREES,
-            NavigationCameraPolicy.MAX_3D_TILT_DEGREES,
-        )
+            .tilt(keepTilt)
+            .zoom(keepZoom)
         if (isActivelyNavigating) {
+            val baseTarget = NavigationCameraPolicy.computeTarget(
+                cameraMode = cameraMode,
+                speedKmh = currentSpeedKmh.toDouble(),
+                upcomingManeuver = upcomingManeuver,
+                distanceToManeuverMeters = distanceToManeuverMeters,
+                autoZoomEnabled = autoZoomEnabled,
+                preferred3dTiltDegrees = keepTilt,
+                zoomBias = 0.0,
+            )
+            navZoomBias.doubleValue = (keepZoom - baseTarget.zoom).coerceIn(
+                NavigationCameraPolicy.MIN_ZOOM_BIAS,
+                NavigationCameraPolicy.MAX_ZOOM_BIAS,
+            )
+            smoothedNavCameraRef[0] = CameraTargetState(zoom = keepZoom, tiltDegrees = keepTilt)
             val topPad = if (cameraMode == CameraMode.THREE_D) naviHorizonPadding3dPx else naviHorizonPadding2dPx
             builder
-                .tilt(if (cameraMode == CameraMode.THREE_D) targetTilt else 0.0)
                 .bearing(vehicleBearingDegrees)
-                .zoom(if (cameraMode == CameraMode.THREE_D) 16.5 else 15.5)
                 .padding(naviLeftPaddingPx, topPad, naviRightPaddingPx, naviBottomPaddingPx)
         } else {
             builder
-                .tilt(if (cameraMode == CameraMode.THREE_D) targetTilt else 0.0)
                 .bearing(0.0)
-                .zoom(13.8)
                 .padding(naviLeftPaddingPx, 0.0, naviRightPaddingPx, 0.0)
         }
         map.animateCamera(CameraUpdateFactory.newCameraPosition(builder.build()), 450)
@@ -1045,9 +1069,10 @@ fun MapLibreCanvas(
                     setLogoMargins(sideMarginPx, 0, 0, bottomControlMarginPx)
                     setAttributionMargins(sideMarginPx, 0, 0, bottomControlMarginPx)
                 }
-                // Lower 2-finger rotation activation angle from stock 15.3° to 4.5° for effortless rotation
+                // Lower 2-finger rotation activation angle & widen shove angle so 2-finger tilt works effortlessly
                 runCatching {
                     map.gesturesManager.rotateGestureDetector.angleThreshold = 4.5f
+                    map.gesturesManager.shoveGestureDetector.maxShoveAngle = 35f
                 }
                 map.cameraPosition = CameraPosition.Builder()
                     .target(LatLng(vehiclePosition.latitude, vehiclePosition.longitude))
