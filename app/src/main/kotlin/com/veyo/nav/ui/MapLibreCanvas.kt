@@ -937,7 +937,7 @@ fun MapLibreCanvas(
         map.animateCamera(CameraUpdateFactory.newCameraPosition(updated), 380)
     }
 
-    // Focus camera on a tapped Route Overview / TomTom Route Bar event or highlighted stretch (2D overhead view)
+    // Focus camera on a Route Preview, Route Overview, or TomTom Route Bar event/stretch (2D overhead view)
     LaunchedEffect(mapLibreMap, cameraFocusRequestId) {
         if (cameraFocusRequestId == 0L || cameraFocusPoint == null) return@LaunchedEffect
         val map = mapLibreMap ?: return@LaunchedEffect
@@ -949,20 +949,33 @@ fun MapLibreCanvas(
                 val maxLon = cameraFocusBounds.maxOf { it.longitude }
                 if ((maxLat - minLat) > 0.0005 || (maxLon - minLon) > 0.0005) {
                     val bounds = LatLngBounds.Builder()
-                        .includes(cameraFocusBounds.map { LatLng(it.latitude, it.longitude) })
+                        .include(LatLng(minLat, minLon))
+                        .include(LatLng(maxLat, maxLon))
                         .build()
-                    val padPx = with(density) { 64.dp.roundToPx() }
-                    val bottomPadPx = with(density) { (if (isLandscape) 80.dp else 210.dp).roundToPx() }
-                    val rightPadPx = with(density) { (if (isLandscape) 160.dp else 72.dp).roundToPx() }
+                    val viewW = map.width.toInt().coerceAtLeast(300)
+                    val viewH = map.height.toInt().coerceAtLeast(300)
+                    val leftPadPx = with(density) { (if (isLandscape) 48.dp else 40.dp).roundToPx() }
+                        .coerceAtMost((viewW * 0.22f).toInt())
+                    val topPadPx = (with(density) { (if (isLandscape) 56.dp else 76.dp).roundToPx() } + statusBarTopPx)
+                        .coerceAtMost((viewH * 0.28f).toInt())
+                    val rightPadPx = with(density) { (if (isLandscape) 92.dp else 76.dp).roundToPx() }
+                        .coerceAtMost((viewW * 0.28f).toInt())
+                    val bottomPadPx = with(density) { (if (isLandscape) 112.dp else 225.dp).roundToPx() }
+                        .coerceAtMost((viewH * 0.42f).toInt())
+                    // Explicitly compute bounds for flat 2D north-up (bearing=0, tilt=0) so an active
+                    // 3D tilted/rotated camera never skews the fitted center or zoom level.
                     val fitted = map.getCameraForLatLngBounds(
                         bounds,
-                        intArrayOf(padPx, padPx + statusBarTopPx, rightPadPx, bottomPadPx),
+                        intArrayOf(leftPadPx, topPadPx, rightPadPx, bottomPadPx),
+                        0.0,
+                        0.0,
                     )
                     fitted?.let {
                         CameraPosition.Builder(it)
                             .tilt(0.0)
                             .bearing(0.0)
-                            .zoom(it.zoom.coerceIn(7.5, 15.2))
+                            .padding(0.0, 0.0, 0.0, 0.0)
+                            .zoom(it.zoom.coerceIn(1.8, 15.5))
                             .build()
                     }
                 } else {
