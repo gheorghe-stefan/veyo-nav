@@ -8,6 +8,7 @@ import com.veyo.nav.domain.model.CorridorTimelineItem
 import com.veyo.nav.domain.model.EuropeanJurisdictions
 import com.veyo.nav.domain.model.GeoPoint
 import com.veyo.nav.domain.model.JurisdictionPolicy
+import com.veyo.nav.domain.model.LongDistanceCorridorPlanner
 import com.veyo.nav.domain.model.ManeuverType
 import com.veyo.nav.domain.model.PolylineDecoder
 import com.veyo.nav.domain.model.Route
@@ -62,6 +63,10 @@ class ValhallaOnlineRoutingEngine(
 
     override suspend fun calculateRoutes(request: RouteRequest): RouteResult =
         withContext(Dispatchers.IO) {
+            if (!transport.isOffline && LongDistanceCorridorPlanner.needsChunkedRouting(request.waypoints)) {
+                return@withContext calculateLongDistanceStitchedRoutes(request)
+            }
+
             val policy = request.jurisdictionPolicy
             val avoidCountries = countriesToAvoidTolls(policy)
             val hasMixedCountryPolicy = hasMixedPerCountryTollPolicy(policy)
@@ -73,13 +78,20 @@ class ValhallaOnlineRoutingEngine(
 
             // Pass 1: if any country vignette is explicitly ALLOW (e.g., CH ✓ / AT ✓) or mixed,
             // keep use_tolls & use_highways enabled so owned-vignette highways stay usable!
-            val firstResponseJson = transport.route(
-                buildRequestPayload(
-                    request = request,
-                    forceAllowTollsForSelectiveAvoidance = hasMixedCountryPolicy,
-                    excludeLocations = baseExclusions,
-                ),
-            )
+            val firstResponseJson = try {
+                transport.route(
+                    buildRequestPayload(
+                        request = request,
+                        forceAllowTollsForSelectiveAvoidance = hasMixedCountryPolicy,
+                        excludeLocations = baseExclusions,
+                    ),
+                )
+            } catch (err: Throwable) {
+                if (!transport.isOffline && LongDistanceCorridorPlanner.isMaxDistanceError(err)) {
+                    return@withContext calculateLongDistanceStitchedRoutes(request)
+                }
+                throw err
+            }
             var bestResult = parseResponse(firstResponseJson, request.vehicleProfile.type, request.optimization)
             var currentJson = firstResponseJson
 
@@ -253,6 +265,118 @@ class ValhallaOnlineRoutingEngine(
             }
             bestResult.copy(source = engineSource)
         }
+
+    /**
+     * Routes continental trips exceeding FOSSGIS Valhalla's 1,500 km single-request path limit
+     * by splitting along real European motorway hub corridors, calculating each sub-leg in
+     * parallel, and stitching them into one seamless [Route] (plus 1 distinct continental
+     * alternative corridor when available, e.g. Sweden E4 vs. Norway E6).
+     */
+    private suspend fun calculateLongDistanceStitchedRoutes(request: RouteRequest): RouteResult {
+        val policy = request.jurisdictionPolicy
+        val hasMixedCountryPolicy = hasMixedPerCountryTollPolicy(policy)
+        val baseExclusions = request.excludedLocations.take(MAX_EXCLUDE_LOCATIONS)
+        val modeTag = if (request.optimization == RouteOptimization.SHORTEST) "shortest" else "fastest"
+
+        val primaryCorridor = LongDistanceCorridorPlanner.planCorridor(request.waypoints)
+        val primaryLegs = routeCorridorLegs(
+            corridor = primaryCorridor,
+            baseRequest = request,
+            hasMixedCountryPolicy = hasMixedCountryPolicy,
+            baseExclusions = baseExclusions,
+            enrichFirstLeg = true,
+        )
+        val primaryRoute = LongDistanceCorridorPlanner.stitchRoutes(
+            legs = primaryLegs,
+            id = "valhalla-primary",
+            summary = "Paved (${request.vehicleProfile.type.name.lowercase()}, $modeTag)",
+        )
+
+        val candidates = mutableListOf(primaryRoute)
+        val wantAlt = request.maxAlternatives > 0 &&
+            request.waypoints.size == 2 &&
+            primaryCorridor.intermediateHubIds.isNotEmpty()
+        if (wantAlt) {
+            val altCorridor = LongDistanceCorridorPlanner.planCorridor(
+                waypoints = request.waypoints,
+                penalizedHubIds = primaryCorridor.intermediateHubIds,
+            )
+            if (altCorridor.intermediateHubIds != primaryCorridor.intermediateHubIds) {
+                val altRoute = runCatching {
+                    val altLegs = routeCorridorLegs(
+                        corridor = altCorridor,
+                        baseRequest = request,
+                        hasMixedCountryPolicy = hasMixedCountryPolicy,
+                        baseExclusions = baseExclusions,
+                        enrichFirstLeg = false,
+                    )
+                    LongDistanceCorridorPlanner.stitchRoutes(
+                        legs = altLegs,
+                        id = "valhalla-alt-1",
+                        summary = "Alternative 1",
+                    )
+                }.getOrNull()
+                if (altRoute != null && isDistinctRoute(altRoute, primaryRoute)) {
+                    candidates += altRoute
+                }
+            }
+        }
+
+        val ranked = rankRoutesByOptimization(candidates, request.optimization)
+        val winner = ranked.first().copy(
+            id = "valhalla-primary",
+            summary = "Paved (${request.vehicleProfile.type.name.lowercase()}, $modeTag)",
+        )
+        val alts = ranked.drop(1).mapIndexed { idx, r ->
+            r.copy(id = "valhalla-alt-${idx + 1}", summary = "Alternative ${idx + 1}")
+        }
+        return RouteResult(primary = winner, alternatives = alts, source = engineSource)
+    }
+
+    private suspend fun routeCorridorLegs(
+        corridor: LongDistanceCorridorPlanner.PlannedCorridor,
+        baseRequest: RouteRequest,
+        hasMixedCountryPolicy: Boolean,
+        baseExclusions: List<GeoPoint>,
+        enrichFirstLeg: Boolean,
+    ): List<Route> = coroutineScope {
+        corridor.legs.mapIndexed { idx, legWaypoints ->
+            async(Dispatchers.IO) {
+                val legReq = baseRequest.copy(
+                    waypoints = legWaypoints,
+                    maxAlternatives = 0,
+                    originHeadingDegrees = if (idx == 0) baseRequest.originHeadingDegrees else null,
+                )
+                val payload = buildRequestPayload(
+                    request = legReq,
+                    forceAllowTollsForSelectiveAvoidance = hasMixedCountryPolicy,
+                    excludeLocations = baseExclusions,
+                    requestAlternates = 0,
+                )
+                val json = transport.route(payload)
+                val parsed = parseResponse(json, baseRequest.vehicleProfile.type, baseRequest.optimization).primary
+                if (enrichFirstLeg && idx == 0) {
+                    val trip = runCatching {
+                        JsonParser.parseString(json).asJsonObject.getAsJsonObject("trip")
+                    }.getOrNull()
+                    if (trip != null) {
+                        val enrichment = runCatching {
+                            extractTraceEnrichmentForTrip(
+                                trip = trip,
+                                vehicleType = baseRequest.vehicleProfile.type,
+                                allowMultiChunkTrace = parsed.totalDistanceMeters <= 250_000.0,
+                            )
+                        }.getOrElse { TripTraceEnrichment() }
+                        applyTraceEnrichment(parsed, enrichment)
+                    } else {
+                        parsed
+                    }
+                } else {
+                    parsed
+                }
+            }
+        }.awaitAll()
+    }
 
     internal fun routeComparator(optimization: RouteOptimization): Comparator<Route> =
         when (optimization) {

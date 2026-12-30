@@ -47,8 +47,13 @@ class HybridValhallaRoutingEngine(
         }
 
         if (isOnlineServerTimeoutOrHttpError(onlineError)) {
+            val userMsg = if (isSocketTimeout(onlineError)) {
+                "Online routing server timed out — tap Retry"
+            } else {
+                "Routing server could not compute this route — tap Retry"
+            }
             throw OnlineRoutingServerException(
-                message = "Online routing server timed out or returned an error — tap Retry",
+                message = userMsg,
                 cause = onlineError,
             )
         }
@@ -59,11 +64,22 @@ class HybridValhallaRoutingEngine(
         )
     }
 
-    private fun isOnlineServerTimeoutOrHttpError(err: Throwable): Boolean {
+    private fun isSocketTimeout(err: Throwable): Boolean {
         var cur: Throwable? = err
         var depth = 0
         while (cur != null && depth < 6) {
             if (cur is SocketTimeoutException) return true
+            cur = cur.cause
+            depth++
+        }
+        return false
+    }
+
+    private fun isOnlineServerTimeoutOrHttpError(err: Throwable): Boolean {
+        if (isSocketTimeout(err)) return true
+        var cur: Throwable? = err
+        var depth = 0
+        while (cur != null && depth < 6) {
             if (cur is IllegalStateException && cur.message?.startsWith("Valhalla HTTP ") == true) return true
             cur = cur.cause
             depth++

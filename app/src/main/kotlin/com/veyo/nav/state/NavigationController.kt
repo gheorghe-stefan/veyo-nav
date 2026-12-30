@@ -1887,7 +1887,8 @@ class NavigationController(
                         statusBanner = if (rollbackAvoidedOnError != null) {
                             "Closure / crossing avoided — no open detour found"
                         } else {
-                            "Routing server timed out — tap Retry or try again"
+                            err.message?.takeIf { it.isNotBlank() }
+                                ?: "Routing server timed out — tap Retry or try again"
                         },
                     )
                 }
