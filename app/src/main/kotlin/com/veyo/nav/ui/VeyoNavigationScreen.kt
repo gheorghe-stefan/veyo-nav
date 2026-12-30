@@ -12,6 +12,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -1899,14 +1900,45 @@ private fun OfflineNoPackCard(
 @Composable
 private fun StatusBannerPill(banner: String?, onDismiss: () -> Unit) {
     if (banner == null) return
+    val isLoading = banner.endsWith("...") || banner.endsWith("…")
+    val dragX = remember(banner) { Animatable(0f) }
+    val dragScope = rememberCoroutineScope()
+
     Surface(
         shape = RoundedCornerShape(18.dp),
         color = VeyoHudGlassBg,
         contentColor = Color.White,
-        border = BorderStroke(1.dp, VeyoHudGlassBorder),
+        border = BorderStroke(
+            1.dp,
+            if (isLoading) VeyoHudCyanGlow.copy(alpha = 0.55f) else VeyoHudGlassBorder,
+        ),
         shadowElevation = 6.dp,
         modifier = Modifier
+            .graphicsLayer {
+                translationX = dragX.value
+                alpha = (1f - (kotlin.math.abs(dragX.value) / 260f)).coerceIn(0.25f, 1f)
+            }
             .clip(RoundedCornerShape(18.dp))
+            .pointerInput(banner) {
+                detectHorizontalDragGestures(
+                    onDragEnd = {
+                        if (kotlin.math.abs(dragX.value) > 72f) {
+                            onDismiss()
+                        } else {
+                            dragScope.launch { dragX.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow)) }
+                        }
+                    },
+                    onDragCancel = {
+                        dragScope.launch { dragX.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow)) }
+                    },
+                    onHorizontalDrag = { change, dragAmount ->
+                        change.consume()
+                        dragScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                            dragX.snapTo(dragX.value + dragAmount)
+                        }
+                    },
+                )
+            }
             .clickable(onClick = onDismiss),
     ) {
         Row(
@@ -1914,6 +1946,13 @@ private fun StatusBannerPill(banner: String?, onDismiss: () -> Unit) {
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.padding(start = 12.dp, end = 8.dp, top = 7.dp, bottom = 7.dp),
         ) {
+            if (isLoading) {
+                CircularProgressIndicator(
+                    color = VeyoHudCyanGlow,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(14.dp),
+                )
+            }
             Text(
                 text = banner,
                 style = MaterialTheme.typography.labelMedium,

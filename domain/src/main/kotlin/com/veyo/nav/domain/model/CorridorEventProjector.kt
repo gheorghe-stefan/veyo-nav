@@ -152,9 +152,95 @@ class CorridorEventProjector(
             )
         }
 
+        // 5. Instant offline European border crossings via geofencing (fills long/stitched/offline routes immediately)
+        val offlineBorders = detectOfflineBorderCrossings(route, existingItems = projected)
+        projected.addAll(offlineBorders)
+
         return projected.sortedWith(
             compareBy<CorridorTimelineItem> { it.routeDistanceMeters }.thenBy { it.id },
         )
+    }
+
+    private fun detectOfflineBorderCrossings(
+        route: Route,
+        existingItems: List<CorridorTimelineItem>,
+    ): List<CorridorTimelineItem> {
+        if (route.geometry.size < 2 || route.totalDistanceMeters < 2_000.0) return emptyList()
+        val existingBorders = existingItems.filter { it.type == CorridorItemType.BORDER }
+        val stepMeters = when {
+            route.totalDistanceMeters > 1_500_000.0 -> 4_000.0
+            route.totalDistanceMeters > 300_000.0 -> 2_500.0
+            else -> 1_500.0
+        }
+
+        val detected = mutableListOf<CorridorTimelineItem>()
+        var confirmedCountry: String? = null
+        var pendingCountry: String? = null
+        var pendingDist = 0.0
+        var pendingPt: GeoPoint? = null
+        var pendingStreak = 0
+
+        var accumDist = 0.0
+        var nextSampleDist = 0.0
+        val geom = route.geometry
+        for (i in geom.indices) {
+            if (i > 0) {
+                accumDist += RouteGeometry.distanceMeters(geom[i - 1], geom[i])
+            }
+            if (i != 0 && i != geom.lastIndex && accumDist < nextSampleDist) continue
+            nextSampleDist = accumDist + stepMeters
+
+            val pt = geom[i]
+            val code = EuropeanGeoFenceCatalog.resolve(pt)?.countryCode ?: continue
+            if (confirmedCountry == null) {
+                confirmedCountry = code
+                continue
+            }
+            if (code == confirmedCountry) {
+                pendingCountry = null
+                pendingStreak = 0
+                continue
+            }
+            if (pendingCountry == code) {
+                pendingStreak++
+            } else {
+                pendingCountry = code
+                pendingDist = accumDist
+                pendingPt = pt
+                pendingStreak = 1
+            }
+            if (pendingStreak >= 2 || i == geom.lastIndex) {
+                val from = confirmedCountry!!
+                val to = code
+                val borderDist = pendingDist
+                val borderPt = pendingPt ?: pt
+                confirmedCountry = to
+                pendingCountry = null
+                pendingStreak = 0
+
+                val alreadyCovered = existingBorders.any { b ->
+                    kotlin.math.abs(b.routeDistanceMeters - borderDist) <= 20_000.0 &&
+                        (b.toCountryCode.equals(to, ignoreCase = true) || b.fromCountryCode.equals(from, ignoreCase = true))
+                } || detected.any { d ->
+                    kotlin.math.abs(d.routeDistanceMeters - borderDist) <= 15_000.0 && d.toCountryCode == to
+                }
+                if (!alreadyCovered) {
+                    val fromName = EuropeanGeoFenceCatalog.countryName(from)
+                    val toName = EuropeanGeoFenceCatalog.countryName(to)
+                    detected += CorridorTimelineItem(
+                        id = "geofence-border-$from-$to-${borderDist.toInt()}",
+                        type = CorridorItemType.BORDER,
+                        routeDistanceMeters = borderDist,
+                        label = "Border $from → $to",
+                        details = "$fromName → $toName",
+                        location = borderPt,
+                        fromCountryCode = from,
+                        toCountryCode = to,
+                    )
+                }
+            }
+        }
+        return detected
     }
 
     private fun resolveBorderDirection(

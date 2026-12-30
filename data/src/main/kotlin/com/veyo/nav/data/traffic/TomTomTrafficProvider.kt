@@ -13,6 +13,9 @@ import com.veyo.nav.domain.model.TrafficIncident
 import com.veyo.nav.domain.model.TrafficSeverity
 import com.veyo.nav.domain.port.ITrafficProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -58,13 +61,19 @@ class TomTomTrafficProvider(
         val key = apiKeyProvider()?.trim().orEmpty()
         if (key.isBlank() || route.geometry.size < 2) return@withContext emptyList()
 
-        val chunks = RouteGeometry.corridorBoundingBoxes(route)
+        val chunks = RouteGeometry.corridorBoundingBoxes(route).take(MAX_CORRIDOR_TRAFFIC_BOXES)
         val rawById = LinkedHashMap<String, TrafficIncident>()
 
-        for (box in chunks) {
-            val chunkIncidents = fetchInBounds(box)
-            for (inc in chunkIncidents) {
-                rawById.putIfAbsent(inc.id, inc)
+        // Fetch corridor bounding boxes in parallel batches of 5 so continental routes scan in ~2-3s
+        // instead of 18+ seconds sequentially.
+        for (batch in chunks.chunked(5)) {
+            val batchResults = coroutineScope {
+                batch.map { box -> async(Dispatchers.IO) { fetchInBounds(box) } }.awaitAll()
+            }
+            for (chunkIncidents in batchResults) {
+                for (inc in chunkIncidents) {
+                    rawById.putIfAbsent(inc.id, inc)
+                }
             }
         }
 
@@ -245,6 +254,7 @@ class TomTomTrafficProvider(
     }
 
     companion object {
+        private const val MAX_CORRIDOR_TRAFFIC_BOXES = 18
         private const val INCIDENT_FIELDS =
             "{incidents{type,geometry{type,coordinates},properties{id,iconCategory,magnitudeOfDelay,events{description},from,to,length,delay,roadNumbers}}}"
     }

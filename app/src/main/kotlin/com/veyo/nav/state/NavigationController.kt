@@ -2292,7 +2292,14 @@ class NavigationController(
             if (recentOffRouteRerouteMs.size >= 2) {
                 delay(5_000L)
             }
-            _uiState.update { it.copy(isRefreshingTraffic = true) }
+            val fetchMsg = "Fetching traffic events on corridor…"
+            var firstEmissionForRoute = true
+            _uiState.update { cur ->
+                cur.copy(
+                    isRefreshingTraffic = true,
+                    statusBanner = cur.statusBanner ?: fetchMsg,
+                )
+            }
             runCatching {
                 provider.observeAlongRoute(route).collect { incidents ->
                     if (_uiState.value.activeRoute?.id != route.id) return@collect
@@ -2313,6 +2320,26 @@ class NavigationController(
                     }
                     _uiState.update { it.copy(isRefreshingTraffic = false, liveTrafficSummary = summary) }
                     rebuildCorridorForCurrentState(incidents = incidents)
+
+                    if (firstEmissionForRoute) {
+                        firstEmissionForRoute = false
+                        val curItems = _uiState.value.allCorridorItems
+                        val borders = curItems.count { it.type == CorridorItemType.BORDER }
+                        val tunnels = curItems.count { it.type == CorridorItemType.TUNNEL }
+                        val readyParts = buildList {
+                            if (borders > 0) add("$borders border${if (borders == 1) "" else "s"}")
+                            if (tunnels > 0) add("$tunnels tunnel${if (tunnels == 1) "" else "s"}")
+                            if (incidents.isNotEmpty()) {
+                                add("${incidents.size} traffic")
+                            } else {
+                                add("traffic clear")
+                            }
+                        }
+                        showTransientBanner(
+                            message = "Corridor ready • ${readyParts.joinToString(", ")}",
+                            durationMs = 3_500L,
+                        )
+                    }
 
                     val state = _uiState.value
                     val dest = state.destination

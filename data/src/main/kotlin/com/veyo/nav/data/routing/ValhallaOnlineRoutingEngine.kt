@@ -360,22 +360,19 @@ class ValhallaOnlineRoutingEngine(
                 )
                 val json = transport.route(payload)
                 val parsed = parseResponse(json, baseRequest.vehicleProfile.type, baseRequest.optimization).primary
-                if (enrichFirstLeg && idx == 0) {
-                    val trip = runCatching {
-                        JsonParser.parseString(json).asJsonObject.getAsJsonObject("trip")
-                    }.getOrNull()
-                    if (trip != null) {
-                        val enrichment = runCatching {
-                            extractTraceEnrichmentForTrip(
-                                trip = trip,
-                                vehicleType = baseRequest.vehicleProfile.type,
-                                allowMultiChunkTrace = parsed.totalDistanceMeters <= 250_000.0,
-                            )
-                        }.getOrElse { TripTraceEnrichment() }
-                        applyTraceEnrichment(parsed, enrichment)
-                    } else {
-                        parsed
-                    }
+                val trip = runCatching {
+                    JsonParser.parseString(json).asJsonObject.getAsJsonObject("trip")
+                }.getOrNull()
+                if (trip != null) {
+                    val enrichment = runCatching {
+                        extractTraceEnrichmentForTrip(
+                            trip = trip,
+                            vehicleType = baseRequest.vehicleProfile.type,
+                            allowMultiChunkTrace = enrichFirstLeg && idx == 0,
+                            maxTraceChunks = if (enrichFirstLeg && idx == 0) 2 else 0,
+                        )
+                    }.getOrElse { TripTraceEnrichment() }
+                    applyTraceEnrichment(parsed, enrichment)
                 } else {
                     parsed
                 }
@@ -671,6 +668,7 @@ class ValhallaOnlineRoutingEngine(
         trip: JsonObject,
         vehicleType: VehicleType,
         allowMultiChunkTrace: Boolean = true,
+        maxTraceChunks: Int? = null,
     ): TripTraceEnrichment {
         val legs = trip.safeArray("legs") ?: return TripTraceEnrichment()
         val costing = if (vehicleType == VehicleType.CAMPER) "truck" else "auto"
@@ -684,8 +682,14 @@ class ValhallaOnlineRoutingEngine(
             val decoded = PolylineDecoder.decode(shape, precision = 6)
             if (decoded.size < 2) continue
 
-            val chunks = splitShapeIntoTraceChunks(decoded)
-            if (allowMultiChunkTrace || chunks.size <= 1) {
+            val allChunks = splitShapeIntoTraceChunks(decoded)
+            val chunks = when {
+                maxTraceChunks == 0 -> emptyList()
+                maxTraceChunks != null && maxTraceChunks > 0 -> allChunks.take(maxTraceChunks)
+                allowMultiChunkTrace || allChunks.size <= 1 -> allChunks
+                else -> emptyList()
+            }
+            if (chunks.isNotEmpty()) {
                 val chunkOffsets = mutableListOf<Double>()
                 var runningOffset = legStartMeters
                 for (chunk in chunks) {
