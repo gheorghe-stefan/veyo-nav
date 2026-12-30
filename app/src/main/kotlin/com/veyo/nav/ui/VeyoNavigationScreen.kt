@@ -610,6 +610,54 @@ fun VeyoNavigationScreen(
             )
         }
 
+        if (state.pendingCustomStartLiveNavConfirm && state.activeRoute != null) {
+            val gps = state.lastKnownGnssLocation
+            val distFromStart = gps?.let { RouteGeometry.distanceMeters(it, state.origin) } ?: 0.0
+            val startName = state.originLabel?.takeIf { it.isNotBlank() } ?: "Point A"
+            AlertDialog(
+                onDismissRequest = controller::dismissCustomStartLiveNavConfirm,
+                title = {
+                    Text(
+                        text = "Start from My Location?",
+                        fontWeight = FontWeight.Bold,
+                    )
+                },
+                text = {
+                    Text(
+                        text = "This route starts at $startName (${formatDistance(distFromStart)} away from your current GPS position). How would you like to drive?",
+                    )
+                },
+                confirmButton = {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Button(
+                            onClick = controller::confirmLiveNavigationPrependingGps,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFF059669),
+                                contentColor = Color.White,
+                            ),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Drive My Location → $startName → Dest", fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(
+                            onClick = controller::confirmLiveNavigationReplacingStartWithGps,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Start from My Location instead")
+                        }
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = controller::dismissCustomStartLiveNavConfirm) {
+                        Text("Cancel")
+                    }
+                },
+            )
+        }
+
         if (showReplaceRouteConfirm && state.activeRoute != null && state.pendingMapTap != null) {
             val targetName = state.pendingMapTapLabel ?: "this location"
             AlertDialog(

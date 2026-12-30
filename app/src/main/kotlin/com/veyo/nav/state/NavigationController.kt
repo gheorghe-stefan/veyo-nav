@@ -53,6 +53,7 @@ import com.veyo.nav.domain.model.RouteJurisdictionSummary
 import com.veyo.nav.domain.model.RouteMotionSmoother
 import com.veyo.nav.domain.model.RouteOptimization
 import com.veyo.nav.domain.model.RouteRequest
+import com.veyo.nav.domain.model.RouteStopDraft
 import com.veyo.nav.domain.model.RoutingEngineSource
 import com.veyo.nav.domain.model.SavedPlace
 import com.veyo.nav.domain.model.TollHandling
@@ -200,6 +201,10 @@ data class VehicleMotionFrame(
 
 data class NavigationUiState(
     val origin: GeoPoint = DEFAULT_HOME_ORIGIN,
+    val originLabel: String? = null,
+    val isCustomStartOrigin: Boolean = false,
+    val lastKnownGnssLocation: GeoPoint? = null,
+    val pendingCustomStartLiveNavConfirm: Boolean = false,
     val destination: GeoPoint? = null,
     val destinationLabel: String? = null,
     val intermediateWaypoints: List<GeoPoint> = emptyList(),
@@ -287,6 +292,8 @@ data class NavigationUiState(
     val searchResults: List<Poi> = emptyList(),
     val previewedSearchPoi: Poi? = null,
     val isSearching: Boolean = false,
+    val stopPickerSearchResults: List<Poi> = emptyList(),
+    val isSearchingStopPicker: Boolean = false,
     val offlinePacks: List<RegionPackStatus> = emptyList(),
     val routingPacks: List<RegionPackStatus> = emptyList(),
     val isOriginCoveredOffline: Boolean = false,
@@ -460,6 +467,7 @@ class NavigationController(
     private var lastViewportZoom: Double = 13.0
     private var smoothTickerJob: Job? = null
     private var searchJob: Job? = null
+    private var stopPickerSearchJob: Job? = null
     private var routingJob: Job? = null
     private var detourCountdownJob: Job? = null
     private var trafficJob: Job? = null
@@ -719,6 +727,12 @@ class NavigationController(
                     mapOf("accM" to position.accuracyMeters.toInt(), "speedKmh" to speedKmh),
                 )
                 return
+            }
+            if (position.source == PositionSource.GNSS) {
+                _uiState.update { cur ->
+                    if (cur.lastKnownGnssLocation == position.location) cur
+                    else cur.copy(lastKnownGnssLocation = position.location)
+                }
             }
         }
         if (activelyNavigating && shouldEvalSim && state.intermediateWaypoints.isNotEmpty()) {
@@ -1462,10 +1476,13 @@ class NavigationController(
 
     fun setPendingTapAsStart() {
         val point = _uiState.value.pendingMapTap ?: return
+        val label = _uiState.value.pendingMapTapLabel?.takeIf { it.isNotBlank() } ?: "Custom Start"
         simulator.stop()
         _uiState.update { state ->
             state.copy(
                 origin = point,
+                originLabel = label,
+                isCustomStartOrigin = true,
                 vehiclePosition = point,
                 pendingMapTap = null,
                 pendingMapTapLabel = null,
@@ -1473,7 +1490,7 @@ class NavigationController(
                 pendingMapTapSavedPlace = null,
                 isOriginCoveredOffline = offlinePackManager.isPointCoveredOffline(point),
                 isOriginRoutingCoveredOffline = routingPackManager.isPointCoveredOffline(point),
-                statusBanner = "Start set — tap destination on map",
+                statusBanner = "Start set to $label — tap destination on map",
             )
         }
         val existingDest = _uiState.value.destination
@@ -1486,6 +1503,86 @@ class NavigationController(
         } else {
             persistCurrentState()
         }
+    }
+
+    /**
+     * Applies a finalized multi-stop draft from the Google-Maps-style Stop Planner in ONE
+     * clean route calculation (zero server calls while dragging/reordering).
+     */
+    fun applyPlannedStops(stops: List<RouteStopDraft>) {
+        val state = _uiState.value
+        val gpsPoint = state.lastKnownGnssLocation ?: state.vehiclePosition
+        val resolved = stops.mapNotNull { stop ->
+            val loc = if (stop.isCurrentLocation) gpsPoint else stop.location
+            loc?.let { stop.copy(location = it) }
+        }
+        if (resolved.size < 2) {
+            showTransientBanner("Add at least a Start and Destination", durationMs = 3_000L)
+            return
+        }
+        val startStop = resolved.first()
+        val endStop = resolved.last()
+        val middleStops = resolved.subList(1, resolved.lastIndex)
+
+        val startPoint = startStop.location!!
+        val customStart = !startStop.isCurrentLocation
+        val startLabel = if (customStart) startStop.label else null
+        val middlePoints = middleStops.map { it.location!! }
+        val middleLabels = middleStops.map { it.label }
+
+        simulator.stop()
+        _uiState.update { cur ->
+            cur.copy(
+                origin = startPoint,
+                originLabel = startLabel,
+                isCustomStartOrigin = customStart,
+                vehiclePosition = startPoint,
+                intermediateWaypoints = middlePoints,
+                intermediateWaypointLabels = middleLabels,
+                pendingCustomStartLiveNavConfirm = false,
+                activePanel = NavPanel.NONE,
+                isOriginCoveredOffline = offlinePackManager.isPointCoveredOffline(startPoint),
+                isOriginRoutingCoveredOffline = routingPackManager.isPointCoveredOffline(startPoint),
+            )
+        }
+        calculateRouteTo(
+            destination = endStop.location!!,
+            intermediateWaypoints = middlePoints,
+            label = endStop.label,
+        )
+    }
+
+    fun searchPoisForStopPicker(query: String) {
+        val trimmed = query.trim()
+        stopPickerSearchJob?.cancel()
+        if (trimmed.length < 2) {
+            _uiState.update { it.copy(stopPickerSearchResults = emptyList(), isSearchingStopPicker = false) }
+            return
+        }
+        val center = _uiState.value.lastKnownGnssLocation ?: _uiState.value.vehiclePosition
+        stopPickerSearchJob = scope.launch {
+            _uiState.update { it.copy(isSearchingStopPicker = true) }
+            delay(250L)
+            val bounds = BoundingBox(
+                southWest = GeoPoint(
+                    (center.latitude - 2.2).coerceAtLeast(-85.0),
+                    (center.longitude - 3.0).coerceAtLeast(-180.0),
+                ),
+                northEast = GeoPoint(
+                    (center.latitude + 2.2).coerceAtMost(85.0),
+                    (center.longitude + 3.0).coerceAtMost(180.0),
+                ),
+            )
+            val results = runCatching {
+                poiRepository.search(trimmed, bounds, emptySet()).take(15)
+            }.getOrElse { emptyList() }
+            _uiState.update { it.copy(stopPickerSearchResults = results, isSearchingStopPicker = false) }
+        }
+    }
+
+    fun clearStopPickerSearch() {
+        stopPickerSearchJob?.cancel()
+        _uiState.update { it.copy(stopPickerSearchResults = emptyList(), isSearchingStopPicker = false) }
     }
 
     fun addPendingTapAsWaypoint() {
@@ -3317,6 +3414,73 @@ class NavigationController(
     fun startLiveNavigation() {
         val state = _uiState.value
         val route = state.activeRoute ?: return
+        // If user planned a custom A→B route starting > 500 m away from their real GPS position,
+        // ask cleanly whether to drive My Location -> A -> B or My Location -> B!
+        val gps = state.lastKnownGnssLocation
+        if (state.isCustomStartOrigin && gps != null && RouteGeometry.distanceMeters(gps, state.origin) > 500.0) {
+            _uiState.update { it.copy(pendingCustomStartLiveNavConfirm = true) }
+            return
+        }
+        startLiveNavigationConfirmed()
+    }
+
+    fun confirmLiveNavigationPrependingGps() {
+        val state = _uiState.value
+        val gps = state.lastKnownGnssLocation ?: return startLiveNavigationConfirmed()
+        val dest = state.destination ?: return dismissCustomStartLiveNavConfirm()
+        val customPointA = state.origin
+        val customPointALabel = state.originLabel?.takeIf { it.isNotBlank() } ?: "Start A"
+        val updatedWps = listOf(customPointA) + state.intermediateWaypoints
+        val updatedLabels = listOf(customPointALabel) + state.intermediateWaypointLabels
+        _uiState.update {
+            it.copy(
+                origin = gps,
+                originLabel = null,
+                isCustomStartOrigin = false,
+                vehiclePosition = gps,
+                intermediateWaypoints = updatedWps,
+                intermediateWaypointLabels = updatedLabels,
+                pendingCustomStartLiveNavConfirm = false,
+                activePanel = NavPanel.NONE,
+            )
+        }
+        calculateRouteTo(
+            destination = dest,
+            intermediateWaypoints = updatedWps,
+            label = state.destinationLabel,
+            autoStartLiveNavi = true,
+        )
+    }
+
+    fun confirmLiveNavigationReplacingStartWithGps() {
+        val state = _uiState.value
+        val gps = state.lastKnownGnssLocation ?: return startLiveNavigationConfirmed()
+        val dest = state.destination ?: return dismissCustomStartLiveNavConfirm()
+        _uiState.update {
+            it.copy(
+                origin = gps,
+                originLabel = null,
+                isCustomStartOrigin = false,
+                vehiclePosition = gps,
+                pendingCustomStartLiveNavConfirm = false,
+                activePanel = NavPanel.NONE,
+            )
+        }
+        calculateRouteTo(
+            destination = dest,
+            intermediateWaypoints = state.intermediateWaypoints,
+            label = state.destinationLabel,
+            autoStartLiveNavi = true,
+        )
+    }
+
+    fun dismissCustomStartLiveNavConfirm() {
+        _uiState.update { it.copy(pendingCustomStartLiveNavConfirm = false) }
+    }
+
+    private fun startLiveNavigationConfirmed() {
+        val state = _uiState.value
+        val route = state.activeRoute ?: return
         simulator.stop()
         guidanceArbiter.reset()
         offRouteDetector.reset()
@@ -3332,6 +3496,7 @@ class NavigationController(
                 isCameraFollowing = true,
                 cameraMode = CameraMode.THREE_D,
                 activePanel = NavPanel.NONE,
+                pendingCustomStartLiveNavConfirm = false,
                 selectedCorridorItem = null,
                 selectedCorridorOpenedFromOverview = false,
                 cameraFocusBounds = emptyList(),
@@ -3444,6 +3609,10 @@ class NavigationController(
         lastPersistedProgressMeters = 0.0
         _uiState.update { state ->
             state.copy(
+                origin = state.lastKnownGnssLocation ?: state.origin,
+                originLabel = null,
+                isCustomStartOrigin = false,
+                pendingCustomStartLiveNavConfirm = false,
                 destination = null,
                 destinationLabel = null,
                 intermediateWaypoints = emptyList(),

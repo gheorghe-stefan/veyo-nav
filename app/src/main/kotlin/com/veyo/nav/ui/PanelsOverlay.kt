@@ -1035,28 +1035,56 @@ internal fun RoutePanel(
 ) {
     val route = state.activeRoute
     if (route == null) {
-        Text("Route", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-        Spacer(Modifier.height(6.dp))
-        Text(
-            text = "No active route. Tap anywhere on the map or use Search (🔍) to plan a paved route.",
-            style = MaterialTheme.typography.bodySmall,
-        )
+        RouteStopPlannerSection(state = state, controller = controller)
         return
     }
 
-    var selectedCategory by remember(route.id) { mutableStateOf<CorridorItemType?>(null) }
-    val allSections = state.routeDecisionSections
-    val tollCount = allSections.count { it.type == CorridorItemType.TOLL }
-    val carTrainCount = allSections.count { it.type == CorridorItemType.CAR_TRAIN }
-    val ferryCount = allSections.count { it.type == CorridorItemType.FERRY }
-    val tunnelCount = allSections.count { it.type == CorridorItemType.TUNNEL }
-    val filteredSections = if (selectedCategory == null) {
-        allSections
-    } else {
-        allSections.filter { it.type == selectedCategory }
-    }
+    // 0 = Overview & Avoided Events, 1 = Plan & Stops (A->B / Multi-Stop Reorder)
+    var routeTab by remember(route.id) { mutableStateOf(0) }
+    val stopsTotalCount = 2 + state.intermediateWaypoints.size
 
     Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            VeyoChoicePill(
+                label = "Overview & Events",
+                selected = routeTab == 0,
+                showCheckWhenSelected = false,
+                onClick = { routeTab = 0 },
+                compact = true,
+                modifier = Modifier.weight(1f),
+            )
+            VeyoChoicePill(
+                label = "Plan & Stops ($stopsTotalCount)",
+                selected = routeTab == 1,
+                showCheckWhenSelected = false,
+                onClick = { routeTab = 1 },
+                compact = true,
+                modifier = Modifier.weight(1f),
+            )
+        }
+
+        if (routeTab == 1) {
+            RouteStopPlannerSection(state = state, controller = controller)
+            return
+        }
+
+        var selectedCategory by remember(route.id) { mutableStateOf<CorridorItemType?>(null) }
+        val allSections = state.routeDecisionSections
+        val tollCount = allSections.count { it.type == CorridorItemType.TOLL }
+        val carTrainCount = allSections.count { it.type == CorridorItemType.CAR_TRAIN }
+        val ferryCount = allSections.count { it.type == CorridorItemType.FERRY }
+        val tunnelCount = allSections.count { it.type == CorridorItemType.TUNNEL }
+        val filteredSections = if (selectedCategory == null) {
+            allSections
+        } else {
+            allSections.filter { it.type == selectedCategory }
+        }
+
         LazyColumn(
             modifier = Modifier
                 .weight(1f)
