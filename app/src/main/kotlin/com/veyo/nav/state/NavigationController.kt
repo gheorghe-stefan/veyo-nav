@@ -508,14 +508,16 @@ class NavigationController(
         positionSource: PositionSource,
     ) {
         val state = _uiState.value
-        val inTunnel = state.isTunnelDropoutSimulated || (
-            state.activeRoute?.dynamicCorridorItems?.any { item ->
-                item.type == CorridorItemType.TUNNEL &&
-                    item.lengthMeters > 0.0 &&
-                    alongTrackMeters >= item.routeDistanceMeters &&
-                    alongTrackMeters <= (item.routeDistanceMeters + item.lengthMeters)
-            } == true
-            )
+        val insideRouteTunnel = state.activeRoute?.dynamicCorridorItems?.any { item ->
+            item.type == CorridorItemType.TUNNEL &&
+                item.lengthMeters > 0.0 &&
+                alongTrackMeters >= item.routeDistanceMeters &&
+                alongTrackMeters <= (item.routeDistanceMeters + item.lengthMeters)
+        } == true
+        val hasSimulatedAheadTunnel = state.activeRoute?.dynamicCorridorItems?.any {
+            it.id == SIMULATED_TUNNEL_ITEM_ID
+        } == true
+        val inTunnel = insideRouteTunnel || (state.isTunnelDropoutSimulated && !hasSimulatedAheadTunnel)
         _motionFrame.value = VehicleMotionFrame(
             position = position,
             bearingDegrees = bearingDegrees,
@@ -615,6 +617,18 @@ class NavigationController(
                 }
                 val nowMs = System.currentTimeMillis()
                 val curState = _uiState.value
+                // Engage simulated tunnel dead-reckoning right when demo playback enters/exits the
+                // 10 km-ahead simulated tunnel on the route.
+                if (curState.isTunnelDropoutSimulated) {
+                    val simTunnel = curState.activeRoute?.dynamicCorridorItems?.firstOrNull {
+                        it.id == SIMULATED_TUNNEL_ITEM_ID
+                    }
+                    if (simTunnel != null) {
+                        val insideSimTunnel = playback.distanceMeters >= simTunnel.routeDistanceMeters &&
+                            playback.distanceMeters <= (simTunnel.routeDistanceMeters + simTunnel.lengthMeters)
+                        simulator.setTunnelDropoutActive(insideSimTunnel)
+                    }
+                }
                 val activelyMovingDemo = simulator.isPlaying.value && !playback.isFinished
                 val needsHudSync = kotlin.math.abs(playback.distanceMeters - lastDemoCorridorDist) >= 25.0 ||
                     (nowMs - lastDemoUiSyncMs) >= 250L ||
@@ -1723,30 +1737,80 @@ class NavigationController(
         }
     }
 
+    private data class SimulatedAheadStretch(
+        val startMeters: Double,
+        val lengthMeters: Double,
+        val leadMeters: Double,
+        val geometry: List<GeoPoint>,
+        val excludePoints: List<GeoPoint>,
+    )
+
+    private fun simulatedAheadStretch(
+        route: Route,
+        liveProgress: Double,
+        desiredLeadMeters: Double = SIMULATED_EVENT_LEAD_METERS,
+        desiredLengthMeters: Double = 2_000.0,
+    ): SimulatedAheadStretch {
+        val totalLen = RouteGeometry.polylineLengthMeters(route.geometry).coerceAtLeast(300.0)
+        val remaining = (totalLen - liveProgress).coerceAtLeast(0.0)
+        val lead = minOf(desiredLeadMeters, (remaining * 0.45).coerceAtLeast(500.0))
+        val start = (liveProgress + lead).coerceAtMost((totalLen - 400.0).coerceAtLeast(liveProgress + 100.0))
+            .coerceAtMost(totalLen - 50.0)
+            .coerceAtLeast(0.0)
+        val maxAvailLen = (totalLen - start - 100.0).coerceAtLeast(200.0)
+        val len = desiredLengthMeters.coerceAtMost(maxAvailLen)
+        val sampleCount = 7
+        val geom = (0..sampleCount).map { i ->
+            val d = (start + len * (i.toDouble() / sampleCount)).coerceAtMost(totalLen)
+            RouteGeometry.sampleAlongRoute(route, d).location
+        }
+        val excludes = listOf(0.20, 0.50, 0.80).map { frac ->
+            val d = (start + len * frac).coerceAtMost(totalLen)
+            RouteGeometry.sampleAlongRoute(route, d).location
+        }.distinct()
+        return SimulatedAheadStretch(
+            startMeters = start,
+            lengthMeters = len,
+            leadMeters = (start - liveProgress).coerceAtLeast(0.0),
+            geometry = geom,
+            excludePoints = excludes,
+        )
+    }
+
+    private fun formatSimDistanceLabel(meters: Double): String =
+        if (meters >= 1_000.0) "${"%.1f".format(java.util.Locale.US, meters / 1_000.0)} km"
+        else "${meters.toInt()} m"
+
     fun simulateTrafficAhead() {
         val state = _uiState.value
         val route = state.activeRoute ?: return
         val dest = state.destination ?: return
         val (livePos, liveBearing) = currentVehiclePose()
         val liveProgress = currentRouteProgressMeters()
-        val totalLen = RouteGeometry.polylineLengthMeters(route.geometry)
-        val jamStart = (liveProgress + 1_200.0).coerceAtMost((totalLen - 300.0).coerceAtLeast(100.0))
-        val jamLen = 1_400.0.coerceAtMost((totalLen - jamStart).coerceAtLeast(200.0))
-        val jamPoint = RouteGeometry.sampleAlongRoute(route, jamStart + jamLen * 0.4).location
+        val stretch = simulatedAheadStretch(
+            route = route,
+            liveProgress = liveProgress,
+            desiredLeadMeters = SIMULATED_EVENT_LEAD_METERS,
+            desiredLengthMeters = 2_000.0,
+        )
+        val aheadLabel = formatSimDistanceLabel(stretch.leadMeters)
+        val jamPoint = stretch.excludePoints[stretch.excludePoints.size / 2]
 
         val incident = TrafficIncident(
             id = "traffic-sim-${System.currentTimeMillis()}",
             location = jamPoint,
-            routeDistanceMeters = jamStart,
-            lengthMeters = jamLen,
+            geometry = stretch.geometry,
+            routeDistanceMeters = stretch.startMeters,
+            lengthMeters = stretch.lengthMeters,
             delaySeconds = 840L, // +14 min severe congestion
             severity = TrafficSeverity.SEVERE,
-            description = "Heavy traffic jam ahead (+14 min)",
+            description = "Heavy traffic jam $aheadLabel ahead (+14 min)",
         )
-        onLogEvent("TRAFFIC_DETECTED", mapOf("delaySec" to incident.delaySeconds, "atM" to jamStart.toInt()))
+        onLogEvent("TRAFFIC_DETECTED", mapOf("delaySec" to incident.delaySeconds, "atM" to stretch.startMeters.toInt()))
 
         val updatedIncidents = listOf(incident)
         rebuildCorridorForCurrentState(incidents = updatedIncidents)
+        showTransientBanner("Simulating heavy traffic $aheadLabel ahead — checking detour…", durationMs = 3_000L)
 
         scope.launch {
             val waypoints = buildList {
@@ -1765,7 +1829,7 @@ class NavigationController(
                             defaultHandling = state.tollHandling,
                             countryOverrides = state.countryTollOverrides,
                         ),
-                        excludedLocations = listOf(jamPoint),
+                        excludedLocations = stretch.excludePoints,
                         maxAlternatives = 1,
                         optimization = state.routeOptimization,
                         originHeadingDegrees = liveBearing,
@@ -1784,43 +1848,74 @@ class NavigationController(
     }
 
     /**
-     * Blocks the road 500 m ahead using Valhalla `exclude_locations` and immediately recalculates around it.
+     * Blocks the road ~10 km ahead (scaled on short routes) using Valhalla `exclude_locations`
+     * and offers a visual detour proposal from the car's live position.
      */
     fun blockRoadAhead() {
         val state = _uiState.value
         val route = state.activeRoute ?: return
         val dest = state.destination ?: return
-        val (livePos, _) = currentVehiclePose()
+        val (livePos, liveBearing) = currentVehiclePose()
         val liveProgress = currentRouteProgressMeters()
-        val totalLen = RouteGeometry.polylineLengthMeters(route.geometry)
-        val blockDist = (liveProgress + 500.0).coerceAtMost((totalLen - 100.0).coerceAtLeast(50.0))
-        val blockPoint = RouteGeometry.sampleAlongRoute(route, blockDist).location
-        val wasPlaying = state.isDemoDriving
+        val stretch = simulatedAheadStretch(
+            route = route,
+            liveProgress = liveProgress,
+            desiredLeadMeters = SIMULATED_EVENT_LEAD_METERS,
+            desiredLengthMeters = 1_500.0,
+        )
+        val aheadLabel = formatSimDistanceLabel(stretch.leadMeters)
+        val blockPoint = stretch.excludePoints[stretch.excludePoints.size / 2]
 
         val closure = TrafficIncident(
             id = "closure-${System.currentTimeMillis()}",
             location = blockPoint,
-            routeDistanceMeters = blockDist,
-            lengthMeters = 400.0,
+            geometry = stretch.geometry,
+            routeDistanceMeters = stretch.startMeters,
+            lengthMeters = stretch.lengthMeters,
             delaySeconds = 1_200L,
             severity = TrafficSeverity.CLOSED,
-            description = "Road blocked ahead",
+            description = "Road blocked $aheadLabel ahead",
+            categoryLabel = "Road Closed",
         )
-        _uiState.update {
-            it.copy(
-                origin = livePos,
-                vehiclePosition = livePos,
-                activeTrafficIncidents = listOf(closure),
-                statusBanner = "Blocking road 500 m ahead — detouring...",
+        rebuildCorridorForCurrentState(incidents = listOf(closure))
+        showTransientBanner("Blocking road $aheadLabel ahead — finding detour…", durationMs = 3_000L)
+
+        scope.launch {
+            val waypoints = buildList {
+                add(Waypoint(livePos, "Current"))
+                state.intermediateWaypoints.forEachIndexed { i, pt ->
+                    add(Waypoint(pt, state.intermediateWaypointLabels.getOrNull(i) ?: "Stop ${i + 1}"))
+                }
+                add(Waypoint(dest, state.destinationLabel ?: "Destination"))
+            }
+            val detourResult = runCatching {
+                routingEngine.calculateRoutes(
+                    RouteRequest(
+                        vehicleProfile = state.vehicleProfile,
+                        waypoints = waypoints,
+                        jurisdictionPolicy = EuropeanJurisdictions.policyFor(
+                            defaultHandling = state.tollHandling,
+                            countryOverrides = state.countryTollOverrides,
+                        ),
+                        excludedLocations = stretch.excludePoints,
+                        maxAlternatives = 1,
+                        optimization = state.routeOptimization,
+                        originHeadingDegrees = liveBearing,
+                    ),
+                )
+            }.getOrNull()
+            if (detourResult == null) {
+                showTransientBanner("Road blocked $aheadLabel ahead — no detour found", durationMs = 3_500L)
+                return@launch
+            }
+            val proposal = DetourProposal(
+                incident = closure,
+                detourRoute = detourResult.primary,
+                timeSavedSeconds = 900L,
+                remainingCountdownSeconds = 30,
             )
+            startDetourCountdown(proposal)
         }
-        calculateRouteTo(
-            destination = dest,
-            intermediateWaypoints = state.intermediateWaypoints,
-            label = state.destinationLabel,
-            excludedLocations = listOf(blockPoint),
-            autoStartDemo = wasPlaying,
-        )
     }
 
     private fun startDetourCountdown(proposal: DetourProposal) {
@@ -3118,14 +3213,64 @@ class NavigationController(
     }
 
     fun toggleTunnelDropout() {
-        val next = !_uiState.value.isTunnelDropoutSimulated
-        simulator.setTunnelDropoutActive(next)
+        val state = _uiState.value
+        val next = !state.isTunnelDropoutSimulated
+        val route = state.activeRoute
         onLogEvent("TUNNEL_SIM", mapOf("active" to next))
-        _uiState.update {
-            it.copy(
-                isTunnelDropoutSimulated = next,
-                statusBanner = if (next) "Tunnel mode: GPS lost → Dead Reckoning active" else "GNSS signal restored",
-            )
+
+        if (route != null) {
+            if (next) {
+                val liveProgress = currentRouteProgressMeters()
+                val stretch = simulatedAheadStretch(
+                    route = route,
+                    liveProgress = liveProgress,
+                    desiredLeadMeters = SIMULATED_EVENT_LEAD_METERS,
+                    desiredLengthMeters = 3_000.0,
+                )
+                val aheadLabel = formatSimDistanceLabel(stretch.leadMeters)
+                val lenLabel = formatSimDistanceLabel(stretch.lengthMeters)
+                val simTunnelItem = CorridorTimelineItem(
+                    id = SIMULATED_TUNNEL_ITEM_ID,
+                    type = CorridorItemType.TUNNEL,
+                    routeDistanceMeters = stretch.startMeters,
+                    label = "Simulated Tunnel ($lenLabel)",
+                    details = "Demo tunnel • $aheadLabel ahead",
+                    location = stretch.geometry.firstOrNull(),
+                    lengthMeters = stretch.lengthMeters,
+                )
+                val updatedDynamic = route.dynamicCorridorItems
+                    .filterNot { it.id == SIMULATED_TUNNEL_ITEM_ID } + simTunnelItem
+                val updatedRoute = route.copy(dynamicCorridorItems = updatedDynamic)
+                simulator.setTunnelDropoutActive(false)
+                _uiState.update {
+                    it.copy(
+                        activeRoute = updatedRoute,
+                        isTunnelDropoutSimulated = true,
+                        statusBanner = "Simulated $lenLabel tunnel placed $aheadLabel ahead",
+                    )
+                }
+                rebuildCorridorForCurrentState()
+            } else {
+                val cleanedDynamic = route.dynamicCorridorItems.filterNot { it.id == SIMULATED_TUNNEL_ITEM_ID }
+                val updatedRoute = route.copy(dynamicCorridorItems = cleanedDynamic)
+                simulator.setTunnelDropoutActive(false)
+                _uiState.update {
+                    it.copy(
+                        activeRoute = updatedRoute,
+                        isTunnelDropoutSimulated = false,
+                        statusBanner = "Simulated tunnel cleared • GNSS restored",
+                    )
+                }
+                rebuildCorridorForCurrentState()
+            }
+        } else {
+            simulator.setTunnelDropoutActive(next)
+            _uiState.update {
+                it.copy(
+                    isTunnelDropoutSimulated = next,
+                    statusBanner = if (next) "Tunnel mode: GPS lost → Dead Reckoning active" else "GNSS signal restored",
+                )
+            }
         }
     }
 
@@ -4696,5 +4841,10 @@ class NavigationController(
         scope.launch {
             runCatching { sessionRepository.save(snapshot) }
         }
+    }
+
+    companion object {
+        private const val SIMULATED_EVENT_LEAD_METERS = 10_000.0
+        private const val SIMULATED_TUNNEL_ITEM_ID = "sim-tunnel-ahead"
     }
 }

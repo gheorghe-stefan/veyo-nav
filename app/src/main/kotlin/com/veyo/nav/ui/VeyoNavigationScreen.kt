@@ -2831,13 +2831,13 @@ private fun DemoDriveBar(
                         compact = true,
                     )
                     VeyoChoicePill(
-                        label = "Block 500m",
+                        label = "Block 10km",
                         selected = false,
                         onClick = onBlockRoad,
                         compact = true,
                     )
                     VeyoChoicePill(
-                        label = if (state.isTunnelDropoutSimulated) "Tunnel DR ON" else "Sim Tunnel",
+                        label = if (state.isTunnelDropoutSimulated) "Sim Tunnel ON" else "Sim Tunnel",
                         selected = state.isTunnelDropoutSimulated,
                         activeColor = Color(0xFFD97706),
                         onClick = onToggleTunnel,
