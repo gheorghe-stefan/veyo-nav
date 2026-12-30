@@ -66,9 +66,11 @@ import androidx.compose.material.icons.filled.ZoomInMap
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -83,6 +85,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -106,7 +109,15 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.veyo.nav.data.update.AppReleaseInfo
+import com.veyo.nav.data.update.GitHubAppUpdateChecker
+import com.veyo.nav.data.update.UpdateCheckOutcome
 import com.veyo.nav.diagnostics.PowerDiagnosticsSnapshot
+import com.veyo.nav.update.ApkDownloadResult
+import com.veyo.nav.update.ApkInstallLaunchResult
+import com.veyo.nav.update.AppUpdateInstaller
+import kotlinx.coroutines.launch
+import java.io.File
 import com.veyo.nav.domain.model.BadgeCatalog
 import com.veyo.nav.domain.model.CorridorItemType
 import com.veyo.nav.domain.model.CorridorProximityPreset
@@ -2132,6 +2143,194 @@ private fun ServicesAndOtherScreen(
     var showNerdStats by remember { mutableStateOf(false) }
     var backupStatus by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
     val context = androidx.compose.ui.platform.LocalContext.current
+    val updateScope = rememberCoroutineScope()
+    var isCheckingUpdate by remember { mutableStateOf(false) }
+    var updateStatusText by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+    var availableRelease by remember { mutableStateOf<AppReleaseInfo?>(null) }
+    var isDownloadingApk by remember { mutableStateOf(false) }
+    var downloadProgress by remember { mutableStateOf<Pair<Long, Long>?>(null) }
+    var downloadedApkFile by remember { mutableStateOf<File?>(null) }
+    var updateDialogError by remember { mutableStateOf<String?>(null) }
+    var needsInstallPermissionHint by remember { mutableStateOf(false) }
+
+    availableRelease?.let { release ->
+        val sizeMb = if (release.apkSizeBytes > 0L) {
+            String.format(Locale.US, "%.1f MB", release.apkSizeBytes / (1024.0 * 1024.0))
+        } else {
+            ""
+        }
+        AlertDialog(
+            onDismissRequest = {
+                if (!isDownloadingApk) {
+                    availableRelease = null
+                    updateDialogError = null
+                    needsInstallPermissionHint = false
+                }
+            },
+            title = {
+                Text(
+                    text = "Update Veyo to v${release.versionName}?",
+                    fontWeight = FontWeight.Bold,
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = buildString {
+                            append("Current: v$appVersion → New: v${release.versionName}")
+                            if (sizeMb.isNotBlank()) append(" ($sizeMb)")
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = ACCENT_SKY,
+                    )
+                    if (release.changelogLines.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            release.changelogLines.take(6).forEach { line ->
+                                Text(
+                                    text = "• $line",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = "Your offline maps, routing packs, settings, and Driver Logbook are kept intact.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (isDownloadingApk) {
+                        val (dl, tot) = downloadProgress ?: (0L to release.apkSizeBytes)
+                        val frac = if (tot > 0L) (dl.toFloat() / tot.toFloat()).coerceIn(0f, 1f) else 0f
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (tot > 0L) {
+                                LinearProgressIndicator(
+                                    progress = { frac },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    color = ACCENT_EMERALD,
+                                )
+                                Text(
+                                    text = String.format(
+                                        Locale.US,
+                                        "Downloading & verifying SHA-256… %.1f / %.1f MB",
+                                        dl / (1024.0 * 1024.0),
+                                        tot / (1024.0 * 1024.0),
+                                    ),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ACCENT_EMERALD,
+                                )
+                            } else {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = ACCENT_EMERALD)
+                                Text(
+                                    text = "Downloading APK…",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ACCENT_EMERALD,
+                                )
+                            }
+                        }
+                    }
+                    if (needsInstallPermissionHint) {
+                        Text(
+                            text = "Allow 'Install unknown apps' for Veyo in the Android Settings screen that opened, then tap Install Now.",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color(0xFFF59E0B),
+                        )
+                    }
+                    updateDialogError?.let { err ->
+                        Text(
+                            text = err,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = ACCENT_CRIMSON,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                val readyFile = downloadedApkFile
+                Button(
+                    enabled = !isDownloadingApk,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ACCENT_EMERALD,
+                        contentColor = Color.White,
+                    ),
+                    onClick = {
+                        updateDialogError = null
+                        if (readyFile != null && readyFile.exists()) {
+                            when (val launch = AppUpdateInstaller.launchApkInstall(context, readyFile)) {
+                                ApkInstallLaunchResult.LaunchedInstaller -> {
+                                    needsInstallPermissionHint = false
+                                    availableRelease = null
+                                }
+                                ApkInstallLaunchResult.NeedsUnknownSourcesPermission -> {
+                                    needsInstallPermissionHint = true
+                                }
+                                is ApkInstallLaunchResult.Failed -> {
+                                    updateDialogError = launch.message
+                                }
+                            }
+                            return@Button
+                        }
+                        isDownloadingApk = true
+                        downloadProgress = 0L to release.apkSizeBytes
+                        updateScope.launch {
+                            val result = AppUpdateInstaller.downloadAndVerifyApk(
+                                context = context,
+                                release = release,
+                                onProgress = { dl, tot -> downloadProgress = dl to tot },
+                            )
+                            isDownloadingApk = false
+                            when (result) {
+                                is ApkDownloadResult.Failed -> {
+                                    updateDialogError = result.message
+                                }
+                                is ApkDownloadResult.Ready -> {
+                                    downloadedApkFile = result.apkFile
+                                    when (val launch = AppUpdateInstaller.launchApkInstall(context, result.apkFile)) {
+                                        ApkInstallLaunchResult.LaunchedInstaller -> {
+                                            needsInstallPermissionHint = false
+                                            availableRelease = null
+                                        }
+                                        ApkInstallLaunchResult.NeedsUnknownSourcesPermission -> {
+                                            needsInstallPermissionHint = true
+                                        }
+                                        is ApkInstallLaunchResult.Failed -> {
+                                            updateDialogError = launch.message
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                ) {
+                    Text(
+                        text = when {
+                            isDownloadingApk -> "Downloading…"
+                            readyFile != null && readyFile.exists() -> "Install Now"
+                            else -> "Yes, Update"
+                        },
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !isDownloadingApk,
+                    onClick = {
+                        availableRelease = null
+                        updateDialogError = null
+                        needsInstallPermissionHint = false
+                    },
+                ) {
+                    Text("No, Later")
+                }
+            },
+        )
+    }
 
     val keysSubtitle = buildList {
         add(if (draft.tomTomApiKey.isNotBlank()) "TomTom: Configured ✓" else "TomTom: Not set")
@@ -2428,13 +2627,84 @@ private fun ServicesAndOtherScreen(
         }
 
         item {
-            SectionTitle("About Veyo")
-            Spacer(Modifier.height(4.dp))
-            Text(
-                text = "Veyo v$appVersion • Kotlin + Valhalla",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            SectionTitle("App Updates & About")
+            Spacer(Modifier.height(6.dp))
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Text(
+                            text = "Veyo v$appVersion",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        val (isOk, msg) = updateStatusText ?: (true to "Manual check via GitHub Releases")
+                        Text(
+                            text = msg,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = when {
+                                updateStatusText == null -> MaterialTheme.colorScheme.onSurfaceVariant
+                                isOk -> ACCENT_EMERALD
+                                else -> ACCENT_CRIMSON
+                            },
+                        )
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Button(
+                        enabled = !isCheckingUpdate,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = ACCENT_BLUE,
+                            contentColor = Color.White,
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        onClick = {
+                            isCheckingUpdate = true
+                            updateStatusText = null
+                            downloadedApkFile = null
+                            updateDialogError = null
+                            needsInstallPermissionHint = false
+                            updateScope.launch {
+                                when (val res = GitHubAppUpdateChecker.checkForUpdate(appVersion)) {
+                                    is UpdateCheckOutcome.UpdateAvailable -> {
+                                        updateStatusText = true to "Update v${res.release.versionName} available"
+                                        availableRelease = res.release
+                                    }
+                                    is UpdateCheckOutcome.UpToDate -> {
+                                        updateStatusText = true to "Up to date (latest v${res.latestVersion})"
+                                    }
+                                    is UpdateCheckOutcome.Error -> {
+                                        updateStatusText = false to res.message
+                                    }
+                                }
+                                isCheckingUpdate = false
+                            }
+                        },
+                    ) {
+                        if (isCheckingUpdate) {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        } else {
+                            Text("Check for Updates", fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
         }
     }
 }
