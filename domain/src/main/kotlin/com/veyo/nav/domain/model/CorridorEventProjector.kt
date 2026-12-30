@@ -152,10 +152,11 @@ class CorridorEventProjector(
             )
         }
 
-        // 5. Fallback offline European border crossings ONLY for untraced ultra-long continental routes
-        // (> 1,000 km where legs 1..N skip Valhalla /trace_attributes). Shorter routes already have
-        // meter-accurate OSM borders from Valhalla, preventing phantom riverside borders (e.g. A13 vs LI).
-        if (route.totalDistanceMeters > 1_000_000.0) {
+        // 5. Fallback offline European border crossings ONLY when a long route (> 1,000 km) has no
+        // Valhalla /trace_attributes borders at all (e.g. offline mode or trace outage). Traced
+        // routes already contain meter-accurate OSM edge-level jurisdiction transitions across all legs.
+        val hasTracedBorders = route.dynamicCorridorItems.any { it.type == CorridorItemType.BORDER }
+        if (route.totalDistanceMeters > 1_000_000.0 && !hasTracedBorders) {
             val offlineBorders = detectOfflineBorderCrossings(route, existingItems = projected)
             projected.addAll(offlineBorders)
         }

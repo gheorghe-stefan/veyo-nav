@@ -90,4 +90,47 @@ class LongDistanceCorridorPlannerTest {
         assertEquals(801_000.0, stitched.steps[2].distanceFromStartMeters, 0.01)
         assertEquals(1_700_000.0, stitched.speedLimits.last().endDistanceMeters, 0.01)
     }
+
+    @Test
+    fun `geofence catalog accurately separates Copenhagen DK and Malmo SE at Oresund`() {
+        assertEquals("DK", com.veyo.nav.domain.model.EuropeanGeoFenceCatalog.resolve(GeoPoint(55.676, 12.568))?.countryCode)
+        assertEquals("SE", com.veyo.nav.domain.model.EuropeanGeoFenceCatalog.resolve(GeoPoint(55.605, 13.004))?.countryCode)
+        assertEquals("SE", com.veyo.nav.domain.model.EuropeanGeoFenceCatalog.resolve(GeoPoint(57.709, 11.975))?.countryCode)
+        assertEquals("NO", com.veyo.nav.domain.model.EuropeanGeoFenceCatalog.resolve(GeoPoint(59.913, 10.752))?.countryCode)
+    }
+
+    @Test
+    fun `projector skips coarse offline border fallback when traced Valhalla borders exist`() {
+        val tracedOresundBorder = com.veyo.nav.domain.model.CorridorTimelineItem(
+            id = "dyn-border-dk-se",
+            type = com.veyo.nav.domain.model.CorridorItemType.BORDER,
+            routeDistanceMeters = 1_100_000.0,
+            label = "Border DK → SE",
+            details = "International crossing",
+            location = GeoPoint(55.570, 12.830),
+            fromCountryCode = "DK",
+            toCountryCode = "SE",
+        )
+        val longRoute = Route(
+            id = "valhalla-primary",
+            geometry = listOf(
+                GeoPoint(47.42, 9.52),
+                GeoPoint(53.55, 10.00),
+                GeoPoint(55.67, 12.57),
+                GeoPoint(55.60, 13.00),
+                GeoPoint(69.65, 18.95),
+            ),
+            totalDistanceMeters = 3_400_000.0,
+            estimatedDurationSeconds = 130_000L,
+            steps = emptyList(),
+            dynamicCorridorItems = listOf(tracedOresundBorder),
+        )
+        val projected = com.veyo.nav.domain.model.CorridorEventProjector().projectOntoRoute(
+            route = longRoute,
+            landmarks = emptyList(),
+        )
+        val borders = projected.filter { it.type == com.veyo.nav.domain.model.CorridorItemType.BORDER }
+        assertEquals(1, borders.size)
+        assertEquals("dyn-border-dk-se", borders.first().id)
+    }
 }

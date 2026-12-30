@@ -728,6 +728,51 @@ class OfflineValhallaRoutingTest {
         }
     }
 
+    @Test
+    fun longDistanceStitchedRoutesTraceAllLegsWithEdgeWalkAndPreserveExactBorders() = runTest {
+        val routeCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val tracePayloads = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val fakeTransport = object : ValhallaTransport {
+            override val isOffline: Boolean = false
+            override suspend fun route(requestJson: String): String {
+                routeCalls.incrementAndGet()
+                return minimalValhallaRouteJson
+            }
+
+            override suspend fun traceAttributes(requestJson: String): String {
+                tracePayloads += requestJson
+                return """
+                    {
+                      "admins": [
+                        {"country_code": "DK", "country_text": "Danmark"},
+                        {"country_code": "SE", "country_text": "Sverige"}
+                      ],
+                      "edges": [
+                        {"length": 15.4, "begin_shape_index": 0, "end_shape_index": 1, "end_node": {"admin_index": 0}},
+                        {"length": 14.2, "begin_shape_index": 1, "end_shape_index": 2, "end_node": {"admin_index": 1}}
+                      ]
+                    }
+                """.trimIndent()
+            }
+        }
+        val engine = ValhallaOnlineRoutingEngine(transport = fakeTransport)
+        val result = engine.calculateRoutes(
+            RouteRequest(
+                vehicleProfile = VehicleProfile.defaultCar(),
+                waypoints = listOf(
+                    Waypoint(GeoPoint(47.42, 9.52), "Home CH"),
+                    Waypoint(GeoPoint(69.65, 18.95), "Tromso NO"),
+                ),
+                maxAlternatives = 0,
+            ),
+        )
+        assertTrue(routeCalls.get() >= 3, "Expected multi-leg continental route, got ${routeCalls.get()} legs")
+        assertEquals(routeCalls.get(), tracePayloads.size, "Expected every stitched leg to be traced via /trace_attributes")
+        assertTrue(tracePayloads.all { it.contains("\"shape_match\":\"edge_walk\"") })
+        val borders = result.primary.dynamicCorridorItems.filter { it.type == CorridorItemType.BORDER }
+        assertTrue(borders.size >= routeCalls.get(), "Expected traced border items across all stitched legs")
+    }
+
     private fun sampleRequest(): RouteRequest =
         RouteRequest(
             vehicleProfile = VehicleProfile.defaultCar(),

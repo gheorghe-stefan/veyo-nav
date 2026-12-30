@@ -216,15 +216,17 @@ object EuropeanGeoFenceCatalog {
             code = "DK", name = "Denmark",
             labelPoint = GeoPoint(56.05, 10.10),
             vertices = listOf(
-                57.75 to 10.60, 55.65 to 12.65, 54.60 to 11.95, 54.90 to 8.40, 57.10 to 8.60,
+                57.75 to 10.60, 56.10 to 12.60, 55.62 to 12.82, 55.45 to 12.70,
+                54.60 to 11.95, 54.90 to 8.40, 57.10 to 8.60,
             ),
         ),
         GeoPolygonRegion(
             code = "NO", name = "Norway",
             labelPoint = GeoPoint(63.40, 10.30),
             vertices = listOf(
-                71.15 to 25.80, 70.10 to 31.10, 68.50 to 18.20, 64.50 to 13.80,
-                61.00 to 12.40, 58.95 to 11.45, 58.00 to 7.10, 61.90 to 4.90,
+                71.15 to 25.80, 70.10 to 31.10, 68.43 to 18.10, 66.50 to 15.40,
+                64.50 to 13.80, 63.32 to 12.05, 61.50 to 12.20, 60.00 to 12.40,
+                59.10 to 11.25, 58.00 to 7.10, 61.90 to 4.90,
                 65.80 to 11.50, 69.60 to 17.50,
             ),
         ),
@@ -233,8 +235,9 @@ object EuropeanGeoFenceCatalog {
             labelPoint = GeoPoint(62.20, 15.60),
             vertices = listOf(
                 69.05 to 20.55, 65.80 to 24.15, 60.50 to 18.50, 55.35 to 13.15,
-                57.70 to 11.80, 59.00 to 11.50, 61.00 to 12.45, 64.50 to 13.85,
-                68.50 to 18.25,
+                55.45 to 12.84, 55.62 to 12.84, 56.08 to 12.64, 57.70 to 11.80,
+                59.10 to 11.28, 60.00 to 12.43, 61.50 to 12.23, 63.32 to 12.08,
+                64.50 to 13.85, 66.50 to 15.45, 68.43 to 18.15,
             ),
         ),
         GeoPolygonRegion(

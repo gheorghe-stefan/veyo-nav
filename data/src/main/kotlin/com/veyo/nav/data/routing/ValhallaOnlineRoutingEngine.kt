@@ -244,7 +244,7 @@ class ValhallaOnlineRoutingEngine(
                                 extractTraceEnrichmentForTrip(
                                     trip = altTrip,
                                     vehicleType = request.vehicleProfile.type,
-                                    allowMultiChunkTrace = altRoute.totalDistanceMeters <= 250_000.0 || transport.isOffline,
+                                    allowMultiChunkTrace = true,
                                 )
                             }.getOrElse { TripTraceEnrichment() }
                         } else {
@@ -284,10 +284,9 @@ class ValhallaOnlineRoutingEngine(
             baseRequest = request,
             hasMixedCountryPolicy = hasMixedCountryPolicy,
             baseExclusions = baseExclusions,
-            enrichFirstLeg = true,
         )
-        val primaryRoute = LongDistanceCorridorPlanner.stitchRoutes(
-            legs = primaryLegs,
+        val primaryRoute = stitchTracedCorridorLegs(
+            tracedLegs = primaryLegs,
             id = "valhalla-primary",
             summary = "Paved (${request.vehicleProfile.type.name.lowercase()}, $modeTag)",
         )
@@ -308,10 +307,9 @@ class ValhallaOnlineRoutingEngine(
                         baseRequest = request,
                         hasMixedCountryPolicy = hasMixedCountryPolicy,
                         baseExclusions = baseExclusions,
-                        enrichFirstLeg = false,
                     )
-                    LongDistanceCorridorPlanner.stitchRoutes(
-                        legs = altLegs,
+                    stitchTracedCorridorLegs(
+                        tracedLegs = altLegs,
                         id = "valhalla-alt-1",
                         summary = "Alternative 1",
                     )
@@ -333,13 +331,59 @@ class ValhallaOnlineRoutingEngine(
         return RouteResult(primary = winner, alternatives = alts, source = engineSource)
     }
 
+    private data class TracedCorridorLeg(
+        val route: Route,
+        val firstCountry: String? = null,
+        val lastCountry: String? = null,
+    )
+
+    private fun stitchTracedCorridorLegs(
+        tracedLegs: List<TracedCorridorLeg>,
+        id: String,
+        summary: String,
+    ): Route {
+        val stitched = LongDistanceCorridorPlanner.stitchRoutes(
+            legs = tracedLegs.map { it.route },
+            id = id,
+            summary = summary,
+        )
+        val seamBorders = mutableListOf<CorridorTimelineItem>()
+        var seamOffsetMeters = 0.0
+        for (i in 0 until tracedLegs.lastIndex) {
+            val prevLeg = tracedLegs[i]
+            val nextLeg = tracedLegs[i + 1]
+            seamOffsetMeters += prevLeg.route.totalDistanceMeters
+            val from = prevLeg.lastCountry
+            val to = nextLeg.firstCountry
+            if (from != null && to != null && from != to) {
+                val alreadyExists = stitched.dynamicCorridorItems.any { item ->
+                    item.type == CorridorItemType.BORDER &&
+                        kotlin.math.abs(item.routeDistanceMeters - seamOffsetMeters) < 2_500.0
+                }
+                if (!alreadyExists) {
+                    seamBorders += CorridorTimelineItem(
+                        id = "dyn-seam-border-$i-$from-$to",
+                        type = CorridorItemType.BORDER,
+                        routeDistanceMeters = seamOffsetMeters,
+                        label = "Border $from → $to",
+                        details = "International crossing",
+                        location = nextLeg.route.geometry.firstOrNull() ?: prevLeg.route.geometry.lastOrNull(),
+                        fromCountryCode = from,
+                        toCountryCode = to,
+                    )
+                }
+            }
+        }
+        val consolidatedCorridor = consolidateTollItems(stitched.dynamicCorridorItems + seamBorders)
+        return stitched.copy(dynamicCorridorItems = consolidatedCorridor)
+    }
+
     private suspend fun routeCorridorLegs(
         corridor: LongDistanceCorridorPlanner.PlannedCorridor,
         baseRequest: RouteRequest,
         hasMixedCountryPolicy: Boolean,
         baseExclusions: List<GeoPoint>,
-        enrichFirstLeg: Boolean,
-    ): List<Route> = coroutineScope {
+    ): List<TracedCorridorLeg> = coroutineScope {
         corridor.legs.mapIndexed { idx, legWaypoints ->
             async(Dispatchers.IO) {
                 val legReq = baseRequest.copy(
@@ -368,13 +412,16 @@ class ValhallaOnlineRoutingEngine(
                         extractTraceEnrichmentForTrip(
                             trip = trip,
                             vehicleType = baseRequest.vehicleProfile.type,
-                            allowMultiChunkTrace = enrichFirstLeg && idx == 0,
-                            maxTraceChunks = if (enrichFirstLeg && idx == 0) 2 else 0,
+                            allowMultiChunkTrace = true,
                         )
                     }.getOrElse { TripTraceEnrichment() }
-                    applyTraceEnrichment(parsed, enrichment)
+                    TracedCorridorLeg(
+                        route = applyTraceEnrichment(parsed, enrichment),
+                        firstCountry = enrichment.firstCountry,
+                        lastCountry = enrichment.lastCountry,
+                    )
                 } else {
-                    parsed
+                    TracedCorridorLeg(route = parsed)
                 }
             }
         }.awaitAll()
@@ -602,7 +649,7 @@ class ValhallaOnlineRoutingEngine(
 
             val tracePayload = JsonObject().apply {
                 addProperty("encoded_polyline", shape)
-                addProperty("shape_match", "walk_or_snap")
+                addProperty("shape_match", "edge_walk")
                 addProperty("costing", costing)
                 add(
                     "filters",
@@ -625,7 +672,13 @@ class ValhallaOnlineRoutingEngine(
                 )
             }.toString()
 
-            val traceBody = transport.traceAttributes(tracePayload)
+            val traceBody = runCatching { transport.traceAttributes(tracePayload) }
+                .getOrNull()
+                ?.takeIf { hasTraceEdges(it) }
+                ?: runCatching {
+                    transport.traceAttributes(tracePayload.replace("\"edge_walk\"", "\"walk_or_snap\""))
+                }.getOrNull()
+                ?: continue
             forbiddenPoints += extractForbiddenPointsForPolicy(
                 traceJson = traceBody,
                 decodedShape = decoded,
@@ -635,9 +688,53 @@ class ValhallaOnlineRoutingEngine(
         return sampleEvenly(forbiddenPoints, maxSamples = 6)
     }
 
+    private fun hasTraceEdges(traceBody: String): Boolean {
+        if (traceBody.isBlank()) return false
+        return runCatching {
+            val edges = JsonParser.parseString(traceBody).asJsonObject.safeArray("edges")
+            edges != null && edges.size() > 0
+        }.getOrDefault(false)
+    }
+
+    private fun buildCorridorTracePayload(
+        encodedPolyline: String,
+        shapeMatch: String,
+        costing: String,
+    ): String = JsonObject().apply {
+        addProperty("encoded_polyline", encodedPolyline)
+        addProperty("shape_match", shapeMatch)
+        addProperty("costing", costing)
+        add(
+            "filters",
+            JsonObject().apply {
+                add(
+                    "attributes",
+                    JsonArray().apply {
+                        add("edge.toll")
+                        add("edge.tunnel")
+                        add("edge.use")
+                        add("edge.length")
+                        add("edge.names")
+                        add("edge.speed_limit")
+                        add("edge.begin_shape_index")
+                        add("edge.end_shape_index")
+                        add("node.admin_index")
+                        add("admin.country_code")
+                        add("admin.country_text")
+                        add("admin.state_code")
+                        add("admin.state_text")
+                    },
+                )
+                addProperty("action", "include")
+            },
+        )
+    }.toString()
+
     private data class TripTraceEnrichment(
         val corridorItems: List<CorridorTimelineItem> = emptyList(),
         val speedLimits: List<SpeedLimitSegment> = emptyList(),
+        val firstCountry: String? = null,
+        val lastCountry: String? = null,
     )
 
     private fun applyTraceEnrichment(route: Route, enrichment: TripTraceEnrichment): Route {
@@ -685,6 +782,9 @@ class ValhallaOnlineRoutingEngine(
         val items = mutableListOf<CorridorTimelineItem>()
         val speedLimits = mutableListOf<SpeedLimitSegment>()
         var legStartMeters = 0.0
+        var firstTripCountry: String? = null
+        var lastTripCountry: String? = null
+        var carryCountry: String? = null
 
         for (legIdx in 0 until legs.size()) {
             val leg = legs[legIdx]?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
@@ -692,7 +792,13 @@ class ValhallaOnlineRoutingEngine(
             val decoded = PolylineDecoder.decode(shape, precision = 6)
             if (decoded.size < 2) continue
 
-            val allChunks = splitShapeIntoTraceChunks(decoded)
+            // Use Valhalla's fast graph edge_walk (supports up to 16,000 shape points / ~900 km in
+            // a single ~270 ms call without walk_or_snap's 200 km distance cap).
+            val allChunks = splitShapeIntoTraceChunks(
+                decoded = decoded,
+                maxChunkMeters = EDGE_WALK_MAX_CHUNK_METERS,
+                maxChunkPoints = EDGE_WALK_MAX_CHUNK_POINTS,
+            )
             val chunks = when {
                 maxTraceChunks == 0 -> emptyList()
                 maxTraceChunks != null && maxTraceChunks > 0 -> allChunks.take(maxTraceChunks)
@@ -707,86 +813,105 @@ class ValhallaOnlineRoutingEngine(
                     runningOffset += RouteGeometry.polylineLengthMeters(chunk)
                 }
 
-                // Execute chunks in bounded parallel batches of 3 on Dispatchers.IO
-                val rawChunkResponses = mutableListOf<Pair<Int, String?>>()
+                // Execute chunks in bounded parallel batches of 3 on Dispatchers.IO.
+                // Each chunk tries edge_walk first; if edge_walk fails, falls back to walk_or_snap
+                // on <= 175 km sub-chunks so corridor extraction stays resilient.
+                data class ResolvedTracePart(
+                    val orderKey: Int,
+                    val shapePoints: List<GeoPoint>,
+                    val offsetMeters: Double,
+                    val traceBody: String,
+                )
+                val resolvedParts = mutableListOf<ResolvedTracePart>()
                 for (batch in chunks.withIndex().chunked(3)) {
                     val batchResults = coroutineScope {
                         batch.map { (chunkIdx, chunk) ->
                             async(Dispatchers.IO) {
-                                if (chunk.size < 2) return@async chunkIdx to null
+                                if (chunk.size < 2) return@async emptyList<ResolvedTracePart>()
+                                val chunkOffset = chunkOffsets[chunkIdx]
                                 val chunkEncoded = if (chunks.size == 1) {
                                     shape
                                 } else {
                                     PolylineDecoder.encode(chunk, precision = 6)
                                 }
-                                val tracePayload = JsonObject().apply {
-                                    addProperty("encoded_polyline", chunkEncoded)
-                                    addProperty("shape_match", "walk_or_snap")
-                                    addProperty("costing", costing)
-                                    add(
-                                        "filters",
-                                        JsonObject().apply {
-                                            add(
-                                                "attributes",
-                                                JsonArray().apply {
-                                                    add("edge.toll")
-                                                    add("edge.tunnel")
-                                                    add("edge.use")
-                                                    add("edge.length")
-                                                    add("edge.names")
-                                                    add("edge.speed_limit")
-                                                    add("edge.begin_shape_index")
-                                                    add("edge.end_shape_index")
-                                                    add("node.admin_index")
-                                                    add("admin.country_code")
-                                                    add("admin.country_text")
-                                                    add("admin.state_code")
-                                                    add("admin.state_text")
-                                                },
-                                            )
-                                            addProperty("action", "include")
-                                        },
+                                val edgeWalkBody = runCatching {
+                                    transport.traceAttributes(
+                                        buildCorridorTracePayload(chunkEncoded, "edge_walk", costing),
                                     )
-                                }.toString()
-                                val body = runCatching { transport.traceAttributes(tracePayload) }.getOrNull()
-                                chunkIdx to body
+                                }.getOrNull()?.takeIf { hasTraceEdges(it) }
+                                if (edgeWalkBody != null) {
+                                    return@async listOf(
+                                        ResolvedTracePart(
+                                            orderKey = chunkIdx * 100,
+                                            shapePoints = chunk,
+                                            offsetMeters = chunkOffset,
+                                            traceBody = edgeWalkBody,
+                                        ),
+                                    )
+                                }
+
+                                // Fallback to walk_or_snap on 175 km sub-chunks
+                                val subChunks = splitShapeIntoTraceChunks(
+                                    decoded = chunk,
+                                    maxChunkMeters = 175_000.0,
+                                    maxChunkPoints = 8_000,
+                                )
+                                var subOffset = chunkOffset
+                                val parts = mutableListOf<ResolvedTracePart>()
+                                for ((subIdx, sub) in subChunks.withIndex()) {
+                                    val subLen = RouteGeometry.polylineLengthMeters(sub)
+                                    val subEnc = PolylineDecoder.encode(sub, precision = 6)
+                                    val snapBody = runCatching {
+                                        transport.traceAttributes(
+                                            buildCorridorTracePayload(subEnc, "walk_or_snap", costing),
+                                        )
+                                    }.getOrNull()
+                                    if (snapBody != null) {
+                                        parts += ResolvedTracePart(
+                                            orderKey = chunkIdx * 100 + subIdx,
+                                            shapePoints = sub,
+                                            offsetMeters = subOffset,
+                                            traceBody = snapBody,
+                                        )
+                                    }
+                                    subOffset += subLen
+                                }
+                                parts
                             }
                         }.awaitAll()
                     }
-                    rawChunkResponses += batchResults
+                    batchResults.forEach { resolvedParts += it }
                 }
 
-                // Merge chunk results in strict route order, threading carryCountry across boundaries
-                var carryCountry: String? = null
-                var lastResolvedCountry: String? = null
-                for ((chunkIdx, traceBody) in rawChunkResponses.sortedBy { it.first }) {
-                    if (traceBody == null) continue
-                    val chunk = chunks[chunkIdx]
-                    val chunkOffsetMeters = chunkOffsets[chunkIdx]
+                // Merge traced parts in strict route order, threading carryCountry across boundaries
+                for (part in resolvedParts.sortedBy { it.orderKey }) {
                     runCatching {
-                        val (chunkItems, lastCountry) = parseDynamicCorridorFromTraceWithCarry(
-                            traceJson = traceBody,
-                            decodedShape = chunk,
-                            legOffsetMeters = chunkOffsetMeters,
-                            legIndex = legIdx * 100 + chunkIdx,
+                        val parsed = parseDynamicCorridorFromTraceWithCarry(
+                            traceJson = part.traceBody,
+                            decodedShape = part.shapePoints,
+                            legOffsetMeters = part.offsetMeters,
+                            legIndex = legIdx * 1000 + part.orderKey,
                             initialPrevCountry = carryCountry,
                         )
-                        for (cand in chunkItems) {
+                        for (cand in parsed.items) {
                             val duplicate = items.any { existing ->
                                 existing.type == cand.type &&
                                     kotlin.math.abs(existing.routeDistanceMeters - cand.routeDistanceMeters) < 1_000.0
                             }
                             if (!duplicate) items += cand
                         }
-                        if (lastCountry != null) {
-                            carryCountry = lastCountry
-                            lastResolvedCountry = lastCountry
+                        if (firstTripCountry == null && parsed.firstCountry != null) {
+                            firstTripCountry = parsed.firstCountry
+                        }
+                        if (parsed.lastCountry != null) {
+                            carryCountry = parsed.lastCountry
+                            lastTripCountry = parsed.lastCountry
                         }
                     }
                     runCatching {
                         speedLimits += parseSpeedLimitsFromTrace(
-                            traceJson = traceBody,
-                            legOffsetMeters = chunkOffsetMeters,
+                            traceJson = part.traceBody,
+                            legOffsetMeters = part.offsetMeters,
                         )
                     }
                 }
@@ -833,6 +958,8 @@ class ValhallaOnlineRoutingEngine(
         return TripTraceEnrichment(
             corridorItems = consolidateTollItems(items),
             speedLimits = speedLimits,
+            firstCountry = firstTripCountry,
+            lastCountry = lastTripCountry,
         )
     }
 
@@ -1177,6 +1304,12 @@ class ValhallaOnlineRoutingEngine(
      * Dynamically extracts country borders, tunnels, toll stretches, car trains (`rail_ferry`),
      * and car ferries (`ferry`) directly from Valhalla `/trace_attributes` with zero hardcoded routes.
      */
+    private data class TraceChunkParseResult(
+        val items: List<CorridorTimelineItem>,
+        val firstCountry: String?,
+        val lastCountry: String?,
+    )
+
     internal fun parseDynamicCorridorFromTrace(
         traceJson: String,
         decodedShape: List<GeoPoint>,
@@ -1190,7 +1323,7 @@ class ValhallaOnlineRoutingEngine(
             legOffsetMeters = legOffsetMeters,
             legIndex = legIndex,
             initialPrevCountry = initialPrevCountry,
-        ).first,
+        ).items,
     )
 
     private fun parseDynamicCorridorFromTraceWithCarry(
@@ -1199,7 +1332,7 @@ class ValhallaOnlineRoutingEngine(
         legOffsetMeters: Double = 0.0,
         legIndex: Int = 0,
         initialPrevCountry: String? = null,
-    ): Pair<List<CorridorTimelineItem>, String?> {
+    ): TraceChunkParseResult {
         val traceRoot = JsonParser.parseString(traceJson).asJsonObject
         val admins = traceRoot.safeArray("admins")
         val countryCodes = if (admins != null) {
@@ -1209,10 +1342,11 @@ class ValhallaOnlineRoutingEngine(
         } else {
             emptyList()
         }
-        val edges = traceRoot.safeArray("edges") ?: return emptyList<CorridorTimelineItem>() to initialPrevCountry
+        val edges = traceRoot.safeArray("edges") ?: return TraceChunkParseResult(emptyList(), null, initialPrevCountry)
 
         val items = mutableListOf<CorridorTimelineItem>()
         var cumulativeMeters = legOffsetMeters
+        var firstCountry: String? = null
         var prevCountry: String? = initialPrevCountry
         var activeTunnelStart: Double? = null
         var activeTunnelLen = 0.0
@@ -1345,7 +1479,10 @@ class ValhallaOnlineRoutingEngine(
                     toCountryCode = country,
                 )
             }
-            if (country != null) prevCountry = country
+            if (country != null) {
+                if (firstCountry == null) firstCountry = country
+                prevCountry = country
+            }
 
             // Merge consecutive Car Train (rail-ferry / rail_ferry) edges into a single stretch
             val isRailFerry = use == "rail-ferry" || use == "rail_ferry"
@@ -1413,7 +1550,11 @@ class ValhallaOnlineRoutingEngine(
         flushFerry(edges.size())
         flushTunnel(edges.size())
         flushToll(edges.size())
-        return items to prevCountry
+        return TraceChunkParseResult(
+            items = items,
+            firstCountry = firstCountry,
+            lastCountry = prevCountry,
+        )
     }
 
     internal fun extractForbiddenPointsForPolicy(
@@ -1600,5 +1741,7 @@ class ValhallaOnlineRoutingEngine(
         private const val MAX_EXCLUDE_LOCATIONS = 24
         private const val HUB_SEAM_RADIUS_METERS = 250
         private const val INTERMEDIATE_STOP_RADIUS_METERS = 65
+        private const val EDGE_WALK_MAX_CHUNK_METERS = 900_000.0
+        private const val EDGE_WALK_MAX_CHUNK_POINTS = 12_000
     }
 }
