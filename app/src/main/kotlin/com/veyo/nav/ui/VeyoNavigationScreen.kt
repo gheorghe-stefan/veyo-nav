@@ -193,8 +193,8 @@ fun VeyoNavigationScreen(
     var showHorizonMist by remember { mutableStateOf(false) }
     val hasModalPanel = !isInPipMode && state.activePanel != NavPanel.NONE
 
-    LaunchedEffect(state.activePanel) {
-        if (state.activePanel != NavPanel.NONE) {
+    LaunchedEffect(state.activePanel, state.isDemoDriving) {
+        if (state.activePanel != NavPanel.NONE || state.isDemoDriving) {
             isBottomBarMinimized = false
         }
     }
@@ -2481,60 +2481,248 @@ private fun DemoDriveBar(
                     }
                 }
             } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
+                val wpRouteDistPortrait = state.nextWaypointRouteDistanceMeters
+                val hasWaypointPortrait = state.intermediateWaypoints.isNotEmpty() &&
+                    wpRouteDistPortrait != null &&
+                    wpRouteDistPortrait > state.demoProgressMeters
+                var showWaypointEtaPortrait by rememberSaveable(activeRoute.id) { mutableStateOf(true) }
+                val showWpPortrait = hasWaypointPortrait && showWaypointEtaPortrait
+                val shownDistM = if (showWpPortrait) {
+                    (wpRouteDistPortrait!! - state.demoProgressMeters).coerceAtLeast(0.0)
+                } else {
+                    state.remainingDistanceMeters
+                }
+                val shownDurSec = if (showWpPortrait && activeRoute.totalDistanceMeters > 1.0) {
+                    val ratio = (shownDistM / activeRoute.totalDistanceMeters).coerceIn(0.0, 1.0)
+                    (activeRoute.estimatedDurationSeconds * ratio).toLong().coerceAtLeast(60L)
+                } else {
+                    remainingDurationSec
+                }
+                val portraitBadgeText = if (showWpPortrait) {
+                    shortEtaTargetLabel(state.intermediateWaypointLabels.firstOrNull(), "STOP 1")
+                } else {
+                    shortEtaTargetLabel(state.destinationLabel, "DEST")
+                }
+                val portraitBadgeColor = if (showWpPortrait) Color(0xFFF59E0B) else Color(0xFF0EA5E9)
+
+                if (state.isDemoDriving || state.isLiveDrivingActive) {
+                    // Active Demo / Live Navi in Portrait: ETA on left (weight 1f) + sleek [Nx] [Red Stop] [X] controls on right (matches Landscape!)
                     Row(
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        if (state.isLiveDrivingActive) {
+                        Column(
+                            horizontalAlignment = Alignment.Start,
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    if (hasWaypointPortrait) {
+                                        showWaypointEtaPortrait = !showWaypointEtaPortrait
+                                    } else {
+                                        onCenterRoute()
+                                    }
+                                }
+                                .padding(horizontal = 2.dp, vertical = 2.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = portraitBadgeColor.copy(alpha = 0.22f),
+                                    border = BorderStroke(0.8.dp, portraitBadgeColor.copy(alpha = 0.8f)),
+                                ) {
+                                    Text(
+                                        text = portraitBadgeText.uppercase(Locale.US),
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = portraitBadgeColor,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                    )
+                                }
+                                Text(
+                                    text = formatDuration(shownDurSec),
+                                    fontSize = 18.sp,
+                                    lineHeight = 20.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = when {
+                                        showWpPortrait -> Color(0xFFFBBF24)
+                                        state.isLiveDrivingActive -> Color(0xFF10B981)
+                                        else -> Color.White
+                                    },
+                                    maxLines = 1,
+                                )
+                            }
+                            Text(
+                                text = if (hasWaypointPortrait) {
+                                    "⇄ ${formatEtaClock(shownDurSec)} • ${formatDistance(shownDistM)}"
+                                } else {
+                                    "${formatEtaClock(shownDurSec)} • ${formatDistance(shownDistM)}"
+                                },
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFFCBD5E1),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+
+                        // Sleek [10×] + [■ Red Stop] + [✕] controls (identical visual language to Landscape!)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            if (state.isDemoDriving) {
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = VeyoHudGlassOrb,
+                                    border = BorderStroke(1.dp, VeyoHudGlassBorder),
+                                    modifier = Modifier
+                                        .height(42.dp)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .clickable(onClick = onCycleMultiplier),
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier.padding(horizontal = 10.dp),
+                                    ) {
+                                        Text(
+                                            text = "${state.demoSpeedMultiplier.toInt()}×",
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color.White,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                            }
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(width = 58.dp, height = 42.dp)
+                                    .clip(RoundedCornerShape(21.dp))
+                                    .background(Color(0xFFB91C1C).copy(alpha = 0.88f))
+                                    .border(
+                                        BorderStroke(1.4.dp, Color(0xFFF87171)),
+                                        RoundedCornerShape(21.dp),
+                                    )
+                                    .clickable {
+                                        if (state.isDemoDriving) onTogglePlay() else onStopNavigation()
+                                    },
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(15.dp)
+                                        .background(Color.White, RoundedCornerShape(3.dp)),
+                                )
+                            }
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
-                                color = Color(0xFFDC2626),
-                                shadowElevation = 3.dp,
+                                color = VeyoHudGlassOrb,
+                                border = BorderStroke(1.dp, VeyoHudGlassBorder),
                                 modifier = Modifier
-                                    .size(width = 48.dp, height = 44.dp)
-                                    .clickable(onClick = onStopNavigation),
+                                    .size(40.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable(onClick = onClearRoute),
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(18.dp)
-                                            .background(Color.White, RoundedCornerShape(3.dp)),
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Clear route",
+                                        tint = Color(0xFFE2E8F0),
+                                        modifier = Modifier.size(19.dp),
                                     )
                                 }
                             }
-                        } else if (state.isDemoDriving) {
-                            Button(
-                                onClick = onTogglePlay,
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        }
+                    }
+                } else {
+                    // Portrait Route Preview: clean 2-row header so ETA & red X close button NEVER clip off-screen!
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        if (hasWaypointPortrait) {
+                                            showWaypointEtaPortrait = !showWaypointEtaPortrait
+                                        } else {
+                                            onCenterRoute()
+                                        }
+                                    }
+                                    .padding(horizontal = 2.dp, vertical = 2.dp),
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = portraitBadgeColor.copy(alpha = 0.22f),
+                                    border = BorderStroke(0.8.dp, portraitBadgeColor.copy(alpha = 0.8f)),
+                                ) {
+                                    Text(
+                                        text = portraitBadgeText.uppercase(Locale.US),
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = portraitBadgeColor,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                                    )
+                                }
+                                Text(
+                                    text = formatDuration(shownDurSec),
+                                    fontSize = 19.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = if (showWpPortrait) Color(0xFFFBBF24) else Color.White,
+                                    maxLines = 1,
+                                )
+                                Text(
+                                    text = "• ${formatDistance(shownDistM)}",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color(0xFFCBD5E1),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            IconButton(
+                                onClick = onClearRoute,
+                                modifier = Modifier.size(34.dp),
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.Pause,
-                                    contentDescription = "Pause Demo",
-                                    modifier = Modifier.size(18.dp),
+                                    Icons.Default.Close,
+                                    contentDescription = "Clear route",
+                                    tint = Color(0xFFEF4444),
                                 )
-                                Spacer(Modifier.width(4.dp))
-                                Text("Pause")
                             }
-                            OutlinedButton(
-                                onClick = onCycleMultiplier,
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                            ) {
-                                Text("${state.demoSpeedMultiplier.toInt()}×")
-                            }
-                        } else {
-                            // Planning / Preview mode: explicit Start (Google Maps style) + Demo option
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             Button(
                                 onClick = onStartNavigation,
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = Color(0xFF059669),
                                     contentColor = Color.White,
                                 ),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                modifier = Modifier.weight(1.25f),
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Navigation,
@@ -2542,11 +2730,12 @@ private fun DemoDriveBar(
                                     modifier = Modifier.size(17.dp),
                                 )
                                 Spacer(Modifier.width(4.dp))
-                                Text("Start", fontWeight = FontWeight.Bold)
+                                Text("Start", fontWeight = FontWeight.Bold, maxLines = 1)
                             }
                             OutlinedButton(
                                 onClick = onTogglePlay,
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                modifier = Modifier.weight(1f),
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.PlayArrow,
@@ -2554,107 +2743,15 @@ private fun DemoDriveBar(
                                     modifier = Modifier.size(16.dp),
                                 )
                                 Spacer(Modifier.width(2.dp))
-                                Text("Demo")
+                                Text("Demo", maxLines = 1)
                             }
                             OutlinedButton(
                                 onClick = onCycleMultiplier,
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                             ) {
-                                Text("${state.demoSpeedMultiplier.toInt()}×")
+                                Text("${state.demoSpeedMultiplier.toInt()}×", maxLines = 1)
                             }
                         }
-                    }
-
-                    val wpRouteDistPortrait = state.nextWaypointRouteDistanceMeters
-                    val hasWaypointPortrait = state.intermediateWaypoints.isNotEmpty() &&
-                        wpRouteDistPortrait != null &&
-                        wpRouteDistPortrait > state.demoProgressMeters
-                    var showWaypointEtaPortrait by rememberSaveable(activeRoute.id) { mutableStateOf(true) }
-                    val showWpPortrait = hasWaypointPortrait && showWaypointEtaPortrait
-                    val shownDistM = if (showWpPortrait) {
-                        (wpRouteDistPortrait!! - state.demoProgressMeters).coerceAtLeast(0.0)
-                    } else {
-                        state.remainingDistanceMeters
-                    }
-                    val shownDurSec = if (showWpPortrait && activeRoute.totalDistanceMeters > 1.0) {
-                        val ratio = (shownDistM / activeRoute.totalDistanceMeters).coerceIn(0.0, 1.0)
-                        (activeRoute.estimatedDurationSeconds * ratio).toLong().coerceAtLeast(60L)
-                    } else {
-                        remainingDurationSec
-                    }
-                    val portraitBadgeText = if (showWpPortrait) {
-                        shortEtaTargetLabel(state.intermediateWaypointLabels.firstOrNull(), "STOP 1")
-                    } else {
-                        shortEtaTargetLabel(state.destinationLabel, "DEST")
-                    }
-                    val portraitBadgeColor = if (showWpPortrait) Color(0xFFF59E0B) else Color(0xFF0EA5E9)
-
-                    Column(
-                        horizontalAlignment = Alignment.End,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable {
-                                if (hasWaypointPortrait) {
-                                    showWaypointEtaPortrait = !showWaypointEtaPortrait
-                                } else {
-                                    onCenterRoute()
-                                }
-                            }
-                            .padding(horizontal = 4.dp, vertical = 2.dp),
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = portraitBadgeColor.copy(alpha = 0.22f),
-                                border = BorderStroke(0.8.dp, portraitBadgeColor.copy(alpha = 0.8f)),
-                            ) {
-                                Text(
-                                    text = portraitBadgeText.uppercase(Locale.US),
-                                    fontSize = 9.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    color = portraitBadgeColor,
-                                    maxLines = 1,
-                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
-                                )
-                            }
-                            Text(
-                                text = formatDuration(shownDurSec),
-                                fontSize = 20.sp,
-                                lineHeight = 22.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = when {
-                                    showWpPortrait -> Color(0xFFFBBF24)
-                                    state.isLiveDrivingActive -> Color(0xFF10B981)
-                                    else -> MaterialTheme.colorScheme.onSurface
-                                },
-                                maxLines = 1,
-                            )
-                        }
-                        Text(
-                            text = if (hasWaypointPortrait) {
-                                "⇄ ${formatEtaClock(shownDurSec)} • ${formatDistance(shownDistM)}"
-                            } else {
-                                formatDistance(shownDistM)
-                            },
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                        )
-                    }
-
-                    IconButton(
-                        onClick = onClearRoute,
-                        modifier = Modifier.size(36.dp),
-                    ) {
-                        Icon(
-                            Icons.Default.Close,
-                            contentDescription = "Clear route",
-                            tint = Color(0xFFEF4444),
-                        )
                     }
                 }
             }
