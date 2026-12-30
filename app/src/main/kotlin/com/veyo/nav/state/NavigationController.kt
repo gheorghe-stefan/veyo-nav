@@ -4,9 +4,13 @@ import com.veyo.nav.data.corridor.EuropeanCorridorCatalog
 import com.veyo.nav.data.map.DefaultMapStyleProvider
 import com.veyo.nav.data.packs.InMemoryRoutingPackManager
 import com.veyo.nav.data.positioning.SimulatedPositioningEngine
+import com.veyo.nav.data.session.DriverLogbookCodec
+import com.veyo.nav.data.session.InMemoryDriverLogbookRepository
 import com.veyo.nav.data.session.SettingsBackupCodec
 import com.veyo.nav.data.session.SettingsImportResult
 import com.veyo.nav.domain.model.AvoidedRouteSection
+import com.veyo.nav.domain.model.BadgeId
+import com.veyo.nav.domain.model.BadgeUnlockEvent
 import com.veyo.nav.domain.model.BearingStabilizer
 import com.veyo.nav.domain.model.BoundingBox
 import com.veyo.nav.domain.model.CameraMode
@@ -17,6 +21,9 @@ import com.veyo.nav.domain.model.CorridorProximityPreset
 import com.veyo.nav.domain.model.CorridorTimelineItem
 import com.veyo.nav.domain.model.DefaultGuidanceArbiter
 import com.veyo.nav.domain.model.DetourProposal
+import com.veyo.nav.domain.model.DriverLogbook
+import com.veyo.nav.domain.model.DriverLogbookTracker
+import com.veyo.nav.domain.model.DriverShareCodeGenerator
 import com.veyo.nav.domain.model.EuropeanJurisdictions
 import com.veyo.nav.domain.model.FerryPreference
 import com.veyo.nav.domain.model.FusedPosition
@@ -62,6 +69,7 @@ import com.veyo.nav.domain.model.VoiceGuidanceMode
 import com.veyo.nav.domain.model.Waypoint
 import com.veyo.nav.domain.model.WeatherSnapshot
 import com.veyo.nav.domain.port.ICrossingScheduleProvider
+import com.veyo.nav.domain.port.IDriverLogbookRepository
 import com.veyo.nav.domain.port.IElevationProvider
 import com.veyo.nav.domain.port.IGuidanceArbiter
 import com.veyo.nav.domain.port.IMapStyleProvider
@@ -285,6 +293,9 @@ data class NavigationUiState(
     val isNetworkOffline: Boolean = false,
     val preferredPacksTab: Int = 0,
     val cachedManeuverArrow: ManeuverArrowOverlay? = null,
+    val driverLogbook: DriverLogbook = DriverLogbook.empty(),
+    val activeBadgeUnlockToast: BadgeUnlockEvent? = null,
+    val pendingLogbookBadgeHighlight: BadgeId? = null,
 ) {
     val isActivelyNavigating: Boolean
         get() = isDemoDriving || (activeRoute != null && isLiveDrivingActive)
@@ -371,6 +382,7 @@ class NavigationController(
     private val routingEngine: IRoutingEngine,
     private val styleProvider: IMapStyleProvider,
     private val sessionRepository: ISessionRepository,
+    private val driverLogbookRepository: IDriverLogbookRepository = InMemoryDriverLogbookRepository(),
     private val poiRepository: IPoiRepository,
     private val offlinePackManager: IOfflinePackManager,
     private val routingPackManager: IRoutingPackManager = InMemoryRoutingPackManager(),
@@ -400,10 +412,15 @@ class NavigationController(
     private val simulator: SimulatedPositioningEngine = SimulatedPositioningEngine(),
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
 ) {
+    private val logbookTracker = DriverLogbookTracker(driverLogbookRepository.load())
+    private val pendingBadgeToastQueue = ArrayDeque<BadgeUnlockEvent>()
+    private var lastLogbookPersistMs: Long = 0L
+
     private val _uiState = MutableStateFlow(
         NavigationUiState(
             mapTilerApiKey = defaultMapTilerApiKey.trim(),
             tomTomApiKey = defaultTomTomApiKey.trim(),
+            driverLogbook = logbookTracker.logbook,
             activeStyle = resolveChain(
                 theme = MapThemeMode.AUTO,
                 preferredProvider = MapProviderId.MAPTILER,
@@ -792,6 +809,13 @@ class NavigationController(
                         onSpeakInstruction(arrivalInstruction)
                     }
                     onLogEvent("ROUTE_ARRIVED", mapOf("routeId" to route.id, "dest" to destName))
+                    val arrivalLog = logbookTracker.onRealDestinationArrived(
+                        destinationName = destName,
+                        location = smoothed.location,
+                        vehicleType = state.vehicleProfile.type,
+                        nowEpochMs = now,
+                    )
+                    applyLogbookResult(arrivalLog, forcePersist = true)
                     clearRoute()
                     _uiState.update { cur ->
                         cur.copy(
@@ -837,6 +861,13 @@ class NavigationController(
                 if (smoothed.positionSource != prevLiveSource) {
                     notifyGpsSourceTransition(prevLiveSource, smoothed.positionSource)
                 }
+                recordRealDriveLogbookTick(
+                    position = position,
+                    isActivelyNavigating = true,
+                    alongTrackMeters = progress,
+                    isDeadReckoning = smoothed.positionSource == PositionSource.DEAD_RECKONING,
+                    instruction = instruction,
+                )
             } else {
                 val stabilizedBearing = bearingStabilizer.updateFromGnss(
                     gnssBearingDegrees = position.bearingDegrees,
@@ -863,6 +894,13 @@ class NavigationController(
                         isOriginRoutingCoveredOffline = routingPackManager.isPointCoveredOffline(position.location),
                     )
                 }
+                recordRealDriveLogbookTick(
+                    position = position,
+                    isActivelyNavigating = false,
+                    alongTrackMeters = null,
+                    isDeadReckoning = position.source == PositionSource.DEAD_RECKONING,
+                    instruction = null,
+                )
             }
         } else {
             publishMotionFrame(
@@ -904,6 +942,9 @@ class NavigationController(
                 val backoffMs = if (recentOffRouteRerouteMs.size >= 3) 15_000L else 0L
                 if (backoffMs == 0L || (now - lastReroute) >= backoffMs) {
                     recentOffRouteRerouteMs.addLast(now)
+                    if (!isSimulated) {
+                        logbookTracker.onOffRouteReroute()
+                    }
                     onLogEvent("OFF_ROUTE", mapOf("crossTrackM" to offRoute.crossTrackMeters.toInt()))
                     triggerAutomaticReroute(fromLocation = position.location)
                 }
@@ -1718,6 +1759,15 @@ class NavigationController(
             onSpeakInstruction(voiceAlert)
         }
         onLogEvent("DETOUR_ACCEPTED", mapOf("savedSec" to proposal.timeSavedSeconds))
+        if (!wasPlaying && state.isLiveDrivingActive) {
+            val detourLog = logbookTracker.onDetourAccepted(
+                timeSavedSeconds = proposal.timeSavedSeconds,
+                location = state.vehiclePosition,
+                vehicleType = state.vehicleProfile.type,
+                nowEpochMs = clockMs(),
+            )
+            applyLogbookResult(detourLog, forcePersist = true)
+        }
 
         _uiState.update {
             it.copy(
@@ -4085,10 +4135,156 @@ class NavigationController(
 
     fun exportSettingsToJson(): String {
         val snapshot = buildCurrentSessionSnapshot(_uiState.value)
-        val json = SettingsBackupCodec.encode(snapshot)
-        showTransientBanner("Settings exported to clipboard", durationMs = 3_500L)
+        val json = SettingsBackupCodec.encode(snapshot, logbookTracker.logbook)
+        showTransientBanner("Settings & Driver Logbook exported to clipboard", durationMs = 3_500L)
         onLogEvent("SETTINGS_EXPORTED", mapOf("savedPlaces" to snapshot.savedPlaces.size))
         return json
+    }
+
+    fun exportLogbookToJson(): String {
+        val json = DriverLogbookCodec.encodeToString(logbookTracker.logbook)
+        showTransientBanner("Driver Logbook (${logbookTracker.logbook.shareCode}) copied", durationMs = 3_500L)
+        return json
+    }
+
+    fun importLogbookFromJson(rawJson: String?): Boolean {
+        val decoded = DriverLogbookCodec.decodeFromString(rawJson)
+        if (decoded == null) {
+            showTransientBanner("No valid Veyo Logbook found in clipboard", durationMs = 4_000L)
+            return false
+        }
+        val merged = logbookTracker.logbook.mergeWith(decoded)
+        logbookTracker.replaceLogbook(merged)
+        persistLogbookAsync(merged)
+        _uiState.update { it.copy(driverLogbook = merged) }
+        showTransientBanner(
+            "Merged logbook from ${decoded.shareCode} (${merged.badgeEvents.size} badges)",
+            durationMs = 4_000L,
+        )
+        return true
+    }
+
+    fun updateDriverShareCode(rawCode: String): Boolean {
+        val normalized = rawCode.trim().uppercase()
+        if (!DriverShareCodeGenerator.isValid(normalized)) {
+            showTransientBanner("Code must match VEYO-ABCDE", durationMs = 3_500L)
+            return false
+        }
+        val updated = logbookTracker.setShareCode(normalized, clockMs())
+        persistLogbookAsync(updated)
+        _uiState.update { it.copy(driverLogbook = updated) }
+        showTransientBanner("Share code updated to $normalized", durationMs = 3_000L)
+        return true
+    }
+
+    fun dismissBadgeUnlockToast() {
+        val next = pendingBadgeToastQueue.removeFirstOrNull()
+        _uiState.update { it.copy(activeBadgeUnlockToast = next) }
+    }
+
+    fun openBadgeFromUnlockToast(badgeId: BadgeId) {
+        pendingBadgeToastQueue.clear()
+        _uiState.update {
+            it.copy(
+                activeBadgeUnlockToast = null,
+                pendingLogbookBadgeHighlight = badgeId,
+                activePanel = NavPanel.SETTINGS,
+            )
+        }
+    }
+
+    fun consumePendingLogbookBadgeHighlight() {
+        _uiState.update { it.copy(pendingLogbookBadgeHighlight = null) }
+    }
+
+    private fun recordRealDriveLogbookTick(
+        position: FusedPosition,
+        isActivelyNavigating: Boolean,
+        alongTrackMeters: Double?,
+        isDeadReckoning: Boolean,
+        instruction: TurnInstruction?,
+    ) {
+        val state = _uiState.value
+        val activeTunnel = if (alongTrackMeters != null) {
+            state.allCorridorItems.firstOrNull { item ->
+                item.type == CorridorItemType.TUNNEL &&
+                    alongTrackMeters >= (item.routeDistanceMeters - 80.0) &&
+                    alongTrackMeters <= (item.routeDistanceMeters + item.lengthMeters + 80.0)
+            }
+        } else {
+            null
+        }
+        val isInTunnel = isDeadReckoning || activeTunnel != null
+        val roundaboutStepId = if (
+            isActivelyNavigating &&
+            instruction?.maneuver == ManeuverType.ROUNDABOUT_ENTER &&
+            instruction.distanceToManeuverMeters <= 60.0
+        ) {
+            instruction.id
+        } else {
+            null
+        }
+
+        val tick = logbookTracker.onRealPosition(
+            position = position,
+            vehicleType = state.vehicleProfile.type,
+            isActivelyNavigating = isActivelyNavigating,
+            isInTunnel = isInTunnel,
+            tunnelLabel = activeTunnel?.label,
+            weather = state.originWeather,
+            localHourOfDay = Calendar.getInstance().get(Calendar.HOUR_OF_DAY),
+            activeRoundaboutStepId = roundaboutStepId,
+        )
+        applyLogbookResult(tick, forcePersist = tick.newlyUnlockedBadges.isNotEmpty())
+
+        // Detect crossing a Car Train or Ferry along the active corridor
+        if (alongTrackMeters != null) {
+            val crossing = state.allCorridorItems.firstOrNull { item ->
+                (item.type == CorridorItemType.CAR_TRAIN || item.type == CorridorItemType.FERRY) &&
+                    kotlin.math.abs(alongTrackMeters - item.routeDistanceMeters) <= 250.0
+            }
+            if (crossing != null) {
+                val crossTick = logbookTracker.onCarTrainOrFerryCrossing(
+                    crossingId = crossing.id,
+                    label = crossing.label,
+                    location = position.location,
+                    vehicleType = state.vehicleProfile.type,
+                    nowEpochMs = position.timestampEpochMs,
+                )
+                applyLogbookResult(crossTick, forcePersist = crossTick.dirty)
+            }
+        }
+    }
+
+    private fun applyLogbookResult(
+        result: com.veyo.nav.domain.model.LogbookTickResult,
+        forcePersist: Boolean,
+    ) {
+        if (!result.dirty && result.newlyUnlockedBadges.isEmpty()) return
+        val now = clockMs()
+        if (result.newlyUnlockedBadges.isNotEmpty()) {
+            for (ev in result.newlyUnlockedBadges) {
+                onLogEvent("BADGE_UNLOCKED", mapOf("badge" to ev.badgeId.name, "place" to ev.placeLabel))
+                pendingBadgeToastQueue.addLast(ev)
+            }
+        }
+        _uiState.update { cur ->
+            val nextToast = cur.activeBadgeUnlockToast ?: pendingBadgeToastQueue.removeFirstOrNull()
+            cur.copy(
+                driverLogbook = result.logbook,
+                activeBadgeUnlockToast = nextToast,
+            )
+        }
+        if (forcePersist || (now - lastLogbookPersistMs) >= 15_000L) {
+            lastLogbookPersistMs = now
+            persistLogbookAsync(result.logbook)
+        }
+    }
+
+    private fun persistLogbookAsync(logbook: DriverLogbook) {
+        scope.launch(Dispatchers.IO) {
+            driverLogbookRepository.save(logbook)
+        }
     }
 
     fun importSettingsFromJson(rawJson: String?): Boolean {
@@ -4108,6 +4304,12 @@ class NavigationController(
                     preferredProvider = m.preferredProvider,
                     apiKey = newMapTilerKey,
                 )
+                val mergedLogbook = result.importedLogbook?.let { remote ->
+                    logbookTracker.logbook.mergeWith(remote).also { mergedLb ->
+                        logbookTracker.replaceLogbook(mergedLb)
+                        persistLogbookAsync(mergedLb)
+                    }
+                }
                 _uiState.update { cur ->
                     cur.copy(
                         vehicleProfile = m.vehicleProfile,
@@ -4131,6 +4333,7 @@ class NavigationController(
                         preferred3dTiltDegrees = m.preferred3dTiltDegrees,
                         routeOptimization = m.routeOptimization,
                         savedPlaces = m.savedPlaces,
+                        driverLogbook = mergedLogbook ?: cur.driverLogbook,
                     )
                 }
                 persistCurrentState()

@@ -30,6 +30,7 @@ import androidx.compose.material.icons.automirrored.filled.VolumeMute
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AirportShuttle
+import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.outlined.CloudDownload
@@ -37,6 +38,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DirectionsBoat
 import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.EmojiEvents
 import androidx.compose.material.icons.filled.EuroSymbol
 import androidx.compose.material.icons.filled.EvStation
 import androidx.compose.material.icons.filled.Flag
@@ -105,6 +107,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.veyo.nav.diagnostics.PowerDiagnosticsSnapshot
+import com.veyo.nav.domain.model.BadgeCatalog
 import com.veyo.nav.domain.model.CorridorItemType
 import com.veyo.nav.domain.model.CorridorProximityPreset
 import com.veyo.nav.domain.model.FerryPreference
@@ -136,6 +139,9 @@ enum class SettingsScreen {
     MAP_DISPLAY,
     SERVICES_OTHER,
     SERVICES_KEYS,
+    LOGBOOK_STATS,
+    LOGBOOK_BADGES,
+    LOGBOOK_HEATMAP,
 }
 
 private data class SettingsStackEntry(
@@ -413,6 +419,10 @@ fun SettingsFlowPanel(
     onOpenOfflinePacks: () -> Unit = {},
     onExportSettingsJson: () -> String = { "" },
     onImportSettingsJson: (String?) -> Boolean = { false },
+    onExportLogbookJson: () -> String = { "" },
+    onImportLogbookJson: (String?) -> Boolean = { false },
+    onUpdateShareCode: (String) -> Boolean = { false },
+    onConsumePendingBadgeHighlight: () -> Unit = {},
     onApplyDraft: (SettingsDraft) -> Unit,
     onCancelAll: () -> Unit,
 ) {
@@ -503,6 +513,9 @@ fun SettingsFlowPanel(
         SettingsScreen.MAP_DISPLAY -> "Map & Display"
         SettingsScreen.SERVICES_OTHER -> "Services & Diagnostics"
         SettingsScreen.SERVICES_KEYS -> "Live API Keys"
+        SettingsScreen.LOGBOOK_STATS -> "Statistics & Passes"
+        SettingsScreen.LOGBOOK_BADGES -> "Badges & Achievements"
+        SettingsScreen.LOGBOOK_HEATMAP -> "Europe & Region Heatmap"
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -550,6 +563,9 @@ fun SettingsFlowPanel(
                             SettingsScreen.POIS_ROUTE_BAR,
                             SettingsScreen.SAVED_PLACES -> "Settings › POIs & Route Bar"
                             SettingsScreen.SERVICES_KEYS -> "Settings › Services & Diagnostics"
+                            SettingsScreen.LOGBOOK_STATS,
+                            SettingsScreen.LOGBOOK_BADGES,
+                            SettingsScreen.LOGBOOK_HEATMAP -> "Settings › Driver Logbook"
                             else -> "Settings"
                         }
                         Text(
@@ -662,6 +678,20 @@ fun SettingsFlowPanel(
                 SettingsScreen.SERVICES_KEYS -> LiveApiKeysScreen(
                     draft = draft,
                     onUpdate = { draft = it },
+                )
+                SettingsScreen.LOGBOOK_STATS -> LogbookStatisticsScreen(
+                    logbook = state.driverLogbook,
+                    onExportLogbookJson = onExportLogbookJson,
+                    onImportLogbookJson = onImportLogbookJson,
+                    onUpdateShareCode = onUpdateShareCode,
+                )
+                SettingsScreen.LOGBOOK_BADGES -> LogbookBadgesScreen(
+                    logbook = state.driverLogbook,
+                    initialHighlightBadgeId = state.pendingLogbookBadgeHighlight,
+                    onHighlightConsumed = onConsumePendingBadgeHighlight,
+                )
+                SettingsScreen.LOGBOOK_HEATMAP -> LogbookEuropeHeatmapScreen(
+                    logbook = state.driverLogbook,
                 )
             }
         }
@@ -901,6 +931,62 @@ private fun SettingsHubScreen(
                 modified = keysChanged,
                 onClick = { onOpen(SettingsScreen.SERVICES_OTHER) },
             )
+        }
+        item {
+            val allStats = state.driverLogbook.aggregatedStats(null)
+            val totalKm = (allStats.totalDistanceMeters / 1_000.0).toInt()
+            val passesCount = state.driverLogbook.passCrossings.size
+            val unlockedBadges = state.driverLogbook.unlockedBadgeCount(null)
+            val totalEarns = state.driverLogbook.totalBadgeEarns(null)
+            val countriesCount = allStats.countryDistanceMeters.count { it.value > 0.0 }
+
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 6.dp, start = 4.dp, end = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "DRIVER LOGBOOK",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 0.9.sp,
+                        color = ACCENT_SKY,
+                    )
+                    Text(
+                        text = state.driverLogbook.shareCode,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                SettingsMenuCard(
+                    icon = Icons.Default.BarChart,
+                    accentColor = ACCENT_SKY,
+                    title = "Statistics & Passes",
+                    subtitle = "$totalKm km • $passesCount passes • ${allStats.borderCrossingsCount} borders",
+                    modified = false,
+                    onClick = { onOpen(SettingsScreen.LOGBOOK_STATS) },
+                )
+                SettingsMenuCard(
+                    icon = Icons.Default.EmojiEvents,
+                    accentColor = Color(0xFFF59E0B),
+                    title = "Badges & Achievements",
+                    subtitle = "$unlockedBadges / ${BadgeCatalog.all.size} unlocked • $totalEarns total earns",
+                    modified = false,
+                    onClick = { onOpen(SettingsScreen.LOGBOOK_BADGES) },
+                )
+                SettingsMenuCard(
+                    icon = Icons.Default.Public,
+                    accentColor = ACCENT_EMERALD,
+                    title = "Europe & Region Heatmap",
+                    subtitle = "$countriesCount countries • CH / AT / DE sub-regions",
+                    modified = false,
+                    onClick = { onOpen(SettingsScreen.LOGBOOK_HEATMAP) },
+                )
+            }
         }
     }
 }

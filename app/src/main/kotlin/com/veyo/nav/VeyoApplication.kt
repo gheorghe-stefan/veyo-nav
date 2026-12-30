@@ -11,6 +11,7 @@ import com.veyo.nav.data.poi.TomTomSearchPoiRepository
 import com.veyo.nav.data.positioning.SimulatedPositioningEngine
 import com.veyo.nav.data.routing.HybridValhallaRoutingEngine
 import com.veyo.nav.data.routing.ValhallaOnlineRoutingEngine
+import com.veyo.nav.data.session.AtomicFileDriverLogbookRepository
 import com.veyo.nav.data.session.AtomicFileSessionRepository
 import com.veyo.nav.data.traffic.TomTomTrafficProvider
 import com.veyo.nav.diagnostics.DriveTelemetryLogger
@@ -68,6 +69,7 @@ class VeyoApplication : Application() {
         voiceSpeaker = speaker
 
         val sessionFile = File(filesDir, "veyo_session.properties")
+        val logbookFile = File(filesDir, "veyo_driver_logbook.json")
         var offlineTransportRef: ValhallaMobileTransport? = null
         val routingPackManager = RoutingPackDownloadManager(
             context = applicationContext,
@@ -121,6 +123,7 @@ class VeyoApplication : Application() {
             routingEngine = routingEngine,
             styleProvider = DefaultMapStyleProvider(),
             sessionRepository = AtomicFileSessionRepository(sessionFile),
+            driverLogbookRepository = AtomicFileDriverLogbookRepository(logbookFile),
             poiRepository = poiRepo,
             offlinePackManager = MapLibreOfflinePackManager(applicationContext),
             routingPackManager = routingPackManager,

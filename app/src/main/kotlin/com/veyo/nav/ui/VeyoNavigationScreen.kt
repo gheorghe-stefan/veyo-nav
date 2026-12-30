@@ -379,6 +379,17 @@ fun VeyoNavigationScreen(
             }
         }
 
+        // In-drive Badge Unlock celebration overlay (full screen -> minimized side pill -> auto-vanish 5s)
+        if (!isInPipMode && !hasModalPanel && state.activeBadgeUnlockToast != null) {
+            val toastEvent = state.activeBadgeUnlockToast!!
+            BadgeUnlockHudOverlay(
+                event = toastEvent,
+                earnCount = state.driverLogbook.eventsForBadge(toastEvent.badgeId).size,
+                onDismiss = controller::dismissBadgeUnlockToast,
+                onOpenBadge = controller::openBadgeFromUnlockToast,
+            )
+        }
+
         // Full-screen blurred modal overlay for Route, Turns, Traffic, Vehicle, Settings, Search, Packs
         // Blocks all map touches underneath until closed.
         if (hasModalPanel) {
@@ -3145,9 +3156,10 @@ private fun FullScreenPanelModal(
                 if (isSettingsFlow) {
                     SettingsFlowPanel(
                         state = state,
-                        initialScreen = when (state.activePanel) {
-                            NavPanel.VEHICLE -> SettingsScreen.VEHICLE
-                            NavPanel.PLANNING_CRITERIA -> SettingsScreen.PLANNING
+                        initialScreen = when {
+                            state.pendingLogbookBadgeHighlight != null -> SettingsScreen.LOGBOOK_BADGES
+                            state.activePanel == NavPanel.VEHICLE -> SettingsScreen.VEHICLE
+                            state.activePanel == NavPanel.PLANNING_CRITERIA -> SettingsScreen.PLANNING
                             else -> SettingsScreen.HUB
                         },
                         appVersion = appVersion,
@@ -3160,6 +3172,10 @@ private fun FullScreenPanelModal(
                         onOpenOfflinePacks = { controller.togglePanel(NavPanel.PACKS) },
                         onExportSettingsJson = controller::exportSettingsToJson,
                         onImportSettingsJson = controller::importSettingsFromJson,
+                        onExportLogbookJson = controller::exportLogbookToJson,
+                        onImportLogbookJson = controller::importLogbookFromJson,
+                        onUpdateShareCode = controller::updateDriverShareCode,
+                        onConsumePendingBadgeHighlight = controller::consumePendingLogbookBadgeHighlight,
                         onApplyDraft = controller::applySettingsDraft,
                         onCancelAll = onClose,
                     )

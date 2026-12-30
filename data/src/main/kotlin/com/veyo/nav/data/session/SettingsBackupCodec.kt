@@ -6,6 +6,7 @@ import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.veyo.nav.domain.model.CorridorItemType
 import com.veyo.nav.domain.model.CorridorProximityPreset
+import com.veyo.nav.domain.model.DriverLogbook
 import com.veyo.nav.domain.model.FerryPreference
 import com.veyo.nav.domain.model.GeoPoint
 import com.veyo.nav.domain.model.MapProviderId
@@ -25,6 +26,7 @@ sealed class SettingsImportResult {
         val merged: NavigationSessionSnapshot,
         val appliedKeysCount: Int,
         val importedSavedPlacesCount: Int?,
+        val importedLogbook: DriverLogbook? = null,
     ) : SettingsImportResult()
 
     data class Invalid(val reason: String) : SettingsImportResult()
@@ -43,7 +45,7 @@ object SettingsBackupCodec {
 
     private val prettyGson = GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create()
 
-    fun encode(snapshot: NavigationSessionSnapshot): String {
+    fun encode(snapshot: NavigationSessionSnapshot, logbook: DriverLogbook? = null): String {
         val root = JsonObject().apply {
             addProperty("format", FORMAT_ID)
             addProperty("schemaVersion", SCHEMA_VERSION)
@@ -97,6 +99,7 @@ object SettingsBackupCodec {
                 )
             }
             add("savedPlaces", placesArr)
+            logbook?.let { add("driverLogbook", DriverLogbookCodec.toJsonObject(it)) }
         }
         return prettyGson.toJson(root)
     }
@@ -133,6 +136,7 @@ object SettingsBackupCodec {
         var preferred3dTiltDegrees = current.preferred3dTiltDegrees
         var routeOptimization = current.routeOptimization
         var savedPlaces = current.savedPlaces
+        var importedLogbook: DriverLogbook? = null
 
         obj.readEnum<VehicleType>("activeVehicleType")?.let {
             activeVehicleType = it
@@ -233,6 +237,18 @@ object SettingsBackupCodec {
             importedPlacesCount = addedCount
             appliedKeys++
         }
+        obj.readObject("driverLogbook")?.let { lbObj ->
+            DriverLogbookCodec.fromJsonObject(lbObj)?.let {
+                importedLogbook = it
+                appliedKeys++
+            }
+        }
+        if (importedLogbook == null && obj.readString("format") == DriverLogbookCodec.FORMAT_ID) {
+            DriverLogbookCodec.fromJsonObject(obj)?.let {
+                importedLogbook = it
+                appliedKeys++
+            }
+        }
 
         if (appliedKeys == 0) {
             return SettingsImportResult.Invalid("No or invalid settings data found in clipboard")
@@ -273,6 +289,7 @@ object SettingsBackupCodec {
             merged = merged,
             appliedKeysCount = appliedKeys,
             importedSavedPlacesCount = importedPlacesCount,
+            importedLogbook = importedLogbook,
         )
     }
 
