@@ -347,11 +347,16 @@ class ValhallaOnlineRoutingEngine(
                     maxAlternatives = 0,
                     originHeadingDegrees = if (idx == 0) baseRequest.originHeadingDegrees else null,
                 )
+                val seamRadii = buildMap {
+                    if (idx > 0) put(0, HUB_SEAM_RADIUS_METERS)
+                    if (idx < corridor.legs.lastIndex) put(legWaypoints.lastIndex, HUB_SEAM_RADIUS_METERS)
+                }
                 val payload = buildRequestPayload(
                     request = legReq,
                     forceAllowTollsForSelectiveAvoidance = hasMixedCountryPolicy,
                     excludeLocations = baseExclusions,
                     requestAlternates = 0,
+                    locationRadiiMeters = seamRadii,
                 )
                 val json = transport.route(payload)
                 val parsed = parseResponse(json, baseRequest.vehicleProfile.type, baseRequest.optimization).primary
@@ -486,6 +491,7 @@ class ValhallaOnlineRoutingEngine(
         overrideTollWeight: Double? = null,
         overrideHighwayWeight: Double? = null,
         requestAlternates: Int = request.maxAlternatives,
+        locationRadiiMeters: Map<Int, Int> = emptyMap(),
     ): String {
         val root = JsonObject()
         val locations = JsonArray()
@@ -494,6 +500,7 @@ class ValhallaOnlineRoutingEngine(
                 JsonObject().apply {
                     addProperty("lat", wp.location.latitude)
                     addProperty("lon", wp.location.longitude)
+                    locationRadiiMeters[idx]?.takeIf { it > 0 }?.let { addProperty("radius", it) }
                     val heading = request.originHeadingDegrees
                     if (idx == 0 && heading != null && heading.isFinite()) {
                         val headingInt = ((heading.roundToLong().toInt() % 360) + 360) % 360
@@ -1577,5 +1584,6 @@ class ValhallaOnlineRoutingEngine(
         const val DEFAULT_VALHALLA_ENDPOINT = "https://valhalla1.openstreetmap.de/route"
         const val DEFAULT_VALHALLA_TRACE_ENDPOINT = "https://valhalla1.openstreetmap.de/trace_attributes"
         private const val MAX_EXCLUDE_LOCATIONS = 24
+        private const val HUB_SEAM_RADIUS_METERS = 250
     }
 }
