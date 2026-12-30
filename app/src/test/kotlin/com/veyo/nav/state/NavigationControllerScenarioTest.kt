@@ -338,6 +338,14 @@ class NavigationControllerScenarioTest {
             assertTrue(finalState.avoidedRouteSections.none { it.type == CorridorItemType.CAR_TRAIN })
             val vereinaItem = finalState.allCorridorItems.first { it.type == CorridorItemType.CAR_TRAIN }
             assertTrue(vereinaItem.details?.contains("Next dep:") == true)
+
+            // Subsequent live traffic refreshes must not wipe out the enriched Vereina departure time
+            h.traffic.routeIncidents.value = emptyList()
+            runCurrent()
+            val afterTrafficRefresh = h.controller.uiState.value.allCorridorItems.first {
+                it.type == CorridorItemType.CAR_TRAIN
+            }
+            assertTrue(afterTrafficRefresh.details?.contains("Next dep:") == true)
         } finally {
             h.scope.cancel()
         }

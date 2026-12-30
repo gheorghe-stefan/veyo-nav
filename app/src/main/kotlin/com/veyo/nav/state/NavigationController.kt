@@ -464,6 +464,7 @@ class NavigationController(
     private var autoClosureRerouteAttempts: Int = 0
     private val autoAvoidedCrossingKeys = LinkedHashSet<String>()
     private var autoCrossingRerouteAttempts: Int = 0
+    private val crossingDepartureByRouteItem = java.util.concurrent.ConcurrentHashMap<Pair<String, String>, String>()
     private var lastViewportZoom: Double = 13.0
     private var smoothTickerJob: Job? = null
     private var searchJob: Job? = null
@@ -1455,6 +1456,7 @@ class NavigationController(
         autoClosureRerouteAttempts = 0
         autoAvoidedCrossingKeys.clear()
         autoCrossingRerouteAttempts = 0
+        crossingDepartureByRouteItem.clear()
         autoEvaluatedTrafficJamIds.clear()
         trafficDetourEvalJob?.cancel()
         _uiState.update {
@@ -2885,15 +2887,11 @@ class NavigationController(
                     "Next dep: ${next.departureTimeLocal}$waitPart$notePart"
                 }
 
+                crossingDepartureByRouteItem.keys.removeAll { it.first != route.id }
+                crossingDepartureByRouteItem[route.id to item.id] = depText
+
                 _uiState.update { state ->
-                    val updatedAll = state.allCorridorItems.map { cur ->
-                        if (cur.id == item.id) {
-                            val mergedDetails = listOfNotNull(depText, cur.details).joinToString(" • ")
-                            cur.copy(details = mergedDetails)
-                        } else {
-                            cur
-                        }
-                    }
+                    val updatedAll = applyStoredCrossingDepartures(route.id, state.allCorridorItems)
                     val updatedSelected = state.selectedCorridorItem?.let { sel ->
                         if (sel.id == item.id) updatedAll.firstOrNull { it.id == sel.id } else sel
                     }
@@ -3351,20 +3349,43 @@ class NavigationController(
         }
     }
 
+    private fun applyStoredCrossingDepartures(
+        routeId: String,
+        items: List<CorridorTimelineItem>,
+    ): List<CorridorTimelineItem> {
+        if (crossingDepartureByRouteItem.isEmpty()) return items
+        return items.map { item ->
+            val depText = crossingDepartureByRouteItem[routeId to item.id] ?: return@map item
+            val existing = item.details
+            if (existing != null && existing.startsWith(depText)) {
+                item
+            } else {
+                item.copy(details = listOfNotNull(depText, existing).joinToString(" • "))
+            }
+        }
+    }
+
     private fun rebuildCorridorForCurrentState(incidents: List<TrafficIncident>? = null) {
         _uiState.update { state ->
             val activeIncidents = incidents ?: state.activeTrafficIncidents
             val route = state.activeRoute ?: return@update state.copy(activeTrafficIncidents = activeIncidents)
-            val projected = corridorProjector.projectOntoRoute(
-                route = route,
-                landmarks = landmarksForRoute(route),
-                trafficIncidents = activeIncidents,
-                proximityPreset = state.corridorProximity,
-                waypoints = waypointPairs(state.intermediateWaypoints, state.intermediateWaypointLabels),
+            val projected = applyStoredCrossingDepartures(
+                routeId = route.id,
+                items = corridorProjector.projectOntoRoute(
+                    route = route,
+                    landmarks = landmarksForRoute(route),
+                    trafficIncidents = activeIncidents,
+                    proximityPreset = state.corridorProximity,
+                    waypoints = waypointPairs(state.intermediateWaypoints, state.intermediateWaypointLabels),
+                ),
             )
+            val updatedSelected = state.selectedCorridorItem?.let { sel ->
+                projected.firstOrNull { it.id == sel.id } ?: sel
+            }
             state.copy(
                 activeTrafficIncidents = activeIncidents,
                 allCorridorItems = projected,
+                selectedCorridorItem = updatedSelected,
             )
         }
     }
@@ -3669,6 +3690,7 @@ class NavigationController(
         autoClosureRerouteAttempts = 0
         autoAvoidedCrossingKeys.clear()
         autoCrossingRerouteAttempts = 0
+        crossingDepartureByRouteItem.clear()
         autoEvaluatedTrafficJamIds.clear()
         trafficDetourEvalJob?.cancel()
         bannerDismissJob?.cancel()
