@@ -1,4 +1,5 @@
 name: Build Valhalla Offline Routing Tiles
+run-name: Build Valhalla Tiles (${{ inputs.pack || 'scheduled' }})
 
 on:
   workflow_dispatch:
