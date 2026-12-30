@@ -9,6 +9,7 @@ import com.veyo.nav.domain.model.EuropeanGeoFenceCatalog
 import com.veyo.nav.domain.model.EuropeanMountainPassCatalog
 import com.veyo.nav.domain.model.FusedPosition
 import com.veyo.nav.domain.model.GeoPoint
+import com.veyo.nav.domain.model.LogbookMomentKind
 import com.veyo.nav.domain.model.PositionSource
 import com.veyo.nav.domain.model.VehicleType
 import com.veyo.nav.domain.model.WeatherSnapshot
@@ -157,7 +158,9 @@ class DriverLogbookTrackerTest {
             vehicleType = VehicleType.CAMPER,
             nowEpochMs = t1 + 3_600_000L,
         )
-        assertEquals(1, r2.newlyUnlockedBadges.size)
+        // Repeat earn: does NOT replay full-screen badge celebration, emits compact +1 micro-pill instead!
+        assertEquals(0, r2.newlyUnlockedBadges.size)
+        assertTrue(r2.moments.any { it.kind == LogbookMomentKind.FERRY_OR_CAR_TRAIN })
         assertEquals(2, tracker.logbook.eventsForBadge(BadgeId.TRAINSPOTTER).size)
         assertEquals(2, tracker.logbook.aggregatedStats(VehicleType.CAMPER).ferriesAndCarTrainsCount)
     }

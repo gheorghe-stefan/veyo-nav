@@ -62,6 +62,8 @@ import androidx.compose.ui.unit.sp
 import com.veyo.nav.domain.model.BadgeCatalog
 import com.veyo.nav.domain.model.BadgeId
 import com.veyo.nav.domain.model.BadgeUnlockEvent
+import com.veyo.nav.domain.model.LogbookMoment
+import com.veyo.nav.domain.model.LogbookMomentKind
 import com.veyo.nav.domain.model.VehicleType
 import kotlinx.coroutines.delay
 
@@ -736,6 +738,93 @@ fun BadgeUnlockHudOverlay(
                             fontWeight = FontWeight.Black,
                             modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
                         )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Featherweight, non-blocking floating micro-pill for repeat badge earns & live logbook moments
+ * (e.g., `Borders crossed +1 • CH → AT`, `Mountain pass +1`, `Roundabouts: 10`, `Traffic saved +12 min`).
+ * Appears smoothly and auto-vanishes after ~2.8 seconds without ever blocking map touches.
+ */
+@Composable
+fun LogbookMomentPillOverlay(
+    moment: LogbookMoment?,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (moment == null) return
+    var visible by remember(moment.id) { mutableStateOf(false) }
+
+    LaunchedEffect(moment.id) {
+        visible = true
+        delay(2_800L)
+        visible = false
+        delay(220L)
+        onDismiss()
+    }
+
+    val accent = when (moment.kind) {
+        LogbookMomentKind.BORDER_CROSSED,
+        LogbookMomentKind.NEW_REGION,
+        LogbookMomentKind.TRAFFIC_SAVED,
+        LogbookMomentKind.FERRY_OR_CAR_TRAIN -> Color(0xFF10B981)
+        LogbookMomentKind.MOUNTAIN_PASS,
+        LogbookMomentKind.NEW_ELEVATION_RECORD -> Color(0xFFF59E0B)
+        LogbookMomentKind.ROUNDABOUT_MILESTONE,
+        LogbookMomentKind.LONG_TUNNEL -> Color(0xFF38BDF8)
+        LogbookMomentKind.REPEAT_BADGE -> Color(0xFFA78BFA)
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .padding(top = 74.dp, end = 74.dp),
+        contentAlignment = Alignment.TopEnd,
+    ) {
+        AnimatedVisibility(
+            visible = visible,
+            enter = fadeIn(tween(200)) + scaleIn(tween(200), initialScale = 0.88f),
+            exit = fadeOut(tween(200)) + scaleOut(tween(200), targetScale = 0.92f),
+        ) {
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = Color(0xFF0F172A).copy(alpha = 0.90f),
+                border = BorderStroke(1.dp, accent.copy(alpha = 0.6f)),
+                shadowElevation = 6.dp,
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(accent),
+                    )
+                    Column {
+                        Text(
+                            text = moment.title,
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        moment.subtitle?.takeIf { it.isNotBlank() }?.let { sub ->
+                            Text(
+                                text = sub,
+                                color = Color(0xFFCBD5E1),
+                                fontSize = 10.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
             }

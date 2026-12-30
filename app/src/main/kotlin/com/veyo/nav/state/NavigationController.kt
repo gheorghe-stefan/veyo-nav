@@ -30,6 +30,7 @@ import com.veyo.nav.domain.model.FusedPosition
 import com.veyo.nav.domain.model.GeoPoint
 import com.veyo.nav.domain.model.GnssOutlierFilter
 import com.veyo.nav.domain.model.GuidancePriority
+import com.veyo.nav.domain.model.LogbookMoment
 import com.veyo.nav.domain.model.ManeuverArrowOverlay
 import com.veyo.nav.domain.model.ManeuverType
 import com.veyo.nav.domain.model.MapProviderId
@@ -295,6 +296,7 @@ data class NavigationUiState(
     val cachedManeuverArrow: ManeuverArrowOverlay? = null,
     val driverLogbook: DriverLogbook = DriverLogbook.empty(),
     val activeBadgeUnlockToast: BadgeUnlockEvent? = null,
+    val activeLogbookMoment: LogbookMoment? = null,
     val pendingLogbookBadgeHighlight: BadgeId? = null,
 ) {
     val isActivelyNavigating: Boolean
@@ -414,6 +416,7 @@ class NavigationController(
 ) {
     private val logbookTracker = DriverLogbookTracker(driverLogbookRepository.load())
     private val pendingBadgeToastQueue = ArrayDeque<BadgeUnlockEvent>()
+    private val pendingLogbookMomentQueue = ArrayDeque<LogbookMoment>()
     private var lastLogbookPersistMs: Long = 0L
 
     private val _uiState = MutableStateFlow(
@@ -4183,6 +4186,11 @@ class NavigationController(
         _uiState.update { it.copy(activeBadgeUnlockToast = next) }
     }
 
+    fun dismissLogbookMoment() {
+        val next = pendingLogbookMomentQueue.removeFirstOrNull()
+        _uiState.update { it.copy(activeLogbookMoment = next) }
+    }
+
     fun openBadgeFromUnlockToast(badgeId: BadgeId) {
         pendingBadgeToastQueue.clear()
         _uiState.update {
@@ -4261,7 +4269,7 @@ class NavigationController(
         result: com.veyo.nav.domain.model.LogbookTickResult,
         forcePersist: Boolean,
     ) {
-        if (!result.dirty && result.newlyUnlockedBadges.isEmpty()) return
+        if (!result.dirty && result.newlyUnlockedBadges.isEmpty() && result.moments.isEmpty()) return
         val now = clockMs()
         if (result.newlyUnlockedBadges.isNotEmpty()) {
             for (ev in result.newlyUnlockedBadges) {
@@ -4269,11 +4277,21 @@ class NavigationController(
                 pendingBadgeToastQueue.addLast(ev)
             }
         }
+        if (result.moments.isNotEmpty()) {
+            for (m in result.moments) {
+                // Cap queue so rapid sequences never pile up stale pills
+                if (pendingLogbookMomentQueue.size < 4) {
+                    pendingLogbookMomentQueue.addLast(m)
+                }
+            }
+        }
         _uiState.update { cur ->
             val nextToast = cur.activeBadgeUnlockToast ?: pendingBadgeToastQueue.removeFirstOrNull()
+            val nextMoment = cur.activeLogbookMoment ?: pendingLogbookMomentQueue.removeFirstOrNull()
             cur.copy(
                 driverLogbook = result.logbook,
                 activeBadgeUnlockToast = nextToast,
+                activeLogbookMoment = nextMoment,
             )
         }
         if (forcePersist || (now - lastLogbookPersistMs) >= 15_000L) {

@@ -2,9 +2,29 @@ package com.veyo.nav.domain.model
 
 import kotlin.math.abs
 
+enum class LogbookMomentKind {
+    BORDER_CROSSED,
+    NEW_REGION,
+    MOUNTAIN_PASS,
+    FERRY_OR_CAR_TRAIN,
+    LONG_TUNNEL,
+    NEW_ELEVATION_RECORD,
+    TRAFFIC_SAVED,
+    ROUNDABOUT_MILESTONE,
+    REPEAT_BADGE,
+}
+
+data class LogbookMoment(
+    val id: String,
+    val kind: LogbookMomentKind,
+    val title: String,
+    val subtitle: String? = null,
+)
+
 data class LogbookTickResult(
     val logbook: DriverLogbook,
     val newlyUnlockedBadges: List<BadgeUnlockEvent>,
+    val moments: List<LogbookMoment> = emptyList(),
     val dirty: Boolean,
 )
 
@@ -65,7 +85,12 @@ class DriverLogbookTracker(
     private var inTunnelStretch: Boolean = false
     private var currentTunnelMeters: Double = 0.0
     private var currentTunnelLabel: String? = null
+    private var tunnelLongMomentEmitted: Boolean = false
     private var tunnelMoleAwardedForCurrent: Boolean = false
+
+    // Last elevation record announced so continuous mountain climbs only notify on >= 100 m gains
+    private var lastElevationMomentMeters: Int = initialLogbook.aggregatedStats(null).highestElevationMeters
+    private var momentCounter: Long = 0L
 
     // Cooldowns so repeatable badges don't spam on the same landmark
     private val passLastAwardedMs = mutableMapOf<String, Long>()
@@ -114,11 +139,12 @@ class DriverLogbookTracker(
     ): LogbookTickResult {
         val now = position.timestampEpochMs
         val unlocked = mutableListOf<BadgeUnlockEvent>()
+        val moments = mutableListOf<LogbookMoment>()
         var dirty = false
 
         // Reject low-accuracy fixes for distance/max-speed integrity
         if (position.source == PositionSource.LOST || position.accuracyMeters > MAX_ACCEPTABLE_ACCURACY_M) {
-            return LogbookTickResult(logbook, emptyList(), dirty = false)
+            return LogbookTickResult(logbook, emptyList(), emptyList(), dirty = false)
         }
 
         val prev = lastFix
@@ -185,6 +211,13 @@ class DriverLogbookTracker(
                 lastAltitudeMeters = altM
             }
 
+            val globalBefore = logbook.aggregatedStats(null)
+            val hadPriorHistory = globalBefore.totalDistanceMeters > 1_000.0
+            val wasNewCountry = resolved != null && (globalBefore.countryDistanceMeters[resolved.countryCode] ?: 0.0) <= 0.0
+            val wasNewSubRegion = resolved?.subRegionKey?.let { key ->
+                (globalBefore.subRegionDistanceMeters[key] ?: 0.0) <= 0.0
+            } == true
+
             logbook = logbook.updateLocalBucket(vehicleType, now) { b ->
                 val nextGuided = if (isActivelyNavigating) b.guidedDistanceMeters + segmentDistM else b.guidedDistanceMeters
                 val nextFree = if (!isActivelyNavigating) b.freeDriveDistanceMeters + segmentDistM else b.freeDriveDistanceMeters
@@ -222,6 +255,38 @@ class DriverLogbookTracker(
             }
             dirty = true
 
+            if (hadPriorHistory && resolved != null) {
+                if (wasNewCountry) {
+                    moments += createMoment(
+                        kind = LogbookMomentKind.NEW_REGION,
+                        title = "New country: ${resolved.countryName}",
+                        subtitle = "Europe Heatmap +1",
+                        now = now,
+                    )
+                } else if (wasNewSubRegion && resolved.subRegionName != null) {
+                    val regionWord = if (resolved.countryCode == "CH") "canton" else "state"
+                    moments += createMoment(
+                        kind = LogbookMomentKind.NEW_REGION,
+                        title = "New $regionWord: ${resolved.subRegionName}",
+                        subtitle = "${resolved.countryCode} Heatmap +1",
+                        now = now,
+                    )
+                }
+            }
+
+            val altInt = altM?.toInt() ?: 0
+            if (altInt in 500..4_200 && lastElevationMomentMeters > 0 && (altInt - lastElevationMomentMeters) >= 100) {
+                lastElevationMomentMeters = altInt
+                moments += createMoment(
+                    kind = LogbookMomentKind.NEW_ELEVATION_RECORD,
+                    title = "New altitude record: $altInt m",
+                    subtitle = resolved?.subRegionName ?: resolved?.countryName,
+                    now = now,
+                )
+            } else if (lastElevationMomentMeters == 0 && altInt in 1..4_200) {
+                lastElevationMomentMeters = altInt
+            }
+
             // Weather tracking -> All-Weather Captain (>= 30 km in rain/snow/storm)
             if (weather?.isPrecipitation == true) {
                 activeTripBadWeatherMeters += segmentDistM
@@ -229,15 +294,16 @@ class DriverLogbookTracker(
                     activeTripBadWeatherAwarded = true
                     val condLabel = weather.conditionLabel.ifBlank { "Rain" }
                     val place = resolved?.subRegionName ?: resolved?.countryName ?: "European Road"
-                    val ev = emitBadge(
+                    recordBadgeEarn(
                         badgeId = BadgeId.ALL_WEATHER_CAPTAIN,
                         nowEpochMs = now,
                         location = position.location,
                         placeLabel = "$place ($condLabel)",
                         vehicleType = vehicleType,
                         detail = "Drove ${(activeTripBadWeatherMeters / 1_000.0).toInt()} km in $condLabel",
+                        firstTimeOut = unlocked,
+                        repeatMomentsOut = moments,
                     )
-                    if (ev != null) unlocked += ev
                 }
             }
 
@@ -247,15 +313,16 @@ class DriverLogbookTracker(
                 if (!activeTripMidnightAwarded && activeTripMidnightMeters >= MIDNIGHT_THRESHOLD_M) {
                     activeTripMidnightAwarded = true
                     val place = resolved?.subRegionName ?: resolved?.countryName ?: "Night Highway"
-                    val ev = emitBadge(
+                    recordBadgeEarn(
                         badgeId = BadgeId.MIDNIGHT_EXPLORER,
                         nowEpochMs = now,
                         location = position.location,
                         placeLabel = place,
                         vehicleType = vehicleType,
                         detail = "${(activeTripMidnightMeters / 1_000.0).toInt()} km late-night drive",
+                        firstTimeOut = unlocked,
+                        repeatMomentsOut = moments,
                     )
-                    if (ev != null) unlocked += ev
                 }
             }
 
@@ -263,15 +330,16 @@ class DriverLogbookTracker(
             if (vehicleType == VehicleType.CAMPER) {
                 val camperTotalKm = logbook.aggregatedStats(VehicleType.CAMPER).totalDistanceMeters / 1_000.0
                 if (camperTotalKm >= CAMPER_NOMAD_KM) {
-                    val ev = emitBadge(
+                    recordBadgeEarn(
                         badgeId = BadgeId.CAMPERVAN_NOMAD,
                         nowEpochMs = now,
                         location = position.location,
                         placeLabel = resolved?.subRegionName ?: resolved?.countryName ?: "Europe",
                         vehicleType = VehicleType.CAMPER,
                         detail = "${camperTotalKm.toInt()} km Campervan milestone",
+                        firstTimeOut = unlocked,
+                        repeatMomentsOut = moments,
                     )
-                    if (ev != null) unlocked += ev
                 }
             }
         }
@@ -297,18 +365,17 @@ class DriverLogbookTracker(
 
         // Arctic Circle (>= 66.56° N)
         if (position.source == PositionSource.GNSS && position.location.latitude >= ARCTIC_CIRCLE_LAT) {
-            val ev = emitBadge(
+            val earned = recordBadgeEarn(
                 badgeId = BadgeId.ARCTIC_CIRCLE,
                 nowEpochMs = now,
                 location = position.location,
                 placeLabel = resolved?.countryName ?: "Arctic Circle",
                 vehicleType = vehicleType,
                 detail = "Crossed ${String.format(java.util.Locale.US, "%.2f° N", position.location.latitude)}",
+                firstTimeOut = unlocked,
+                repeatMomentsOut = moments,
             )
-            if (ev != null) {
-                unlocked += ev
-                dirty = true
-            }
+            if (earned) dirty = true
         }
 
         // Border Crossing + Microstate + Border Hopper (2-fix hysteresis)
@@ -324,8 +391,7 @@ class DriverLogbookTracker(
                 confirmedCountry = country
                 todayCountries += country
                 if (resolved.isMicrostate) {
-                    maybeAwardMicrostate(resolved, position.location, vehicleType, now)?.let {
-                        unlocked += it
+                    if (maybeAwardMicrostate(resolved, position.location, vehicleType, now, unlocked, moments)) {
                         dirty = true
                     }
                 }
@@ -351,23 +417,29 @@ class DriverLogbookTracker(
                     }
                     dirty = true
                     todayCountries += country
+                    moments += createMoment(
+                        kind = LogbookMomentKind.BORDER_CROSSED,
+                        title = "Borders crossed +1",
+                        subtitle = "$fromCountry → $country",
+                        now = now,
+                    )
 
                     if (resolved.isMicrostate) {
-                        maybeAwardMicrostate(resolved, position.location, vehicleType, now)?.let {
-                            unlocked += it
-                        }
+                        maybeAwardMicrostate(resolved, position.location, vehicleType, now, unlocked, moments)
                     }
                     if (todayCountries.size >= 3 && borderHopperAwardedDayKey != dayKey) {
                         borderHopperAwardedDayKey = dayKey
                         val chain = todayCountries.joinToString(" → ")
-                        emitBadge(
+                        recordBadgeEarn(
                             badgeId = BadgeId.BORDER_HOPPER,
                             nowEpochMs = now,
                             location = position.location,
                             placeLabel = chain,
                             vehicleType = vehicleType,
                             detail = "Visited ${todayCountries.size} countries in one day ($chain)",
-                        )?.let { unlocked += it }
+                            firstTimeOut = unlocked,
+                            repeatMomentsOut = moments,
+                        )
                     }
                 }
             } else {
@@ -418,14 +490,25 @@ class DriverLogbookTracker(
                 }
                 dirty = true
 
-                emitBadge(
+                val hadPassBadgeBefore = logbook.badgeEvents.any { it.badgeId == BadgeId.ALPINE_PASS_CONQUEROR }
+                recordBadgeEarn(
                     badgeId = BadgeId.ALPINE_PASS_CONQUEROR,
                     nowEpochMs = now,
                     location = nearbyPass.location,
                     placeLabel = "${nearbyPass.name}, ${nearbyPass.countryCode}",
                     vehicleType = vehicleType,
                     detail = "Crossed ${nearbyPass.name} · ${nearbyPass.altitudeMeters} m",
-                )?.let { unlocked += it }
+                    firstTimeOut = unlocked,
+                    repeatMomentsOut = null, // Emit pass-specific micro-pill below on repeats
+                )
+                if (hadPassBadgeBefore) {
+                    moments += createMoment(
+                        kind = LogbookMomentKind.MOUNTAIN_PASS,
+                        title = "Mountain pass +1",
+                        subtitle = "${nearbyPass.name} · ${nearbyPass.altitudeMeters} m",
+                        now = now,
+                    )
+                }
             }
         }
 
@@ -435,11 +518,19 @@ class DriverLogbookTracker(
                 b.copy(roundaboutsCount = b.roundaboutsCount + 1)
             }
             dirty = true
+            val totalRoundabouts = logbook.aggregatedStats(null).roundaboutsCount
+            if (totalRoundabouts == 1 || totalRoundabouts % 10 == 0) {
+                moments += createMoment(
+                    kind = LogbookMomentKind.ROUNDABOUT_MILESTONE,
+                    title = if (totalRoundabouts == 1) "Roundabouts +1" else "Roundabouts: $totalRoundabouts",
+                    subtitle = "Driver Logbook",
+                    now = now,
+                )
+            }
         }
 
         // 360° Roundabout loop detector ("Merry-Go-Round")
-        evaluateRoundaboutLoop(position, resolved, vehicleType, now)?.let {
-            unlocked += it
+        if (evaluateRoundaboutLoop(position, resolved, vehicleType, now, unlocked, moments)) {
             dirty = true
         }
 
@@ -449,6 +540,7 @@ class DriverLogbookTracker(
                 inTunnelStretch = true
                 currentTunnelMeters = 0.0
                 currentTunnelLabel = tunnelLabel
+                tunnelLongMomentEmitted = false
                 tunnelMoleAwardedForCurrent = false
                 logbook = logbook.updateLocalBucket(vehicleType, now) { b ->
                     b.copy(tunnelsCount = b.tunnelsCount + 1)
@@ -464,27 +556,39 @@ class DriverLogbookTracker(
                     )
                 }
                 dirty = true
+                if (!tunnelLongMomentEmitted && currentTunnelMeters >= LONG_TUNNEL_MOMENT_M) {
+                    tunnelLongMomentEmitted = true
+                    moments += createMoment(
+                        kind = LogbookMomentKind.LONG_TUNNEL,
+                        title = "Long tunnel +1",
+                        subtitle = currentTunnelLabel ?: tunnelLabel ?: "1+ km underground",
+                        now = now,
+                    )
+                }
                 if (!tunnelMoleAwardedForCurrent && currentTunnelMeters >= ALPINE_MOLE_TUNNEL_M) {
                     tunnelMoleAwardedForCurrent = true
                     val label = currentTunnelLabel ?: tunnelLabel ?: "Alpine Tunnel"
-                    emitBadge(
+                    recordBadgeEarn(
                         badgeId = BadgeId.ALPINE_MOLE,
                         nowEpochMs = now,
                         location = position.location,
                         placeLabel = label,
                         vehicleType = vehicleType,
                         detail = String.format(java.util.Locale.US, "%.1f km underground in %s", currentTunnelMeters / 1_000.0, label),
-                    )?.let { unlocked += it }
+                        firstTimeOut = unlocked,
+                        repeatMomentsOut = moments,
+                    )
                 }
             }
         } else if (inTunnelStretch) {
             inTunnelStretch = false
             currentTunnelMeters = 0.0
             currentTunnelLabel = null
+            tunnelLongMomentEmitted = false
             tunnelMoleAwardedForCurrent = false
         }
 
-        return LogbookTickResult(logbook = logbook, newlyUnlockedBadges = unlocked, dirty = dirty)
+        return LogbookTickResult(logbook = logbook, newlyUnlockedBadges = unlocked, moments = moments, dirty = dirty)
     }
 
     /**
@@ -499,21 +603,35 @@ class DriverLogbookTracker(
     ): LogbookTickResult {
         val lastAward = crossingLastAwardedMs[crossingId] ?: 0L
         if (lastAward != 0L && (nowEpochMs - lastAward) < CROSSING_COOLDOWN_MS) {
-            return LogbookTickResult(logbook, emptyList(), dirty = false)
+            return LogbookTickResult(logbook, emptyList(), emptyList(), dirty = false)
         }
         crossingLastAwardedMs[crossingId] = nowEpochMs
         logbook = logbook.updateLocalBucket(vehicleType, nowEpochMs) { b ->
             b.copy(ferriesAndCarTrainsCount = b.ferriesAndCarTrainsCount + 1)
         }
-        val ev = emitBadge(
+        val unlocked = mutableListOf<BadgeUnlockEvent>()
+        val moments = mutableListOf<LogbookMoment>()
+        val hadBefore = logbook.badgeEvents.any { it.badgeId == BadgeId.TRAINSPOTTER }
+        recordBadgeEarn(
             badgeId = BadgeId.TRAINSPOTTER,
             nowEpochMs = nowEpochMs,
             location = location,
             placeLabel = label,
             vehicleType = vehicleType,
             detail = "Crossed via $label",
+            firstTimeOut = unlocked,
+            repeatMomentsOut = null,
         )
-        return LogbookTickResult(logbook, listOfNotNull(ev), dirty = true)
+        if (hadBefore) {
+            val totalEarns = logbook.eventsForBadge(BadgeId.TRAINSPOTTER).size
+            moments += createMoment(
+                kind = LogbookMomentKind.FERRY_OR_CAR_TRAIN,
+                title = "Ferry / Car-train +1",
+                subtitle = "$label (Trainspotter ×$totalEarns)",
+                now = nowEpochMs,
+            )
+        }
+        return LogbookTickResult(logbook, unlocked, moments, dirty = true)
     }
 
     /**
@@ -525,26 +643,37 @@ class DriverLogbookTracker(
         vehicleType: VehicleType,
         nowEpochMs: Long,
     ): LogbookTickResult {
-        if (timeSavedSeconds <= 0L) return LogbookTickResult(logbook, emptyList(), dirty = false)
+        if (timeSavedSeconds <= 0L) return LogbookTickResult(logbook, emptyList(), emptyList(), dirty = false)
         logbook = logbook.updateLocalBucket(vehicleType, nowEpochMs) { b ->
             b.copy(
                 trafficTimeSavedSeconds = b.trafficTimeSavedSeconds + timeSavedSeconds,
                 detoursAcceptedCount = b.detoursAcceptedCount + 1,
             )
         }
+        val savedMin = (timeSavedSeconds / 60L).coerceAtLeast(1L)
         val totalSavedSec = logbook.aggregatedStats(null).trafficTimeSavedSeconds
         val unlocked = mutableListOf<BadgeUnlockEvent>()
+        val moments = mutableListOf(
+            createMoment(
+                kind = LogbookMomentKind.TRAFFIC_SAVED,
+                title = "Traffic saved +$savedMin min",
+                subtitle = "Total: ${totalSavedSec / 60L} min saved",
+                now = nowEpochMs,
+            ),
+        )
         if (totalSavedSec >= TRAFFIC_DODGER_SECONDS) {
-            emitBadge(
+            recordBadgeEarn(
                 badgeId = BadgeId.TRAFFIC_DODGER,
                 nowEpochMs = nowEpochMs,
                 location = location,
                 placeLabel = "Traffic Detour",
                 vehicleType = vehicleType,
                 detail = "Saved ${totalSavedSec / 60L} cumulative minutes",
-            )?.let { unlocked += it }
+                firstTimeOut = unlocked,
+                repeatMomentsOut = moments,
+            )
         }
-        return LogbookTickResult(logbook, unlocked, dirty = true)
+        return LogbookTickResult(logbook, unlocked, moments, dirty = true)
     }
 
     /**
@@ -564,6 +693,7 @@ class DriverLogbookTracker(
         nowEpochMs: Long,
     ): LogbookTickResult {
         val unlocked = mutableListOf<BadgeUnlockEvent>()
+        val moments = mutableListOf<LogbookMoment>()
         var dirty = false
         val cleanName = destinationName?.trim()?.takeIf { it.isNotBlank() && it != "your destination" }
         if (cleanName != null) {
@@ -575,20 +705,22 @@ class DriverLogbookTracker(
         }
         if (activeTripReroutes >= ROAD_REBEL_REROUTES) {
             val count = activeTripReroutes
-            emitBadge(
-                badgeId = BadgeId.ROAD_REBEL,
-                nowEpochMs = nowEpochMs,
-                location = location,
-                placeLabel = cleanName ?: "Destination",
-                vehicleType = vehicleType,
-                detail = "Arrived after $count off-route reroutes",
-            )?.let {
-                unlocked += it
+            if (recordBadgeEarn(
+                    badgeId = BadgeId.ROAD_REBEL,
+                    nowEpochMs = nowEpochMs,
+                    location = location,
+                    placeLabel = cleanName ?: "Destination",
+                    vehicleType = vehicleType,
+                    detail = "Arrived after $count off-route reroutes",
+                    firstTimeOut = unlocked,
+                    repeatMomentsOut = moments,
+                )
+            ) {
                 dirty = true
             }
         }
         resetTripState()
-        return LogbookTickResult(logbook, unlocked, dirty = dirty)
+        return LogbookTickResult(logbook, unlocked, moments, dirty = dirty)
     }
 
     private fun evaluateRoundaboutLoop(
@@ -596,11 +728,13 @@ class DriverLogbookTracker(
         resolved: ResolvedJurisdiction?,
         vehicleType: VehicleType,
         now: Long,
-    ): BadgeUnlockEvent? {
+        firstTimeOut: MutableList<BadgeUnlockEvent>,
+        momentsOut: MutableList<LogbookMoment>,
+    ): Boolean {
         val speedKmh = position.speedMps * 3.6
         if (speedKmh < 7.0 || speedKmh > 58.0) {
             resetLoopAccumulator()
-            return null
+            return false
         }
         val anchor = loopAnchor
         if (anchor == null ||
@@ -611,7 +745,7 @@ class DriverLogbookTracker(
             loopStartEpochMs = now
             loopLastBearing = position.bearingDegrees
             loopCumulativeYawDeg = 0.0
-            return null
+            return false
         }
         val prevB = loopLastBearing
         loopLastBearing = position.bearingDegrees
@@ -633,16 +767,18 @@ class DriverLogbookTracker(
             lastRoundaboutBadgeMs = now
             resetLoopAccumulator()
             val place = resolved?.subRegionName ?: resolved?.countryName ?: "Roundabout"
-            return emitBadge(
+            return recordBadgeEarn(
                 badgeId = BadgeId.MERRY_GO_ROUND,
                 nowEpochMs = now,
                 location = position.location,
                 placeLabel = place,
                 vehicleType = vehicleType,
                 detail = "Completed a full 360° loop inside a roundabout",
+                firstTimeOut = firstTimeOut,
+                repeatMomentsOut = momentsOut,
             )
         }
-        return null
+        return false
     }
 
     private fun maybeAwardMicrostate(
@@ -650,31 +786,44 @@ class DriverLogbookTracker(
         location: GeoPoint,
         vehicleType: VehicleType,
         now: Long,
-    ): BadgeUnlockEvent? {
+        firstTimeOut: MutableList<BadgeUnlockEvent>,
+        momentsOut: MutableList<LogbookMoment>,
+    ): Boolean {
         val last = microstateLastAwardedMs[resolved.countryCode] ?: 0L
-        if (last != 0L && (now - last) < MICROSTATE_COOLDOWN_MS) return null
+        if (last != 0L && (now - last) < MICROSTATE_COOLDOWN_MS) return false
         microstateLastAwardedMs[resolved.countryCode] = now
-        return emitBadge(
+        return recordBadgeEarn(
             badgeId = BadgeId.MICROSTATE_COLLECTOR,
             nowEpochMs = now,
             location = location,
             placeLabel = "${resolved.countryName} (${resolved.countryCode})",
             vehicleType = vehicleType,
             detail = "Entered microstate ${resolved.countryName}",
+            firstTimeOut = firstTimeOut,
+            repeatMomentsOut = momentsOut,
         )
     }
 
-    private fun emitBadge(
+    /**
+     * Records a badge earn into [logbook].
+     * - **1st time unlocked:** emits into [firstTimeOut] (triggers full celebration animation).
+     * - **Subsequent repeats (`×2`, `×3`, …):** silently increments the count and optionally
+     *   emits a compact non-blocking [LogbookMoment] pill into [repeatMomentsOut].
+     */
+    private fun recordBadgeEarn(
         badgeId: BadgeId,
         nowEpochMs: Long,
         location: GeoPoint?,
         placeLabel: String,
         vehicleType: VehicleType,
         detail: String,
-    ): BadgeUnlockEvent? {
+        firstTimeOut: MutableList<BadgeUnlockEvent>,
+        repeatMomentsOut: MutableList<LogbookMoment>?,
+    ): Boolean {
         val def = BadgeCatalog.definition(badgeId)
-        if (!def.repeatable && logbook.badgeEvents.any { it.badgeId == badgeId }) {
-            return null
+        val existingCount = logbook.badgeEvents.count { it.badgeId == badgeId }
+        if (!def.repeatable && existingCount > 0) {
+            return false
         }
         val event = BadgeUnlockEvent(
             id = "${badgeId.name.lowercase()}-${logbook.shareCode}-$nowEpochMs-${logbook.badgeEvents.size}",
@@ -690,7 +839,32 @@ class DriverLogbookTracker(
             badgeEvents = listOf(event) + logbook.badgeEvents,
             updatedAtEpochMs = maxOf(logbook.updatedAtEpochMs, nowEpochMs),
         )
-        return event
+        if (existingCount == 0) {
+            firstTimeOut += event
+        } else if (repeatMomentsOut != null) {
+            repeatMomentsOut += createMoment(
+                kind = LogbookMomentKind.REPEAT_BADGE,
+                title = "${def.title} ×${existingCount + 1}",
+                subtitle = placeLabel,
+                now = nowEpochMs,
+            )
+        }
+        return true
+    }
+
+    private fun createMoment(
+        kind: LogbookMomentKind,
+        title: String,
+        subtitle: String?,
+        now: Long,
+    ): LogbookMoment {
+        momentCounter++
+        return LogbookMoment(
+            id = "${kind.name.lowercase()}-$now-$momentCounter",
+            kind = kind,
+            title = title,
+            subtitle = subtitle,
+        )
     }
 
     private fun resetTripState() {
@@ -721,6 +895,7 @@ class DriverLogbookTracker(
         private const val MILLIS_PER_DAY = 86_400_000L
 
         const val ALPINE_MOLE_TUNNEL_M = 10_000.0
+        const val LONG_TUNNEL_MOMENT_M = 1_000.0
         const val ALL_WEATHER_THRESHOLD_M = 30_000.0
         const val MIDNIGHT_THRESHOLD_M = 50_000.0
         const val CAMPER_NOMAD_KM = 5_000.0

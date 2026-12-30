@@ -379,7 +379,7 @@ fun VeyoNavigationScreen(
             }
         }
 
-        // In-drive Badge Unlock celebration overlay (full screen -> minimized side pill -> auto-vanish 5s)
+        // In-drive Badge Unlock celebration overlay (1st-time unlocks only: full screen -> minimized side pill -> auto-vanish 5s)
         if (!isInPipMode && !hasModalPanel && state.activeBadgeUnlockToast != null) {
             val toastEvent = state.activeBadgeUnlockToast!!
             BadgeUnlockHudOverlay(
@@ -387,6 +387,12 @@ fun VeyoNavigationScreen(
                 earnCount = state.driverLogbook.eventsForBadge(toastEvent.badgeId).size,
                 onDismiss = controller::dismissBadgeUnlockToast,
                 onOpenBadge = controller::openBadgeFromUnlockToast,
+            )
+        } else if (!isInPipMode && !hasModalPanel && state.activeLogbookMoment != null) {
+            // Subtle disappearing +1 micro-pill for repeat badge earns & live logbook moments
+            LogbookMomentPillOverlay(
+                moment = state.activeLogbookMoment,
+                onDismiss = controller::dismissLogbookMoment,
             )
         }
 
