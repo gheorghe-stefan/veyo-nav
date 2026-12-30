@@ -44,6 +44,7 @@ import com.veyo.nav.domain.model.CameraMode
 import com.veyo.nav.domain.model.CameraTargetState
 import com.veyo.nav.domain.model.CorridorItemType
 import com.veyo.nav.domain.model.CorridorTimelineItem
+import com.veyo.nav.domain.model.DetourProposal
 import com.veyo.nav.domain.model.GeoPoint
 import com.veyo.nav.domain.model.HorizonLodController
 import com.veyo.nav.domain.model.HorizonRenderConfig
@@ -204,6 +205,7 @@ fun MapLibreCanvas(
     pendingMapTapSavedPlace: SavedPlace? = null,
     activeRoute: Route?,
     alternativeRoutes: List<Route>,
+    detourProposal: DetourProposal? = null,
     trafficIncidents: List<TrafficIncident>,
     panPois: List<Poi>,
     savedPlaces: List<SavedPlace>,
@@ -388,7 +390,8 @@ fun MapLibreCanvas(
                 style = style,
                 activeRoute = activeRoute,
                 alternativeRoutes = alternativeRoutes,
-                showAlternativeRoutes = !isActivelyNavigating,
+                showAlternativeRoutes = !isActivelyNavigating || detourProposal != null,
+                detourProposal = detourProposal,
                 hasSelectedCorridorItem = selectedCorridorItem != null,
                 lodTier = initialLod,
             )
@@ -451,6 +454,7 @@ fun MapLibreCanvas(
         styleLoadedVersion,
         activeRoute,
         alternativeRoutes,
+        detourProposal,
         isActivelyNavigating,
         selectedCorridorItem != null,
         routeLodTier,
@@ -461,7 +465,8 @@ fun MapLibreCanvas(
             style = style,
             activeRoute = activeRoute,
             alternativeRoutes = alternativeRoutes,
-            showAlternativeRoutes = !isActivelyNavigating,
+            showAlternativeRoutes = !isActivelyNavigating || detourProposal != null,
+            detourProposal = detourProposal,
             hasSelectedCorridorItem = selectedCorridorItem != null,
             lodTier = routeLodTier,
         )
@@ -956,8 +961,14 @@ fun MapLibreCanvas(
                     val viewH = map.height.toInt().coerceAtLeast(300)
                     val leftPadPx = with(density) { (if (isLandscape) 48.dp else 40.dp).roundToPx() }
                         .coerceAtMost((viewW * 0.22f).toInt())
-                    val topPadPx = (with(density) { (if (isLandscape) 56.dp else 76.dp).roundToPx() } + statusBarTopPx)
-                        .coerceAtMost((viewH * 0.28f).toInt())
+                    val topExtraDp = when {
+                        detourProposal != null && !isLandscape -> 195.dp
+                        detourProposal != null && isLandscape -> 120.dp
+                        isLandscape -> 56.dp
+                        else -> 76.dp
+                    }
+                    val topPadPx = (with(density) { topExtraDp.roundToPx() } + statusBarTopPx)
+                        .coerceAtMost((viewH * 0.42f).toInt())
                     val rightPadPx = with(density) { (if (isLandscape) 92.dp else 76.dp).roundToPx() }
                         .coerceAtMost((viewW * 0.28f).toInt())
                     val bottomPadPx = with(density) { (if (isLandscape) 112.dp else 225.dp).roundToPx() }
@@ -2508,15 +2519,20 @@ private fun updateRouteOverlays(
     activeRoute: Route?,
     alternativeRoutes: List<Route>,
     showAlternativeRoutes: Boolean,
+    detourProposal: DetourProposal? = null,
     hasSelectedCorridorItem: Boolean,
     lodTier: RouteLodTier,
 ) {
-    // 1. Alternative routes in distinct secondary colors (visible during route planning/preview)
+    // 1. Alternative routes (during preview) OR proposed Detour route (vivid emerald green during navigation!)
     val altSource = style.getSourceAs<GeoJsonSource>(ALT_ROUTE_SOURCE_ID)
-    val altPalette = listOf(
-        "#14B8A6" to "#0F766E", // Alt 1: Teal
-        "#A855F7" to "#6B21A8", // Alt 2: Violet
-    )
+    val altPalette = if (detourProposal != null) {
+        listOf("#22C55E" to "#065F46") // Detour: vivid Emerald Green
+    } else {
+        listOf(
+            "#14B8A6" to "#0F766E", // Alt 1: Teal
+            "#A855F7" to "#6B21A8", // Alt 2: Violet
+        )
+    }
     val altFeatures = if (showAlternativeRoutes) {
         alternativeRoutes
             .filter { it.geometry.size >= 2 }
@@ -2534,28 +2550,46 @@ private fun updateRouteOverlays(
     }
     altSource?.setGeoJson(FeatureCollection.fromFeatures(altFeatures))
 
-    // 1b. Route midpoint time + km badges (shown during planning when alternatives exist & no single stretch is selected)
+    // 1b. Route midpoint time + km badges (shown during planning OR live detour review!)
     val routeLabelsSource = style.getSourceAs<GeoJsonSource>(ROUTE_LABELS_SOURCE_ID)
     if (showAlternativeRoutes && activeRoute != null && alternativeRoutes.isNotEmpty() && !hasSelectedCorridorItem) {
         val labelFeatures = mutableListOf<Feature>()
-        val mainMid = RouteGeometry.sampleAlongRoute(activeRoute, activeRoute.totalDistanceMeters * 0.5).location
-        labelFeatures += Feature.fromGeometry(Point.fromLngLat(mainMid.longitude, mainMid.latitude)).apply {
-            addStringProperty("label", "Selected • ${formatMapRouteLabel(activeRoute)}")
-            addStringProperty("haloColor", "#0369A1")
-        }
-        alternativeRoutes.forEachIndexed { idx, alt ->
-            if (alt.geometry.size >= 2) {
-                val fallbackFrac = if (idx == 0) 0.42 else 0.58
-                val compareAgainst = if (idx == 0) {
-                    listOf(activeRoute)
-                } else {
-                    listOf(activeRoute) + alternativeRoutes.take(idx)
-                }
-                val mid = findMostDivergentPoint(alt, compareAgainst, fallbackFrac)
-                val halo = altPalette.getOrElse(idx) { "#14B8A6" to "#0F766E" }.second
+        if (detourProposal != null) {
+            val savedMin = (detourProposal.timeSavedSeconds / 60L).coerceAtLeast(1L)
+            val delayMin = (detourProposal.incident.delaySeconds / 60L).coerceAtLeast(1L)
+            val jamPt = detourProposal.incident.location
+            labelFeatures += Feature.fromGeometry(Point.fromLngLat(jamPt.longitude, jamPt.latitude)).apply {
+                addStringProperty("label", "Current • +$delayMin min")
+                addStringProperty("haloColor", "#B91C1C")
+            }
+            val detour = detourProposal.detourRoute
+            if (detour.geometry.size >= 2) {
+                val mid = findMostDivergentPoint(detour, listOf(activeRoute), 0.45)
                 labelFeatures += Feature.fromGeometry(Point.fromLngLat(mid.longitude, mid.latitude)).apply {
-                    addStringProperty("label", "Alt ${idx + 1} • ${formatMapRouteLabel(alt)}")
-                    addStringProperty("haloColor", halo)
+                    addStringProperty("label", "Detour • -$savedMin min")
+                    addStringProperty("haloColor", "#059669")
+                }
+            }
+        } else {
+            val mainMid = RouteGeometry.sampleAlongRoute(activeRoute, activeRoute.totalDistanceMeters * 0.5).location
+            labelFeatures += Feature.fromGeometry(Point.fromLngLat(mainMid.longitude, mainMid.latitude)).apply {
+                addStringProperty("label", "Selected • ${formatMapRouteLabel(activeRoute)}")
+                addStringProperty("haloColor", "#0369A1")
+            }
+            alternativeRoutes.forEachIndexed { idx, alt ->
+                if (alt.geometry.size >= 2) {
+                    val fallbackFrac = if (idx == 0) 0.42 else 0.58
+                    val compareAgainst = if (idx == 0) {
+                        listOf(activeRoute)
+                    } else {
+                        listOf(activeRoute) + alternativeRoutes.take(idx)
+                    }
+                    val mid = findMostDivergentPoint(alt, compareAgainst, fallbackFrac)
+                    val halo = altPalette.getOrElse(idx) { "#14B8A6" to "#0F766E" }.second
+                    labelFeatures += Feature.fromGeometry(Point.fromLngLat(mid.longitude, mid.latitude)).apply {
+                        addStringProperty("label", "Alt ${idx + 1} • ${formatMapRouteLabel(alt)}")
+                        addStringProperty("haloColor", halo)
+                    }
                 }
             }
         }

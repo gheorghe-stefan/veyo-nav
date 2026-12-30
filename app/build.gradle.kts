@@ -37,8 +37,8 @@ android {
         applicationId = "com.veyo.nav"
         minSdk = 26
         targetSdk = 35
-        versionCode = 220
-        versionName = "2.2.0"
+        versionCode = 221
+        versionName = "2.2.1"
         buildConfigField("String", "DEFAULT_TOMTOM_API_KEY", "\"$defaultTomTomKey\"")
         buildConfigField("String", "DEFAULT_MAPTILER_API_KEY", "\"$defaultMapTilerKey\"")
         ndk {

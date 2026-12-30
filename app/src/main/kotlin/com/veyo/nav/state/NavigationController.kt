@@ -1721,14 +1721,18 @@ class NavigationController(
         rebuildCorridorForCurrentState(incidents = updatedIncidents)
 
         scope.launch {
+            val waypoints = buildList {
+                add(Waypoint(state.vehiclePosition, "Current"))
+                state.intermediateWaypoints.forEachIndexed { i, pt ->
+                    add(Waypoint(pt, state.intermediateWaypointLabels.getOrNull(i) ?: "Stop ${i + 1}"))
+                }
+                add(Waypoint(dest, state.destinationLabel ?: "Destination"))
+            }
             val detourResult = runCatching {
                 routingEngine.calculateRoutes(
                     RouteRequest(
                         vehicleProfile = state.vehicleProfile,
-                        waypoints = listOf(
-                            Waypoint(state.vehiclePosition, "Current"),
-                            Waypoint(dest, state.destinationLabel ?: "Destination"),
-                        ),
+                        waypoints = waypoints,
                         jurisdictionPolicy = EuropeanJurisdictions.policyFor(
                             defaultHandling = state.tollHandling,
                             countryOverrides = state.countryTollOverrides,
@@ -1736,6 +1740,7 @@ class NavigationController(
                         excludedLocations = listOf(jamPoint),
                         maxAlternatives = 1,
                         optimization = state.routeOptimization,
+                        originHeadingDegrees = state.vehicleBearingDegrees,
                     ),
                 )
             }.getOrNull() ?: return@launch
@@ -1789,27 +1794,59 @@ class NavigationController(
 
     private fun startDetourCountdown(proposal: DetourProposal) {
         detourCountdownJob?.cancel()
-        // Frame BOTH the original affected route section and the proposed detour centered on screen
+        // Frame BOTH the affected forward section of the active route and the proposed detour
+        // starting from the car's CURRENT position through the divergent bypass until rejoin!
         val currentState = _uiState.value
+        val activeRoute = currentState.activeRoute
+        val detourRoute = proposal.detourRoute
         val focusPoints = buildList {
-            fun addSampled(pts: List<GeoPoint>) {
-                if (pts.isEmpty()) return
-                val step = (pts.size / 40).coerceAtLeast(1)
-                var i = 0
-                while (i < pts.size) {
-                    add(pts[i])
-                    i += step
-                }
-                if (last() != pts.last()) add(pts.last())
-            }
-            currentState.activeRoute?.geometry?.let { addSampled(it) }
-            addSampled(proposal.detourRoute.geometry)
+            add(currentState.vehiclePosition)
             add(proposal.incident.location)
+
+            val detourGeom = detourRoute.geometry
+            if (detourGeom.size >= 2 && activeRoute != null && activeRoute.geometry.size >= 2) {
+                // Find the furthest point along the detour where it actually diverges (> 60 m) from activeRoute
+                var maxDivDistM = (proposal.incident.routeDistanceMeters ?: 0.0) - currentState.demoProgressMeters +
+                    proposal.incident.lengthMeters + 1_500.0
+                var accum = 0.0
+                val step = (detourGeom.size / 60).coerceAtLeast(1)
+                for (i in detourGeom.indices step step) {
+                    if (i > 0) {
+                        accum += RouteGeometry.distanceMeters(detourGeom[i - step], detourGeom[i])
+                    }
+                    val cross = RouteGeometry.projectOntoRoute(activeRoute, detourGeom[i]).crossTrackMeters
+                    if (cross > 60.0) {
+                        maxDivDistM = maxOf(maxDivDistM, accum + 1_500.0)
+                    }
+                }
+                val frameSpanM = maxDivDistM.coerceIn(3_000.0, detourRoute.totalDistanceMeters)
+                val detourSlice = RouteGeometry.slicePolyline(detourRoute, 0.0, frameSpanM)
+                val origSlice = RouteGeometry.slicePolyline(
+                    activeRoute,
+                    currentState.demoProgressMeters,
+                    frameSpanM,
+                )
+                fun addSampled(pts: List<GeoPoint>) {
+                    if (pts.isEmpty()) return
+                    val s = (pts.size / 30).coerceAtLeast(1)
+                    var k = 0
+                    while (k < pts.size) {
+                        add(pts[k])
+                        k += s
+                    }
+                    if (last() != pts.last()) add(pts.last())
+                }
+                addSampled(detourSlice)
+                addSampled(origSlice)
+            } else {
+                addAll(detourGeom.take(40))
+            }
         }
         _uiState.update {
             it.copy(
                 detourProposal = proposal,
                 isCameraFollowing = false,
+                cameraFocusPoint = proposal.incident.location,
                 cameraFocusBounds = focusPoints,
                 cameraFocusRequestId = it.cameraFocusRequestId + 1L,
             )
@@ -1871,6 +1908,7 @@ class NavigationController(
 
         _uiState.update {
             it.copy(
+                origin = state.vehiclePosition,
                 activeRoute = detour,
                 alternativeRoutes = emptyList(),
                 plannedRouteSlots = listOf(detour),

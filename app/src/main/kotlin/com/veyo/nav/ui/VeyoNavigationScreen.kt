@@ -225,6 +225,7 @@ fun VeyoNavigationScreen(
                 pendingMapTapSavedPlace = state.pendingMapTapSavedPlace,
                 activeRoute = state.activeRoute,
                 alternativeRoutes = state.detourProposal?.detourRoute?.let { listOf(it) } ?: state.alternativeRoutes,
+                detourProposal = state.detourProposal,
                 trafficIncidents = state.allDisplayTrafficIncidents,
                 panPois = state.mapPanPois,
                 savedPlaces = state.savedPlaces,
