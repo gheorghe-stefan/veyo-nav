@@ -2,7 +2,7 @@
 
 Paved-road European navigation app for modern Android devices (**Car & Campervan**), with Android Auto projection.
 
-Current version: **`2.2.1`** (`versionCode = 221`).
+Current version: **`2.2.2`** (`versionCode = 222`).
 
 See [ARCHITECTURE_AND_MILESTONES.md](ARCHITECTURE_AND_MILESTONES.md) for the full architecture and milestone roadmap, and [docs/MILESTONE_POSITIONING.md](docs/MILESTONE_POSITIONING.md) for the positioning & map-matching milestone details.
 

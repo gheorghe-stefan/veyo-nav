@@ -83,9 +83,10 @@ object EuropeanGeoFenceCatalog {
                 47.235 to 9.565,
                 47.175 to 9.575,
                 47.055 to 9.630,
-                47.055 to 9.480,
-                47.140 to 9.495,
-                47.210 to 9.495,
+                47.055 to 9.485,
+                47.100 to 9.500,
+                47.145 to 9.502,
+                47.210 to 9.502,
             ),
         ),
         GeoPolygonRegion(

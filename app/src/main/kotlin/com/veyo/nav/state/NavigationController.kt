@@ -1697,12 +1697,33 @@ class NavigationController(
      * on MapLibre + TomTom Route Bar, computes a real Valhalla `exclude_locations` detour,
      * and starts a Google-Maps-style 5-second auto-accept countdown!
      */
+    private fun currentVehiclePose(): Pair<GeoPoint, Double> {
+        val state = _uiState.value
+        return if (state.isActivelyNavigating) {
+            val frame = _motionFrame.value
+            frame.position to frame.bearingDegrees
+        } else {
+            state.vehiclePosition to state.vehicleBearingDegrees
+        }
+    }
+
+    private fun currentRouteProgressMeters(): Double {
+        val state = _uiState.value
+        return when {
+            state.isDemoDriving -> simulator.playbackState.value?.distanceMeters ?: _motionFrame.value.alongTrackMeters
+            state.isLiveDrivingActive -> _motionFrame.value.alongTrackMeters.coerceAtLeast(state.demoProgressMeters)
+            else -> state.demoProgressMeters
+        }
+    }
+
     fun simulateTrafficAhead() {
         val state = _uiState.value
         val route = state.activeRoute ?: return
         val dest = state.destination ?: return
+        val (livePos, liveBearing) = currentVehiclePose()
+        val liveProgress = currentRouteProgressMeters()
         val totalLen = RouteGeometry.polylineLengthMeters(route.geometry)
-        val jamStart = (state.demoProgressMeters + 1_200.0).coerceAtMost((totalLen - 300.0).coerceAtLeast(100.0))
+        val jamStart = (liveProgress + 1_200.0).coerceAtMost((totalLen - 300.0).coerceAtLeast(100.0))
         val jamLen = 1_400.0.coerceAtMost((totalLen - jamStart).coerceAtLeast(200.0))
         val jamPoint = RouteGeometry.sampleAlongRoute(route, jamStart + jamLen * 0.4).location
 
@@ -1722,7 +1743,7 @@ class NavigationController(
 
         scope.launch {
             val waypoints = buildList {
-                add(Waypoint(state.vehiclePosition, "Current"))
+                add(Waypoint(livePos, "Current"))
                 state.intermediateWaypoints.forEachIndexed { i, pt ->
                     add(Waypoint(pt, state.intermediateWaypointLabels.getOrNull(i) ?: "Stop ${i + 1}"))
                 }
@@ -1740,7 +1761,7 @@ class NavigationController(
                         excludedLocations = listOf(jamPoint),
                         maxAlternatives = 1,
                         optimization = state.routeOptimization,
-                        originHeadingDegrees = state.vehicleBearingDegrees,
+                        originHeadingDegrees = liveBearing,
                     ),
                 )
             }.getOrNull() ?: return@launch
@@ -1762,8 +1783,10 @@ class NavigationController(
         val state = _uiState.value
         val route = state.activeRoute ?: return
         val dest = state.destination ?: return
+        val (livePos, _) = currentVehiclePose()
+        val liveProgress = currentRouteProgressMeters()
         val totalLen = RouteGeometry.polylineLengthMeters(route.geometry)
-        val blockDist = (state.demoProgressMeters + 500.0).coerceAtMost((totalLen - 100.0).coerceAtLeast(50.0))
+        val blockDist = (liveProgress + 500.0).coerceAtMost((totalLen - 100.0).coerceAtLeast(50.0))
         val blockPoint = RouteGeometry.sampleAlongRoute(route, blockDist).location
         val wasPlaying = state.isDemoDriving
 
@@ -1778,7 +1801,8 @@ class NavigationController(
         )
         _uiState.update {
             it.copy(
-                origin = state.vehiclePosition,
+                origin = livePos,
+                vehiclePosition = livePos,
                 activeTrafficIncidents = listOf(closure),
                 statusBanner = "Blocking road 500 m ahead — detouring...",
             )
@@ -1795,18 +1819,19 @@ class NavigationController(
     private fun startDetourCountdown(proposal: DetourProposal) {
         detourCountdownJob?.cancel()
         // Frame BOTH the affected forward section of the active route and the proposed detour
-        // starting from the car's CURRENT position through the divergent bypass until rejoin!
+        // starting from the car's ACTUAL live position through the divergent bypass until rejoin!
         val currentState = _uiState.value
+        val (livePos, _) = currentVehiclePose()
+        val liveProgress = currentRouteProgressMeters()
         val activeRoute = currentState.activeRoute
         val detourRoute = proposal.detourRoute
         val focusPoints = buildList {
-            add(currentState.vehiclePosition)
+            add(livePos)
             add(proposal.incident.location)
 
             val detourGeom = detourRoute.geometry
             if (detourGeom.size >= 2 && activeRoute != null && activeRoute.geometry.size >= 2) {
-                // Find the furthest point along the detour where it actually diverges (> 60 m) from activeRoute
-                var maxDivDistM = (proposal.incident.routeDistanceMeters ?: 0.0) - currentState.demoProgressMeters +
+                var maxDivDistM = (proposal.incident.routeDistanceMeters ?: 0.0) - liveProgress +
                     proposal.incident.lengthMeters + 1_500.0
                 var accum = 0.0
                 val step = (detourGeom.size / 60).coerceAtLeast(1)
@@ -1823,7 +1848,7 @@ class NavigationController(
                 val detourSlice = RouteGeometry.slicePolyline(detourRoute, 0.0, frameSpanM)
                 val origSlice = RouteGeometry.slicePolyline(
                     activeRoute,
-                    currentState.demoProgressMeters,
+                    liveProgress,
                     frameSpanM,
                 )
                 fun addSampled(pts: List<GeoPoint>) {
@@ -1906,9 +1931,11 @@ class NavigationController(
             applyLogbookResult(detourLog, forcePersist = true)
         }
 
+        val (livePos, _) = currentVehiclePose()
         _uiState.update {
             it.copy(
-                origin = state.vehiclePosition,
+                origin = livePos,
+                vehiclePosition = livePos,
                 activeRoute = detour,
                 alternativeRoutes = emptyList(),
                 plannedRouteSlots = listOf(detour),
@@ -2643,15 +2670,20 @@ class NavigationController(
             val existingExcludes = state.avoidedRouteSections
                 .filter { it.type != CorridorItemType.CAR_TRAIN }
                 .flatMap { it.excludePoints }
-            val startPt = if (state.isActivelyNavigating) state.vehiclePosition else state.origin
+            val (livePos, liveBearing) = currentVehiclePose()
+            val startPt = if (state.isActivelyNavigating) livePos else state.origin
+            val detourWaypoints = buildList {
+                add(Waypoint(startPt, "Current"))
+                state.intermediateWaypoints.forEachIndexed { i, pt ->
+                    add(Waypoint(pt, state.intermediateWaypointLabels.getOrNull(i) ?: "Stop ${i + 1}"))
+                }
+                add(Waypoint(dest, state.destinationLabel ?: "Destination"))
+            }
             val detourResult = runCatching {
                 routingEngine.calculateRoutes(
                     RouteRequest(
                         vehicleProfile = state.vehicleProfile,
-                        waypoints = listOf(
-                            Waypoint(startPt, "Current"),
-                            Waypoint(dest, state.destinationLabel ?: "Destination"),
-                        ),
+                        waypoints = detourWaypoints,
                         jurisdictionPolicy = EuropeanJurisdictions.policyFor(
                             defaultHandling = state.tollHandling,
                             countryOverrides = state.countryTollOverrides,
@@ -2663,11 +2695,7 @@ class NavigationController(
                         excludedLocations = (existingExcludes + jamExcludes).distinct(),
                         maxAlternatives = 0,
                         optimization = state.routeOptimization,
-                        originHeadingDegrees = if (state.isActivelyNavigating && state.currentSpeedKmh >= 10) {
-                            state.vehicleBearingDegrees
-                        } else {
-                            null
-                        },
+                        originHeadingDegrees = if (state.isActivelyNavigating) liveBearing else null,
                     ),
                 )
             }.getOrNull() ?: return@launch

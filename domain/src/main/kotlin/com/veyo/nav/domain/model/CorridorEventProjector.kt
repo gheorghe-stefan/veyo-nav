@@ -152,9 +152,13 @@ class CorridorEventProjector(
             )
         }
 
-        // 5. Instant offline European border crossings via geofencing (fills long/stitched/offline routes immediately)
-        val offlineBorders = detectOfflineBorderCrossings(route, existingItems = projected)
-        projected.addAll(offlineBorders)
+        // 5. Fallback offline European border crossings ONLY for untraced ultra-long continental routes
+        // (> 1,000 km where legs 1..N skip Valhalla /trace_attributes). Shorter routes already have
+        // meter-accurate OSM borders from Valhalla, preventing phantom riverside borders (e.g. A13 vs LI).
+        if (route.totalDistanceMeters > 1_000_000.0) {
+            val offlineBorders = detectOfflineBorderCrossings(route, existingItems = projected)
+            projected.addAll(offlineBorders)
+        }
 
         return projected.sortedWith(
             compareBy<CorridorTimelineItem> { it.routeDistanceMeters }.thenBy { it.id },
@@ -167,11 +171,7 @@ class CorridorEventProjector(
     ): List<CorridorTimelineItem> {
         if (route.geometry.size < 2 || route.totalDistanceMeters < 2_000.0) return emptyList()
         val existingBorders = existingItems.filter { it.type == CorridorItemType.BORDER }
-        val stepMeters = when {
-            route.totalDistanceMeters > 1_500_000.0 -> 4_000.0
-            route.totalDistanceMeters > 300_000.0 -> 2_500.0
-            else -> 1_500.0
-        }
+        val stepMeters = 4_000.0
 
         val detected = mutableListOf<CorridorTimelineItem>()
         var confirmedCountry: String? = null
@@ -191,7 +191,11 @@ class CorridorEventProjector(
             nextSampleDist = accumDist + stepMeters
 
             val pt = geom[i]
-            val code = EuropeanGeoFenceCatalog.resolve(pt)?.countryCode ?: continue
+            val resolved = EuropeanGeoFenceCatalog.resolve(pt) ?: continue
+            // Skip microstates in coarse continental fallback so border highways (e.g. CH A13 next to LI)
+            // never generate false border crossings.
+            if (resolved.isMicrostate) continue
+            val code = resolved.countryCode
             if (confirmedCountry == null) {
                 confirmedCountry = code
                 continue
@@ -209,7 +213,7 @@ class CorridorEventProjector(
                 pendingPt = pt
                 pendingStreak = 1
             }
-            if (pendingStreak >= 2 || i == geom.lastIndex) {
+            if (pendingStreak >= 3 || i == geom.lastIndex) {
                 val from = confirmedCountry!!
                 val to = code
                 val borderDist = pendingDist

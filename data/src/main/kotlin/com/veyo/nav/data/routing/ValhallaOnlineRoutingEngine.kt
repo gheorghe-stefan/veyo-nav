@@ -497,7 +497,17 @@ class ValhallaOnlineRoutingEngine(
                 JsonObject().apply {
                     addProperty("lat", wp.location.latitude)
                     addProperty("lon", wp.location.longitude)
-                    locationRadiiMeters[idx]?.takeIf { it > 0 }?.let { addProperty("radius", it) }
+                    val explicitRadius = locationRadiiMeters[idx]
+                    val isIntermediateStop = idx in 1 until request.waypoints.lastIndex
+                    if (explicitRadius != null && explicitRadius > 0) {
+                        addProperty("radius", explicitRadius)
+                    } else if (isIntermediateStop) {
+                        // Allow Valhalla to evaluate all legal lanes/sliproads within 65 m of an
+                        // intermediate stopover (e.g. motorway rest areas like Heidiland) jointly
+                        // across incoming & outgoing legs instead of pinning onto a wrong-way ramp.
+                        addProperty("radius", INTERMEDIATE_STOP_RADIUS_METERS)
+                        addProperty("rank_candidates", false)
+                    }
                     val heading = request.originHeadingDegrees
                     if (idx == 0 && heading != null && heading.isFinite()) {
                         val headingInt = ((heading.roundToLong().toInt() % 360) + 360) % 360
@@ -1589,5 +1599,6 @@ class ValhallaOnlineRoutingEngine(
         const val DEFAULT_VALHALLA_TRACE_ENDPOINT = "https://valhalla1.openstreetmap.de/trace_attributes"
         private const val MAX_EXCLUDE_LOCATIONS = 24
         private const val HUB_SEAM_RADIUS_METERS = 250
+        private const val INTERMEDIATE_STOP_RADIUS_METERS = 65
     }
 }
