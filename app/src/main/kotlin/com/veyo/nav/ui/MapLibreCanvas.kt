@@ -984,11 +984,15 @@ fun MapLibreCanvas(
                         .build()
                     val viewW = map.width.toInt().coerceAtLeast(300)
                     val viewH = map.height.toInt().coerceAtLeast(300)
-                    val leftPadPx = with(density) { (if (isLandscape) 48.dp else 40.dp).roundToPx() }
-                        .coerceAtMost((viewW * 0.22f).toInt())
+                    val leftPadPx = if (detourProposal != null && isLandscape) {
+                        (viewW * 0.44f).toInt()
+                    } else {
+                        with(density) { (if (isLandscape) 48.dp else 40.dp).roundToPx() }
+                            .coerceAtMost((viewW * 0.22f).toInt())
+                    }
                     val topExtraDp = when {
                         detourProposal != null && !isLandscape -> 195.dp
-                        detourProposal != null && isLandscape -> 120.dp
+                        detourProposal != null && isLandscape -> 68.dp
                         isLandscape -> 56.dp
                         else -> 76.dp
                     }
@@ -2670,7 +2674,16 @@ private fun updateRouteOverlays(
             }
             val detour = detourProposal.detourRoute
             if (detour.geometry.size >= 2) {
-                val mid = findMostDivergentPoint(detour, listOf(activeRoute), 0.45)
+                val incidentAheadM = ((detourProposal.incident.routeDistanceMeters ?: (drivenProgressMeters + 5_000.0)) - drivenProgressMeters)
+                    .coerceAtLeast(500.0)
+                val bypass = RouteGeometry.analyzeDetourBypass(
+                    activeRoute = activeRoute,
+                    detourRoute = detour,
+                    activeProgressMeters = drivenProgressMeters,
+                    incidentAheadMeters = incidentAheadM,
+                    incidentLengthMeters = detourProposal.incident.lengthMeters,
+                )
+                val mid = bypass.peakDivergencePoint
                 labelFeatures += Feature.fromGeometry(Point.fromLngLat(mid.longitude, mid.latitude)).apply {
                     addStringProperty("label", "Detour • -$savedMin min")
                     addStringProperty("haloColor", "#059669")

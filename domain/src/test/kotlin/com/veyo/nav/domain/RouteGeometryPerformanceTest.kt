@@ -103,4 +103,53 @@ class RouteGeometryPerformanceTest {
         assertTrue(remOverview.size >= 2)
         assertEquals(drivenOverview.last(), remOverview.first())
     }
+
+    @Test
+    fun analyzeDetourBypassStopsAtFirstLocalRejoinInsteadOfDownstreamDivergence() {
+        // 500 km route heading straight north from lat 47.0 -> 51.5
+        val activeGeom = (0..500).map { i -> GeoPoint(47.0 + i * 0.009, 9.50) }
+        val activeRoute = Route(
+            id = "active-long",
+            geometry = activeGeom,
+            totalDistanceMeters = RouteGeometry.polylineLengthMeters(activeGeom),
+            estimatedDurationSeconds = 18_000L,
+            steps = emptyList(),
+        )
+        // Detour bypasses a jam at ~10 km (lat 47.05..47.20 -> east to lon 9.56), rejoins at ~22 km,
+        // then ALSO has a minor unrelated divergence 300 km later (lat 49.7..50.2 -> lon 9.58)!
+        val detourGeom = (0..500).map { i ->
+            val lat = 47.0 + i * 0.009
+            val lon = when {
+                i in 6..20 -> 9.56 // Local bypass around jam (~6..20 km)
+                i in 300..350 -> 9.58 // Unrelated 300 km downstream divergence (e.g. Bavaria)
+                else -> 9.50
+            }
+            GeoPoint(lat, lon)
+        }
+        val detourRoute = Route(
+            id = "detour-long",
+            geometry = detourGeom,
+            totalDistanceMeters = RouteGeometry.polylineLengthMeters(detourGeom),
+            estimatedDurationSeconds = 17_400L,
+            steps = emptyList(),
+        )
+
+        val bypass = RouteGeometry.analyzeDetourBypass(
+            activeRoute = activeRoute,
+            detourRoute = detourRoute,
+            activeProgressMeters = 0.0,
+            incidentAheadMeters = 10_000.0,
+            incidentLengthMeters = 2_000.0,
+        )
+
+        // Must stop right after the local ~22 km rejoin, NOT zoom out to the 300 km downstream divergence!
+        assertTrue(
+            bypass.detourRejoinDistanceMeters < 30_000.0,
+            "Expected tight local rejoin < 30 km, got ${bypass.detourRejoinDistanceMeters} m",
+        )
+        assertTrue(
+            bypass.peakDivergencePoint.latitude < 47.30,
+            "Expected peak badge point on local bypass (< 47.30), got lat=${bypass.peakDivergencePoint.latitude}",
+        )
+    }
 }

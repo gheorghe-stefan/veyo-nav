@@ -38,6 +38,17 @@ data class ManeuverArrowOverlay(
 )
 
 /**
+ * Local bypass window where a proposed detour route diverges around an incident and first rejoins
+ * the active route — used both for tight camera framing and accurate "Detour" badge placement.
+ */
+data class DetourBypassWindow(
+    val detourRejoinDistanceMeters: Double,
+    val originalRejoinDistanceMeters: Double,
+    val peakDivergencePoint: GeoPoint,
+    val peakCrossTrackMeters: Double,
+)
+
+/**
  * Zoom-adaptive rendering Level-of-Detail tier for route polylines.
  * Turn-by-turn snapping and maneuver arrows always use full-precision `route.geometry`.
  */
@@ -658,6 +669,74 @@ object RouteGeometry {
         }
         return (if (driven.size >= 2) driven else emptyList()) to
             (if (remaining.size >= 2) remaining else emptyList())
+    }
+
+    /**
+     * Finds the **first** local bypass loop where [detourRoute] diverges around an incident at
+     * [incidentAheadMeters] and rejoins [activeRoute] — stopping immediately at the first rejoin
+     * so long routes (e.g. 800+ km) never zoom out to the whole continent due to minor downstream
+     * differences far past the incident.
+     */
+    fun analyzeDetourBypass(
+        activeRoute: Route,
+        detourRoute: Route,
+        activeProgressMeters: Double,
+        incidentAheadMeters: Double,
+        incidentLengthMeters: Double,
+    ): DetourBypassWindow {
+        val detourTotal = polylineLengthMeters(detourRoute.geometry).coerceAtLeast(1.0)
+        val activeTotal = polylineLengthMeters(activeRoute.geometry).coerceAtLeast(1.0)
+        val clampedAhead = incidentAheadMeters.coerceAtLeast(500.0)
+        val clampedLen = incidentLengthMeters.coerceAtLeast(200.0)
+        val minRejoinSearchDist = (clampedAhead + clampedLen * 0.5).coerceAtMost(detourTotal)
+        val maxSearchDist = minOf(detourTotal, maxOf(minRejoinSearchDist + 100_000.0, 120_000.0))
+
+        var hasDiverged = false
+        var rejoinStreak = 0
+        var detourRejoinDist: Double? = null
+        var origRejoinDist: Double? = null
+        var peakCross = -1.0
+        var peakDist = (clampedAhead * 0.8).coerceIn(0.0, detourTotal)
+        var peakPoint = sampleAlongRoute(detourRoute, peakDist).location
+
+        var d = 0.0
+        while (d <= maxSearchDist) {
+            val pt = sampleAlongRoute(detourRoute, d).location
+            val proj = projectOntoRoute(activeRoute, pt)
+            val cross = proj.crossTrackMeters
+            if (cross > 75.0) {
+                hasDiverged = true
+                rejoinStreak = 0
+                if (cross > peakCross) {
+                    peakCross = cross
+                    peakDist = d
+                    peakPoint = pt
+                }
+            } else if (hasDiverged && d >= minRejoinSearchDist && cross <= 55.0) {
+                rejoinStreak++
+                if (rejoinStreak >= 2) {
+                    detourRejoinDist = d
+                    origRejoinDist = proj.alongTrackMeters
+                        .coerceIn(activeProgressMeters + minRejoinSearchDist * 0.5, activeTotal)
+                    break
+                }
+            }
+            val step = if (d < 30_000.0) 250.0 else 600.0
+            if (d == maxSearchDist) break
+            d = (d + step).coerceAtMost(maxSearchDist)
+        }
+
+        val resolvedDetourRejoin = detourRejoinDist
+            ?: minOf(detourTotal, maxOf(minRejoinSearchDist + 3_000.0, peakDist + 4_000.0))
+        val resolvedOrigRejoin = origRejoinDist
+            ?: (activeProgressMeters + resolvedDetourRejoin).coerceAtMost(activeTotal)
+
+        return DetourBypassWindow(
+            detourRejoinDistanceMeters = resolvedDetourRejoin.coerceIn(1_500.0, detourTotal),
+            originalRejoinDistanceMeters = resolvedOrigRejoin.coerceIn(activeProgressMeters + 1_500.0, activeTotal),
+            peakDivergencePoint = peakPoint,
+            peakCrossTrackMeters = peakCross.coerceAtLeast(0.0),
+        )
     }
 
     /**

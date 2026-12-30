@@ -1933,26 +1933,21 @@ class NavigationController(
 
             val detourGeom = detourRoute.geometry
             if (detourGeom.size >= 2 && activeRoute != null && activeRoute.geometry.size >= 2) {
-                var maxDivDistM = (proposal.incident.routeDistanceMeters ?: 0.0) - liveProgress +
-                    proposal.incident.lengthMeters + 1_500.0
-                var accum = 0.0
-                val step = (detourGeom.size / 60).coerceAtLeast(1)
-                for (i in detourGeom.indices step step) {
-                    if (i > 0) {
-                        accum += RouteGeometry.distanceMeters(detourGeom[i - step], detourGeom[i])
-                    }
-                    val cross = RouteGeometry.projectOntoRoute(activeRoute, detourGeom[i]).crossTrackMeters
-                    if (cross > 60.0) {
-                        maxDivDistM = maxOf(maxDivDistM, accum + 1_500.0)
-                    }
-                }
-                val frameSpanM = maxDivDistM.coerceIn(3_000.0, detourRoute.totalDistanceMeters)
-                val detourSlice = RouteGeometry.slicePolyline(detourRoute, 0.0, frameSpanM)
-                val origSlice = RouteGeometry.slicePolyline(
-                    activeRoute,
-                    liveProgress,
-                    frameSpanM,
+                val incidentAheadM = ((proposal.incident.routeDistanceMeters ?: (liveProgress + 5_000.0)) - liveProgress)
+                    .coerceAtLeast(500.0)
+                val bypass = RouteGeometry.analyzeDetourBypass(
+                    activeRoute = activeRoute,
+                    detourRoute = detourRoute,
+                    activeProgressMeters = liveProgress,
+                    incidentAheadMeters = incidentAheadM,
+                    incidentLengthMeters = proposal.incident.lengthMeters,
                 )
+                val detourSpanM = (bypass.detourRejoinDistanceMeters + 1_200.0)
+                    .coerceIn(2_500.0, detourRoute.totalDistanceMeters)
+                val origSpanM = ((bypass.originalRejoinDistanceMeters - liveProgress) + 1_200.0)
+                    .coerceIn(2_500.0, (activeRoute.totalDistanceMeters - liveProgress).coerceAtLeast(2_500.0))
+                val detourSlice = RouteGeometry.slicePolyline(detourRoute, 0.0, detourSpanM)
+                val origSlice = RouteGeometry.slicePolyline(activeRoute, liveProgress, origSpanM)
                 fun addSampled(pts: List<GeoPoint>) {
                     if (pts.isEmpty()) return
                     val s = (pts.size / 30).coerceAtLeast(1)
