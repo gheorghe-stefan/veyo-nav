@@ -74,7 +74,7 @@ class DefaultGuidanceArbiter(
             speedKmh = position.speedMps * 3.6,
         )
 
-        val text = formatInstruction(step, distanceToManeuver, stage, mergedHint, landmarkCue)
+        val text = formatInstruction(step, nextStep, distanceToManeuver, stage, mergedHint, landmarkCue)
         val displayText = formatDisplayText(step, stage, landmarkCue)
         val nextManeuverForShield = if (mergedHint != null) nextStep?.maneuver else null
         val priority = when (stage) {
@@ -181,30 +181,38 @@ class DefaultGuidanceArbiter(
 
     private fun formatInstruction(
         step: RouteStep,
+        nextStep: RouteStep?,
         distanceMeters: Double,
         stage: PromptStage,
         mergedSuffix: String?,
         landmarkCue: LandmarkCue?,
     ): String {
+        if (stage == PromptStage.ARRIVE) return "You have arrived at your destination"
+        // Final execution prompt (right before the turn): keep it ultra-short & instant
+        // (e.g. "Turn left" or "Turn left, then turn right") so the driver never passes the turn mid-sentence!
+        if (stage == PromptStage.ACTION_80M) {
+            val action = shortActionPhrase(step).replaceFirstChar { it.uppercaseChar() }
+            return if (mergedSuffix != null && nextStep != null) {
+                "$action, then ${shortActionPhrase(nextStep)}"
+            } else {
+                action
+            }
+        }
+
         val rawCore = step.instructionHint?.takeIf { it.isNotBlank() } ?: shortPhrase(step)
         val core = rawCore.replace(Regex("[.,;\\s]+$"), "").trim()
-        val enrichedCore = if (landmarkCue != null && stage != PromptStage.ARRIVE) {
+        val enrichedCore = if (landmarkCue != null) {
             "$core, ${landmarkCue.voicePhrase}"
         } else {
             core
         }
         val base = when (stage) {
-            PromptStage.ARRIVE -> "You have arrived at your destination"
-            PromptStage.ACTION_80M -> "In ${formatSpokenDistance(distanceMeters, stepMeters = 10.0)}, $enrichedCore"
             PromptStage.PREPARE_300M -> "In ${formatSpokenDistance(distanceMeters, stepMeters = 50.0)}, $enrichedCore"
             PromptStage.FAR_1000M -> "In ${formatSpokenDistance(distanceMeters, stepMeters = 100.0)}, $enrichedCore"
             PromptStage.HUD_ONLY -> enrichedCore
+            else -> enrichedCore
         }
-        return if (mergedSuffix != null && stage != PromptStage.ARRIVE) {
-            "$base, $mergedSuffix"
-        } else {
-            base
-        }
+        return if (mergedSuffix != null) "$base, $mergedSuffix" else base
     }
 
     private fun formatSpokenDistance(distanceMeters: Double, stepMeters: Double): String {
@@ -237,6 +245,27 @@ class DefaultGuidanceArbiter(
         } else {
             capitalized
         }
+    }
+
+    /** Ultra-short verb-only action for final execution prompts (no road name / distance bloat). */
+    private fun shortActionPhrase(step: RouteStep): String = when (step.maneuver) {
+        ManeuverType.DEPART -> "depart"
+        ManeuverType.STRAIGHT -> "continue straight"
+        ManeuverType.SLIGHT_LEFT -> "bear left"
+        ManeuverType.LEFT -> "turn left"
+        ManeuverType.SHARP_LEFT -> "sharp left"
+        ManeuverType.SLIGHT_RIGHT -> "bear right"
+        ManeuverType.RIGHT -> "turn right"
+        ManeuverType.SHARP_RIGHT -> "sharp right"
+        ManeuverType.UTURN -> "make a U-turn"
+        ManeuverType.ROUNDABOUT_ENTER -> "enter the roundabout"
+        ManeuverType.ROUNDABOUT_EXIT -> "exit the roundabout"
+        ManeuverType.MERGE -> "merge"
+        ManeuverType.KEEP_LEFT -> "keep left"
+        ManeuverType.KEEP_RIGHT -> "keep right"
+        ManeuverType.FERRY_BOARD -> "board the ferry"
+        ManeuverType.FERRY_EXIT -> "exit the ferry"
+        ManeuverType.ARRIVE -> "arrive at destination"
     }
 
     private fun shortPhrase(step: RouteStep): String {

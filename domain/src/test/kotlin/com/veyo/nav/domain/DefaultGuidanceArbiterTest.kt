@@ -195,5 +195,15 @@ class DefaultGuidanceArbiterTest {
         assertFalse(instr.text.contains(".,"), "No stray period before comma: ${instr.text}")
         assertFalse(instr.displayText.contains("then", ignoreCase = true), "Main banner should stay concise: ${instr.displayText}")
         assertTrue(instr.nextManeuver == ManeuverType.LEFT, "Secondary shield should carry LEFT maneuver")
+
+        // Right at the turn (ACTION stage, 50m away on 50 km/h road): ultra-short action without distance or street name
+        val closeApproach = RouteGeometry.offsetPointMeters(start, northMeters = 150.0, eastMeters = 0.0)
+        val actionInstr = arbiter.evaluate(
+            route = route,
+            position = FusedPosition(closeApproach, 10.0, 0.0, 5.0, 1.0, PositionSource.GNSS, 10_000L),
+            nowEpochMs = 10_000L,
+        )
+        assertNotNull(actionInstr)
+        assertTrue(actionInstr!!.text == "Turn right, then turn left", "Expected concise action prompt, got: ${actionInstr.text}")
     }
 }

@@ -2156,8 +2156,8 @@ private fun ensureOverlayLayers(style: Style, isNightTheme: Boolean) {
         style.addLayer(
             LineLayer(MANEUVER_ARROW_CASING_LAYER_ID, MANEUVER_ARROW_LINE_SOURCE_ID).withProperties(
                 PropertyFactory.lineColor(Color.parseColor("#0F172A")),
-                PropertyFactory.lineWidth(10.5f),
-                PropertyFactory.lineOpacity(0.85f),
+                PropertyFactory.lineWidth(17.5f),
+                PropertyFactory.lineOpacity(0.92f),
                 PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
                 PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
             ),
@@ -2167,7 +2167,7 @@ private fun ensureOverlayLayers(style: Style, isNightTheme: Boolean) {
         style.addLayer(
             LineLayer(MANEUVER_ARROW_LINE_LAYER_ID, MANEUVER_ARROW_LINE_SOURCE_ID).withProperties(
                 PropertyFactory.lineColor(Color.WHITE),
-                PropertyFactory.lineWidth(6.2f),
+                PropertyFactory.lineWidth(11.5f),
                 PropertyFactory.lineOpacity(0.98f),
                 PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
                 PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
@@ -2181,7 +2181,7 @@ private fun ensureOverlayLayers(style: Style, isNightTheme: Boolean) {
         style.addLayer(
             SymbolLayer(MANEUVER_ARROW_HEAD_LAYER_ID, MANEUVER_ARROW_HEAD_SOURCE_ID).withProperties(
                 PropertyFactory.iconImage(IMG_TURN_ARROW_HEAD),
-                PropertyFactory.iconSize(0.72f),
+                PropertyFactory.iconSize(1.28f),
                 PropertyFactory.iconRotate(Expression.get("bearing")),
                 PropertyFactory.iconRotationAlignment(Property.ICON_ROTATION_ALIGNMENT_MAP),
                 PropertyFactory.iconPitchAlignment(Property.ICON_PITCH_ALIGNMENT_MAP),
