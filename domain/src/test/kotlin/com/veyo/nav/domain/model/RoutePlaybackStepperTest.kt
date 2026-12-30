@@ -69,4 +69,36 @@ class RoutePlaybackStepperTest {
         assertEquals(route.geometry.last().latitude, finished.location.latitude, 1e-6)
         assertEquals(route.geometry.last().longitude, finished.location.longitude, 1e-6)
     }
+
+    @Test
+    fun `tracks per-edge speedLimitSegments inside a single motorway step (sliproad 70 to Autobahn 120)`() {
+        val start = GeoPoint(47.0400, 9.4620)
+        val end = GeoPoint(47.0600, 9.4620)
+        val total = RouteGeometry.distanceMeters(start, end) // ~2.22 km
+        val route = Route(
+            id = "sarganserland-merge",
+            geometry = listOf(start, end),
+            totalDistanceMeters = total,
+            estimatedDurationSeconds = 90L,
+            // Single maneuver step whose midpoint was sampled at 70 km/h on the sliproad
+            steps = listOf(
+                RouteStep(0.0, total, ManeuverType.KEEP_RIGHT, "A13", speedLimitKmh = 70),
+                RouteStep(total, 0.0, ManeuverType.ARRIVE, speedLimitKmh = 70),
+            ),
+            // Exact Valhalla /trace_attributes edge speed limits: 70 on sliproad (0..400m), 120 on A13 (400m..end)
+            speedLimits = listOf(
+                SpeedLimitSegment(0.0, 400.0, 70),
+                SpeedLimitSegment(400.0, total, 120),
+            ),
+        )
+
+        val onSliproad = stepper.initialState(route, startDistanceMeters = 100.0)
+        assertEquals(70, onSliproad.speedLimitKmh)
+        assertEquals(70.0, onSliproad.speedKmh, 1e-6)
+
+        // Advance 25s at 70 km/h (~486 m -> ~586 m along route, merged onto 120 km/h Autobahn)
+        val onAutobahn = stepper.advance(onSliproad, deltaSeconds = 25.0, speedMultiplier = 1.0)
+        assertEquals(120, onAutobahn.speedLimitKmh)
+        assertEquals(120.0, onAutobahn.speedKmh, 1e-6)
+    }
 }

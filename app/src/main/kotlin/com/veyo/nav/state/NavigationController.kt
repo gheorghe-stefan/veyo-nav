@@ -619,7 +619,8 @@ class NavigationController(
                 val needsHudSync = kotlin.math.abs(playback.distanceMeters - lastDemoCorridorDist) >= 25.0 ||
                     (nowMs - lastDemoUiSyncMs) >= 250L ||
                     activelyMovingDemo != curState.isDemoDriving ||
-                    playback.speedKmh.toInt() != curState.currentSpeedKmh
+                    playback.speedKmh.toInt() != curState.currentSpeedKmh ||
+                    playback.speedLimitKmh != curState.currentSpeedLimitKmh
                 if (!needsHudSync) return@collect
                 lastDemoUiSyncMs = nowMs
 
@@ -1257,7 +1258,11 @@ class NavigationController(
                     routeJurisdictionSummary = summary,
                     vehiclePosition = sampled?.location ?: saved.origin,
                     vehicleBearingDegrees = sampled?.bearingDegrees ?: 0.0,
-                    currentSpeedLimitKmh = sampled?.activeStep?.speedLimitKmh,
+                    currentSpeedLimitKmh = if (route != null && route.speedLimits.isNotEmpty()) {
+                        route.speedLimitAt(saved.demoProgressMeters)
+                    } else {
+                        sampled?.activeStep?.speedLimitKmh
+                    },
                     demoProgressMeters = saved.demoProgressMeters,
                     demoSpeedMultiplier = saved.demoSpeedMultiplier,
                     isLiveDrivingActive = route != null && saved.isLiveNavigationActive && !saved.isDemoDriving,

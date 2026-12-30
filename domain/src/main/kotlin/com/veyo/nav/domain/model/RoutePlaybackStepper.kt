@@ -28,12 +28,13 @@ class RoutePlaybackStepper(
         val total = RouteGeometry.polylineLengthMeters(route.geometry)
         val clamped = startDistanceMeters.coerceIn(0.0, total)
         val sampled = RouteGeometry.sampleAlongRoute(route, clamped)
-        val limit = sampled.activeStep?.speedLimitKmh
+        val limit = resolveSpeedLimit(route, clamped, sampled.activeStep)
+        val driveSpeedKmh = limit?.toDouble() ?: sampled.activeStep?.speedLimitKmh?.toDouble() ?: defaultSpeedKmh
         val isFinished = total > 0.0 && clamped >= total
         return RoutePlaybackState(
             route = route,
             distanceMeters = clamped,
-            speedKmh = if (isFinished) 0.0 else (limit?.toDouble() ?: defaultSpeedKmh),
+            speedKmh = if (isFinished) 0.0 else driveSpeedKmh,
             speedLimitKmh = limit,
             location = sampled.location,
             bearingDegrees = sampled.bearingDegrees,
@@ -57,20 +58,36 @@ class RoutePlaybackStepper(
 
         val total = RouteGeometry.polylineLengthMeters(state.route.geometry)
         val currentStep = RouteGeometry.activeStepAt(state.route, state.distanceMeters)
-        val segmentSpeedKmh = currentStep?.speedLimitKmh?.toDouble() ?: defaultSpeedKmh
+        val currentLimit = resolveSpeedLimit(state.route, state.distanceMeters, currentStep)
+        val segmentSpeedKmh = currentLimit?.toDouble()
+            ?: currentStep?.speedLimitKmh?.toDouble()
+            ?: defaultSpeedKmh
         val stepMeters = (segmentSpeedKmh / 3.6) * deltaSeconds * speedMultiplier
         val nextDistance = (state.distanceMeters + stepMeters).coerceAtMost(total)
         val finished = nextDistance >= total
         val sampled = RouteGeometry.sampleAlongRoute(state.route, nextDistance)
-        val nextLimit = sampled.activeStep?.speedLimitKmh
+        val nextLimit = resolveSpeedLimit(state.route, nextDistance, sampled.activeStep)
+        val nextDriveSpeedKmh = nextLimit?.toDouble()
+            ?: sampled.activeStep?.speedLimitKmh?.toDouble()
+            ?: defaultSpeedKmh
 
         return state.copy(
             distanceMeters = nextDistance,
-            speedKmh = if (finished) 0.0 else (nextLimit?.toDouble() ?: defaultSpeedKmh),
+            speedKmh = if (finished) 0.0 else nextDriveSpeedKmh,
             speedLimitKmh = nextLimit,
             location = sampled.location,
             bearingDegrees = sampled.bearingDegrees,
             isFinished = finished,
         )
+    }
+
+    private fun resolveSpeedLimit(
+        route: Route,
+        distanceMeters: Double,
+        fallbackStep: RouteStep?,
+    ): Int? = if (route.speedLimits.isNotEmpty()) {
+        route.speedLimitAt(distanceMeters)
+    } else {
+        fallbackStep?.speedLimitKmh
     }
 }
