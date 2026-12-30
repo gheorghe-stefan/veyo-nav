@@ -104,6 +104,9 @@ private const val BUILDINGS_3D_LAYER_ID = "veyo-buildings-3d-layer"
 private const val ALT_ROUTE_SOURCE_ID = "veyo-alt-route-source"
 private const val ALT_ROUTE_CASING_LAYER_ID = "veyo-alt-route-casing-layer"
 private const val ALT_ROUTE_LINE_LAYER_ID = "veyo-alt-route-line-layer"
+private const val ROUTE_DRIVEN_SOURCE_ID = "veyo-route-driven-source"
+private const val ROUTE_DRIVEN_CASING_LAYER_ID = "veyo-route-driven-casing-layer"
+private const val ROUTE_DRIVEN_LINE_LAYER_ID = "veyo-route-driven-line-layer"
 private const val ROUTE_SOURCE_ID = "veyo-route-source"
 private const val ROUTE_GLOW_LAYER_ID = "veyo-route-glow-layer"
 private const val ROUTE_CASING_LAYER_ID = "veyo-route-casing-layer"
@@ -300,6 +303,8 @@ fun MapLibreCanvas(
     val lastPrismSource = remember { arrayOf<PositionSource?>(null) }
     val lastPrismInTunnel = remember { booleanArrayOf(false) }
     val lastBorderCameraBearing = remember { doubleArrayOf(Double.NaN) }
+    val lastRouteSplitDist = remember { doubleArrayOf(-1_000.0) }
+    val latestActiveRoute by rememberUpdatedState(activeRoute)
     val isGestureActive = remember { booleanArrayOf(false) }
     val isShoveGestureActive = remember { booleanArrayOf(false) }
     val lastShoveEndMs = remember { longArrayOf(0L) }
@@ -311,6 +316,7 @@ fun MapLibreCanvas(
     var isGestureMoving by remember { mutableStateOf(false) }
     var styleLoadedVersion by remember { mutableIntStateOf(0) }
     var routeLodTier by remember { mutableStateOf(RouteLodTier.REGIONAL) }
+    val latestRouteLodTier by rememberUpdatedState(routeLodTier)
     // Adaptive Horizon Tile LOD & aggressive FPS guard (< 28 / < 20 fps)
     val horizonController = remember { HorizonLodController() }
     var horizonConfig by remember { mutableStateOf(HorizonRenderConfig()) }
@@ -386,6 +392,7 @@ fun MapLibreCanvas(
             lastPrismZoom[0] = currentZoom
             val initialLod = RouteGeometry.lodTierForZoom(currentZoom)
             routeLodTier = initialLod
+            val initialProgress = if (isActivelyNavigating) (motionFrameFlow?.value?.alongTrackMeters ?: 0.0) else 0.0
             updateRouteOverlays(
                 style = style,
                 activeRoute = activeRoute,
@@ -394,7 +401,9 @@ fun MapLibreCanvas(
                 detourProposal = detourProposal,
                 hasSelectedCorridorItem = selectedCorridorItem != null,
                 lodTier = initialLod,
+                drivenProgressMeters = initialProgress,
             )
+            lastRouteSplitDist[0] = initialProgress
             updateTrafficOverlay(style = style, trafficIncidents = trafficIncidents, activeRoute = activeRoute)
             updatePoisAndSavedOverlay(
                 style = style,
@@ -461,6 +470,7 @@ fun MapLibreCanvas(
     ) {
         val style = mapLibreMap?.style ?: return@LaunchedEffect
         if (!style.isFullyLoaded) return@LaunchedEffect
+        val currentProgress = if (isActivelyNavigating) (motionFrameFlow?.value?.alongTrackMeters ?: 0.0) else 0.0
         updateRouteOverlays(
             style = style,
             activeRoute = activeRoute,
@@ -469,7 +479,9 @@ fun MapLibreCanvas(
             detourProposal = detourProposal,
             hasSelectedCorridorItem = selectedCorridorItem != null,
             lodTier = routeLodTier,
+            drivenProgressMeters = currentProgress,
         )
+        lastRouteSplitDist[0] = currentProgress
         val camBearing = mapLibreMap?.cameraPosition?.bearing ?: vehicleBearingDegrees
         updateRouteBordersOverlay(
             style = style,
@@ -697,6 +709,19 @@ fun MapLibreCanvas(
                     lastPrismBearing[0] = frame.bearingDegrees
                     lastPrismSource[0] = frame.positionSource
                     lastPrismInTunnel[0] = frame.isInTunnel
+                }
+                val splitRoute = latestActiveRoute
+                if (isActivelyNavigating && splitRoute != null && splitRoute.geometry.size >= 2) {
+                    if (kotlin.math.abs(frame.alongTrackMeters - lastRouteSplitDist[0]) >= 8.0) {
+                        lastRouteSplitDist[0] = frame.alongTrackMeters
+                        updatePrimaryRouteProgressSplit(
+                            style = style,
+                            activeRoute = splitRoute,
+                            progressMeters = frame.alongTrackMeters,
+                            lodTier = latestRouteLodTier,
+                        )
+                        dispatchedFrame = true
+                    }
                 }
                 if (isActivelyNavigating && isCameraFollowing) {
                     val bDiff = if (lastBorderCameraBearing[0].isNaN()) {
@@ -1904,6 +1929,52 @@ private fun ensureOverlayLayers(style: Style, isNightTheme: Boolean) {
         )
     }
 
+    // Already-driven track behind the car: muted dark navy-cyan rendered BELOW the upcoming bright-blue route
+    // so overlapping loops / switchbacks / out-and-back stops always show the forward path clearly on top.
+    if (style.getSource(ROUTE_DRIVEN_SOURCE_ID) == null) {
+        style.addSource(GeoJsonSource(ROUTE_DRIVEN_SOURCE_ID))
+    }
+    if (style.getLayer(ROUTE_DRIVEN_CASING_LAYER_ID) == null) {
+        style.addLayer(
+            LineLayer(ROUTE_DRIVEN_CASING_LAYER_ID, ROUTE_DRIVEN_SOURCE_ID).withProperties(
+                PropertyFactory.lineColor(Color.parseColor("#082F49")),
+                PropertyFactory.lineOpacity(0.82f),
+                PropertyFactory.lineWidth(
+                    Expression.interpolate(
+                        Expression.exponential(1.4f),
+                        Expression.zoom(),
+                        Expression.stop(8, 9.5f),
+                        Expression.stop(13, 15f),
+                        Expression.stop(16, 20f),
+                        Expression.stop(18, 26f),
+                    ),
+                ),
+                PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
+                PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
+            ),
+        )
+    }
+    if (style.getLayer(ROUTE_DRIVEN_LINE_LAYER_ID) == null) {
+        style.addLayer(
+            LineLayer(ROUTE_DRIVEN_LINE_LAYER_ID, ROUTE_DRIVEN_SOURCE_ID).withProperties(
+                PropertyFactory.lineColor(Color.parseColor("#155E75")),
+                PropertyFactory.lineOpacity(0.90f),
+                PropertyFactory.lineWidth(
+                    Expression.interpolate(
+                        Expression.exponential(1.4f),
+                        Expression.zoom(),
+                        Expression.stop(8, 6.0f),
+                        Expression.stop(13, 9.8f),
+                        Expression.stop(16, 13.5f),
+                        Expression.stop(18, 18f),
+                    ),
+                ),
+                PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
+                PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
+            ),
+        )
+    }
+
     if (style.getSource(ROUTE_SOURCE_ID) == null) {
         style.addSource(GeoJsonSource(ROUTE_SOURCE_ID))
     }
@@ -2514,6 +2585,40 @@ private fun findMostDivergentPoint(
     return RouteGeometry.sampleAlongRoute(route, route.totalDistanceMeters * fallbackFraction).location
 }
 
+private fun updatePrimaryRouteProgressSplit(
+    style: Style,
+    activeRoute: Route?,
+    progressMeters: Double,
+    lodTier: RouteLodTier,
+) {
+    val drivenSource = style.getSourceAs<GeoJsonSource>(ROUTE_DRIVEN_SOURCE_ID)
+    val routeSource = style.getSourceAs<GeoJsonSource>(ROUTE_SOURCE_ID)
+    if (activeRoute == null || activeRoute.geometry.size < 2) {
+        drivenSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
+        routeSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
+        return
+    }
+    val (drivenPts, remainingPts) = RouteGeometry.splitPolylineAtDistance(
+        route = activeRoute,
+        splitDistanceMeters = progressMeters,
+        lodTier = lodTier,
+    )
+    if (drivenPts.size >= 2) {
+        drivenSource?.setGeoJson(
+            Feature.fromGeometry(LineString.fromLngLats(drivenPts.map { Point.fromLngLat(it.longitude, it.latitude) })),
+        )
+    } else {
+        drivenSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
+    }
+    if (remainingPts.size >= 2) {
+        routeSource?.setGeoJson(
+            Feature.fromGeometry(LineString.fromLngLats(remainingPts.map { Point.fromLngLat(it.longitude, it.latitude) })),
+        )
+    } else {
+        routeSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
+    }
+}
+
 private fun updateRouteOverlays(
     style: Style,
     activeRoute: Route?,
@@ -2522,6 +2627,7 @@ private fun updateRouteOverlays(
     detourProposal: DetourProposal? = null,
     hasSelectedCorridorItem: Boolean,
     lodTier: RouteLodTier,
+    drivenProgressMeters: Double = 0.0,
 ) {
     // 1. Alternative routes (during preview) OR proposed Detour route (vivid emerald green during navigation!)
     val altSource = style.getSourceAs<GeoJsonSource>(ALT_ROUTE_SOURCE_ID)
@@ -2598,14 +2704,16 @@ private fun updateRouteOverlays(
         routeLabelsSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
     }
 
-    // 2. Primary route (LOD-simplified for fast GPU rendering at overview/regional zooms)
-    val routeSource = style.getSourceAs<GeoJsonSource>(ROUTE_SOURCE_ID)
+    // 2. Primary route split into already-driven dark cyan (behind) + bright neon sky-blue (ahead)
     val tunnelSource = style.getSourceAs<GeoJsonSource>(ROUTE_TUNNEL_SOURCE_ID)
     val tunnel3dSource = style.getSourceAs<GeoJsonSource>(ROUTE_TUNNEL_3D_SOURCE_ID)
+    updatePrimaryRouteProgressSplit(
+        style = style,
+        activeRoute = activeRoute,
+        progressMeters = drivenProgressMeters,
+        lodTier = lodTier,
+    )
     if (activeRoute != null && activeRoute.geometry.size >= 2) {
-        val pts = RouteGeometry.geometryForLod(activeRoute, lodTier).map { Point.fromLngLat(it.longitude, it.latitude) }
-        routeSource?.setGeoJson(Feature.fromGeometry(LineString.fromLngLats(pts)))
-
         val tunnelLineFeatures = mutableListOf<Feature>()
         val tunnel3dFeatures = mutableListOf<Feature>()
         activeRoute.dynamicCorridorItems
@@ -2634,7 +2742,6 @@ private fun updateRouteOverlays(
         tunnelSource?.setGeoJson(FeatureCollection.fromFeatures(tunnelLineFeatures))
         tunnel3dSource?.setGeoJson(FeatureCollection.fromFeatures(tunnel3dFeatures))
     } else {
-        routeSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
         tunnelSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
         tunnel3dSource?.setGeoJson(FeatureCollection.fromFeatures(emptyArray()))
     }

@@ -604,6 +604,63 @@ object RouteGeometry {
     }
 
     /**
+     * Splits a [Route]'s LOD polyline at [splitDistanceMeters] into `(drivenBehind, remainingAhead)`
+     * in O(log N) lookup + single linear slice, preserving exact continuity at the interpolated
+     * split point (and scaling cleanly when Douglas-Peucker LOD shortens total length).
+     */
+    fun splitPolylineAtDistance(
+        route: Route,
+        splitDistanceMeters: Double,
+        lodTier: RouteLodTier,
+    ): Pair<List<GeoPoint>, List<GeoPoint>> {
+        val pts = geometryForLod(route, lodTier)
+        if (pts.size < 2) return emptyList<GeoPoint>() to pts
+        if (!splitDistanceMeters.isFinite() || splitDistanceMeters <= 1.0) {
+            return emptyList<GeoPoint>() to pts
+        }
+        val lodIndex = indexFor(pts)
+        val lodTotal = lodIndex.cumDistMeters[lodIndex.size - 1]
+        if (lodTotal <= 1.0) return emptyList<GeoPoint>() to pts
+
+        val fullTotal = if (pts === route.geometry) {
+            lodTotal
+        } else {
+            val fullIdx = indexFor(route.geometry)
+            fullIdx.cumDistMeters[fullIdx.size - 1].coerceAtLeast(1.0)
+        }
+        val scaledSplit = (splitDistanceMeters * (lodTotal / fullTotal)).coerceIn(0.0, lodTotal)
+        if (scaledSplit <= 1.0) return emptyList<GeoPoint>() to pts
+        if (scaledSplit >= lodTotal - 1.0) return pts to emptyList()
+
+        val cum = lodIndex.cumDistMeters
+        var lo = 0
+        var hi = lodIndex.size - 2
+        while (lo < hi) {
+            val mid = (lo + hi + 1) ushr 1
+            if (cum[mid] <= scaledSplit) lo = mid else hi = mid - 1
+        }
+        val segStart = cum[lo]
+        val segEnd = cum[lo + 1]
+        val segLen = (segEnd - segStart).coerceAtLeast(1e-6)
+        val frac = ((scaledSplit - segStart) / segLen).coerceIn(0.0, 1.0)
+        val splitPt = interpolate(pts[lo], pts[lo + 1], frac)
+
+        val driven = ArrayList<GeoPoint>(lo + 2)
+        for (i in 0..lo) driven += pts[i]
+        if (driven.last() != splitPt) driven += splitPt
+
+        val remaining = ArrayList<GeoPoint>(pts.size - lo)
+        remaining += splitPt
+        for (i in (lo + 1) until pts.size) {
+            val p = pts[i]
+            if (i == lo + 1 && p == splitPt) continue
+            remaining += p
+        }
+        return (if (driven.size >= 2) driven else emptyList()) to
+            (if (remaining.size >= 2) remaining else emptyList())
+    }
+
+    /**
      * Returns the visual center point of a [CorridorTimelineItem]: the midpoint along its stretch
      * when [CorridorTimelineItem.lengthMeters] > 0, or its pin location otherwise.
      */

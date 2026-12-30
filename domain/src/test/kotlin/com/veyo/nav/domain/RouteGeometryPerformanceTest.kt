@@ -81,4 +81,26 @@ class RouteGeometryPerformanceTest {
             assertEquals(route.geometry[i].longitude, decoded[i].longitude, 2e-6)
         }
     }
+
+    @Test
+    fun splitPolylineAtDistanceSeparatesDrivenBehindAndRemainingAheadCleanly() {
+        val route = buildLongEuropeanRoute(400)
+        val total = RouteGeometry.polylineLengthMeters(route.geometry)
+
+        val (drivenStart, remStart) = RouteGeometry.splitPolylineAtDistance(route, 0.0, RouteLodTier.STREET)
+        assertTrue(drivenStart.isEmpty())
+        assertEquals(route.geometry.size, remStart.size)
+
+        val (drivenMid, remMid) = RouteGeometry.splitPolylineAtDistance(route, total * 0.4, RouteLodTier.STREET)
+        assertTrue(drivenMid.size >= 2)
+        assertTrue(remMid.size >= 2)
+        assertEquals(route.geometry.first(), drivenMid.first())
+        assertEquals(route.geometry.last(), remMid.last())
+        assertEquals(drivenMid.last(), remMid.first())
+
+        val (drivenOverview, remOverview) = RouteGeometry.splitPolylineAtDistance(route, total * 0.6, RouteLodTier.OVERVIEW)
+        assertTrue(drivenOverview.size >= 2)
+        assertTrue(remOverview.size >= 2)
+        assertEquals(drivenOverview.last(), remOverview.first())
+    }
 }
