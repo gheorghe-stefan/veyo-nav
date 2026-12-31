@@ -226,4 +226,64 @@ class DriverLogbookTrackerTest {
         )
         assertEquals(0, res.logbook.aggregatedStats(VehicleType.CAMPER).maxSpeedKmh)
     }
+
+    @Test
+    fun `microstate badge and new canton or state announcements fire strictly once even across app restarts`() {
+        var t = 1_700_000_000_000L
+        // Seed prior driving history (> 1 km) so NEW_REGION announcements are active
+        val seeded = DriverLogbook.empty("VEYO-KAFUN").updateLocalBucket(VehicleType.CAR, t) {
+            it.copy(
+                guidedDistanceMeters = 5_000.0,
+                countryDistanceMeters = mapOf("CH" to 5_000.0),
+                subRegionDistanceMeters = mapOf("CH:SG" to 5_000.0),
+            )
+        }
+
+        // Session 1: Drive into Liechtenstein (LI) -> unlocks Microstate Collector ONCE
+        val tracker1 = DriverLogbookTracker(seeded)
+        fun fix(lat: Double, lon: Double, stepMs: Long = 2_000L): FusedPosition {
+            t += stepMs
+            return FusedPosition(
+                location = GeoPoint(lat, lon, 460.0),
+                speedMps = 20.0,
+                bearingDegrees = 90.0,
+                accuracyMeters = 5.0,
+                confidence = 0.95,
+                source = PositionSource.GNSS,
+                timestampEpochMs = t,
+            )
+        }
+
+        val liFirst = tracker1.onRealPosition(fix(47.140, 9.520), VehicleType.CAR, true, false)
+        assertEquals(1, liFirst.newlyUnlockedBadges.count { it.badgeId == BadgeId.MICROSTATE_COLLECTOR })
+
+        // Drive across Vorarlberg (AT-VBG) at realistic speed (~50 km/h) -> announces new region once
+        tracker1.onRealPosition(fix(47.2350, 9.5950, stepMs = 10_000L), VehicleType.CAR, true, false)
+        val atEnter = tracker1.onRealPosition(fix(47.2360, 9.5960, stepMs = 10_000L), VehicleType.CAR, true, false)
+        assertTrue(atEnter.moments.any { it.kind == LogbookMomentKind.NEW_REGION })
+
+        // Session 2 (simulated app restart loading persisted logbook!):
+        // Re-entering Liechtenstein & Vorarlberg must NOT re-tick Microstate Collector or NEW_REGION!
+        val tracker2 = DriverLogbookTracker(tracker1.logbook)
+        val liAgain = tracker2.onRealPosition(fix(47.141, 9.521, stepMs = 86_400_000L), VehicleType.CAR, true, false)
+        assertEquals(0, liAgain.newlyUnlockedBadges.size)
+        assertTrue(liAgain.moments.none { it.kind == LogbookMomentKind.REPEAT_BADGE })
+        assertTrue(liAgain.moments.none { it.kind == LogbookMomentKind.NEW_REGION })
+        assertEquals(1, tracker2.logbook.eventsForBadge(BadgeId.MICROSTATE_COLLECTOR).size)
+
+        // Drive again in Vorarlberg at realistic speed -> silently accumulates km, zero NEW_REGION pill
+        tracker2.onRealPosition(fix(47.2350, 9.5950, stepMs = 10_000L), VehicleType.CAR, true, false)
+        val atAgain = tracker2.onRealPosition(fix(47.2360, 9.5960, stepMs = 10_000L), VehicleType.CAR, true, false)
+        assertTrue(atAgain.moments.none { it.kind == LogbookMomentKind.NEW_REGION })
+        assertTrue(
+            (tracker2.logbook.aggregatedStats(VehicleType.CAR).subRegionDistanceMeters["AT:VBG"] ?: 0.0) >
+                (tracker1.logbook.aggregatedStats(VehicleType.CAR).subRegionDistanceMeters["AT:VBG"] ?: 0.0),
+        )
+
+        // Visiting a DIFFERENT microstate (Andorra) still awards Microstate Collector once for AD!
+        tracker2.onRealPosition(fix(42.5070, 1.5210, stepMs = 86_400_000L), VehicleType.CAR, true, false)
+        val adSecond = tracker2.onRealPosition(fix(42.5075, 1.5215, stepMs = 10_000L), VehicleType.CAR, true, false)
+        assertEquals(2, tracker2.logbook.eventsForBadge(BadgeId.MICROSTATE_COLLECTOR).size)
+        assertTrue(adSecond.moments.any { it.kind == LogbookMomentKind.REPEAT_BADGE && it.subtitle?.contains("AD") == true })
+    }
 }

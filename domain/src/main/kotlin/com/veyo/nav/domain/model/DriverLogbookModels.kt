@@ -122,7 +122,7 @@ object BadgeCatalog {
             id = BadgeId.MICROSTATE_COLLECTOR,
             title = "Microstate Collector",
             description = "Cross into a European microstate (LI, AD, SM, MC, or LU).",
-            ruleText = "Rule: Enter LI, AD, SM, MC, or LU (repeatable per state)",
+            ruleText = "Rule: Enter LI, AD, SM, MC, or LU (once per microstate)",
             category = BadgeCategory.EXPLORER,
             tier = BadgeTier.SILVER,
             repeatable = true,

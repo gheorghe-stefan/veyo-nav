@@ -4673,7 +4673,10 @@ class NavigationController(
             localHourOfDay = Calendar.getInstance().get(Calendar.HOUR_OF_DAY),
             activeRoundaboutStepId = roundaboutStepId,
         )
-        applyLogbookResult(tick, forcePersist = tick.newlyUnlockedBadges.isNotEmpty())
+        applyLogbookResult(
+            result = tick,
+            forcePersist = tick.newlyUnlockedBadges.isNotEmpty() || tick.moments.isNotEmpty(),
+        )
 
         // Detect crossing a Car Train or Ferry along the active corridor
         if (alongTrackMeters != null) {

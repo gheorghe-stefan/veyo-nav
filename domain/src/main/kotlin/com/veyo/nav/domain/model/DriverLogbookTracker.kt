@@ -44,7 +44,7 @@ data class LogbookTickResult(
 class DriverLogbookTracker(
     initialLogbook: DriverLogbook = DriverLogbook.empty(),
 ) {
-    var logbook: DriverLogbook = initialLogbook
+    var logbook: DriverLogbook = deduplicateMicrostateBadgeEvents(initialLogbook)
         private set
 
     // Last accepted GNSS fix for segment delta computation
@@ -95,11 +95,14 @@ class DriverLogbookTracker(
     // Cooldowns so repeatable badges don't spam on the same landmark
     private val passLastAwardedMs = mutableMapOf<String, Long>()
     private val crossingLastAwardedMs = mutableMapOf<String, Long>()
-    private val microstateLastAwardedMs = mutableMapOf<String, Long>()
     private val roundaboutStepAwardedIds = mutableSetOf<String>()
 
     fun replaceLogbook(updated: DriverLogbook) {
-        logbook = updated
+        logbook = deduplicateMicrostateBadgeEvents(updated)
+        lastElevationMomentMeters = maxOf(
+            lastElevationMomentMeters,
+            logbook.aggregatedStats(null).highestElevationMeters,
+        )
     }
 
     fun setShareCode(newCode: String, nowEpochMs: Long): DriverLogbook {
@@ -427,7 +430,11 @@ class DriverLogbookTracker(
                     if (resolved.isMicrostate) {
                         maybeAwardMicrostate(resolved, position.location, vehicleType, now, unlocked, moments)
                     }
-                    if (todayCountries.size >= 3 && borderHopperAwardedDayKey != dayKey) {
+                    val alreadyBorderHopperToday = borderHopperAwardedDayKey == dayKey ||
+                        logbook.badgeEvents.any {
+                            it.badgeId == BadgeId.BORDER_HOPPER && (it.timestampEpochMs / MILLIS_PER_DAY) == dayKey
+                        }
+                    if (todayCountries.size >= 3 && !alreadyBorderHopperToday) {
                         borderHopperAwardedDayKey = dayKey
                         val chain = todayCountries.joinToString(" → ")
                         recordBadgeEarn(
@@ -789,9 +796,16 @@ class DriverLogbookTracker(
         firstTimeOut: MutableList<BadgeUnlockEvent>,
         momentsOut: MutableList<LogbookMoment>,
     ): Boolean {
-        val last = microstateLastAwardedMs[resolved.countryCode] ?: 0L
-        if (last != 0L && (now - last) < MICROSTATE_COOLDOWN_MS) return false
-        microstateLastAwardedMs[resolved.countryCode] = now
+        // Each microstate (LI, AD, SM, MC, LU) is ticked strictly ONCE ever across app restarts;
+        // subsequent visits to the same microstate are silently counted in country stats/borders.
+        val codeToken = "(${resolved.countryCode.uppercase()})"
+        val alreadyCollected = logbook.badgeEvents.any { ev ->
+            ev.badgeId == BadgeId.MICROSTATE_COLLECTOR && (
+                ev.placeLabel.contains(codeToken, ignoreCase = true) ||
+                    ev.placeLabel.equals(resolved.countryName, ignoreCase = true)
+                )
+        }
+        if (alreadyCollected) return false
         return recordBadgeEarn(
             badgeId = BadgeId.MICROSTATE_COLLECTOR,
             nowEpochMs = now,
@@ -909,7 +923,26 @@ class DriverLogbookTracker(
         private const val ROUNDABOUT_COOLDOWN_MS = 10L * 60L * 1_000L
         private const val PASS_COOLDOWN_MS = 2L * 60L * 60L * 1_000L
         private const val CROSSING_COOLDOWN_MS = 30L * 60L * 1_000L
-        private const val MICROSTATE_COOLDOWN_MS = 12L * 60L * 60L * 1_000L
+
+        /**
+         * Collapses accidental duplicate `MICROSTATE_COLLECTOR` entries for the same microstate
+         * (e.g. multiple Liechtenstein earns from earlier builds), keeping the earliest earn per state.
+         */
+        internal fun deduplicateMicrostateBadgeEvents(logbook: DriverLogbook): DriverLogbook {
+            val microEvents = logbook.badgeEvents.filter { it.badgeId == BadgeId.MICROSTATE_COLLECTOR }
+            if (microEvents.size <= 1) return logbook
+            val earliestByState = LinkedHashMap<String, BadgeUnlockEvent>()
+            for (ev in microEvents.sortedBy { it.timestampEpochMs }) {
+                val key = ev.placeLabel.trim().lowercase()
+                earliestByState.putIfAbsent(key, ev)
+            }
+            if (earliestByState.size == microEvents.size) return logbook
+            val keepIds = earliestByState.values.map { it.id }.toSet()
+            val cleaned = logbook.badgeEvents.filter {
+                it.badgeId != BadgeId.MICROSTATE_COLLECTOR || it.id in keepIds
+            }
+            return logbook.copy(badgeEvents = cleaned)
+        }
 
         fun signedAngleDeltaDegrees(fromDeg: Double, toDeg: Double): Double {
             var diff = (toDeg - fromDeg) % 360.0
