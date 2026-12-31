@@ -64,10 +64,17 @@ class DriverLogbookTracker(
     // GPS-spike-resistant max speed confirmation (requires 3 consecutive fixes within 15 km/h)
     private val recentSpeedsKmh = ArrayDeque<Int>(3)
 
-    // Country hysteresis (prevents jitter when driving alongside a border river)
+    // Country & sub-region hysteresis (prevents jitter along borders & ensures checks run strictly on crossings)
     private var confirmedCountry: String? = null
     private var pendingCountry: String? = null
     private var pendingCountryStreak: Int = 0
+    private var confirmedSubRegion: String? = null
+    private var pendingSubRegion: String? = null
+    private var pendingSubRegionStreak: Int = 0
+    private val knownCountries = initialLogbook.aggregatedStats(null)
+        .countryDistanceMeters.filterValues { it > 0.0 }.keys.toMutableSet()
+    private val knownSubRegions = initialLogbook.aggregatedStats(null)
+        .subRegionDistanceMeters.filterValues { it > 0.0 }.keys.toMutableSet()
 
     // Calendar day country set for Border Hopper (3+ countries in 1 day)
     private var currentDayKey: Long = -1L
@@ -99,10 +106,10 @@ class DriverLogbookTracker(
 
     fun replaceLogbook(updated: DriverLogbook) {
         logbook = deduplicateMicrostateBadgeEvents(updated)
-        lastElevationMomentMeters = maxOf(
-            lastElevationMomentMeters,
-            logbook.aggregatedStats(null).highestElevationMeters,
-        )
+        val agg = logbook.aggregatedStats(null)
+        lastElevationMomentMeters = maxOf(lastElevationMomentMeters, agg.highestElevationMeters)
+        knownCountries += agg.countryDistanceMeters.filterValues { it > 0.0 }.keys
+        knownSubRegions += agg.subRegionDistanceMeters.filterValues { it > 0.0 }.keys
     }
 
     fun setShareCode(newCode: String, nowEpochMs: Long): DriverLogbook {
@@ -214,13 +221,6 @@ class DriverLogbookTracker(
                 lastAltitudeMeters = altM
             }
 
-            val globalBefore = logbook.aggregatedStats(null)
-            val hadPriorHistory = globalBefore.totalDistanceMeters > 1_000.0
-            val wasNewCountry = resolved != null && (globalBefore.countryDistanceMeters[resolved.countryCode] ?: 0.0) <= 0.0
-            val wasNewSubRegion = resolved?.subRegionKey?.let { key ->
-                (globalBefore.subRegionDistanceMeters[key] ?: 0.0) <= 0.0
-            } == true
-
             logbook = logbook.updateLocalBucket(vehicleType, now) { b ->
                 val nextGuided = if (isActivelyNavigating) b.guidedDistanceMeters + segmentDistM else b.guidedDistanceMeters
                 val nextFree = if (!isActivelyNavigating) b.freeDriveDistanceMeters + segmentDistM else b.freeDriveDistanceMeters
@@ -257,25 +257,6 @@ class DriverLogbookTracker(
                 )
             }
             dirty = true
-
-            if (hadPriorHistory && resolved != null) {
-                if (wasNewCountry) {
-                    moments += createMoment(
-                        kind = LogbookMomentKind.NEW_REGION,
-                        title = "New country: ${resolved.countryName}",
-                        subtitle = "Europe Heatmap +1",
-                        now = now,
-                    )
-                } else if (wasNewSubRegion && resolved.subRegionName != null) {
-                    val regionWord = if (resolved.countryCode == "CH") "canton" else "state"
-                    moments += createMoment(
-                        kind = LogbookMomentKind.NEW_REGION,
-                        title = "New $regionWord: ${resolved.subRegionName}",
-                        subtitle = "${resolved.countryCode} Heatmap +1",
-                        now = now,
-                    )
-                }
-            }
 
             val altInt = altM?.toInt() ?: 0
             if (altInt in 500..4_200 && lastElevationMomentMeters > 0 && (altInt - lastElevationMomentMeters) >= 100) {
@@ -381,22 +362,27 @@ class DriverLogbookTracker(
             if (earned) dirty = true
         }
 
-        // Border Crossing + Microstate + Border Hopper (2-fix hysteresis)
+        // Border Crossing + New Country/Microstate/Canton/State (strictly on confirmed boundary crossings!)
         if (resolved != null) {
             val country = resolved.countryCode
+            val subKey = resolved.subRegionKey
             val dayKey = now / MILLIS_PER_DAY
             if (dayKey != currentDayKey) {
                 currentDayKey = dayKey
                 todayCountries.clear()
             }
 
+            var crossedCountryBorder = false
+            var announcedNewCountryThisTick = false
+
             if (confirmedCountry == null) {
+                // Starting position: initialize silently without badge/region popup until a boundary is crossed
                 confirmedCountry = country
                 todayCountries += country
-                if (resolved.isMicrostate) {
-                    if (maybeAwardMicrostate(resolved, position.location, vehicleType, now, unlocked, moments)) {
-                        dirty = true
-                    }
+                knownCountries += country
+                if (subKey != null) {
+                    confirmedSubRegion = subKey
+                    knownSubRegions += subKey
                 }
             } else if (country != confirmedCountry) {
                 if (pendingCountry == country) {
@@ -410,6 +396,7 @@ class DriverLogbookTracker(
                     confirmedCountry = country
                     pendingCountry = null
                     pendingCountryStreak = 0
+                    crossedCountryBorder = true
                     val pairKey = if (fromCountry < country) "$fromCountry↔$country" else "$country↔$fromCountry"
                     logbook = logbook.updateLocalBucket(vehicleType, now) { b ->
                         val nextPairs = b.borderPairs + (pairKey to ((b.borderPairs[pairKey] ?: 0) + 1))
@@ -426,6 +413,16 @@ class DriverLogbookTracker(
                         subtitle = "$fromCountry → $country",
                         now = now,
                     )
+
+                    if (knownCountries.add(country)) {
+                        announcedNewCountryThisTick = true
+                        moments += createMoment(
+                            kind = LogbookMomentKind.NEW_REGION,
+                            title = "New country: ${resolved.countryName}",
+                            subtitle = "Europe Heatmap +1",
+                            now = now,
+                        )
+                    }
 
                     if (resolved.isMicrostate) {
                         maybeAwardMicrostate(resolved, position.location, vehicleType, now, unlocked, moments)
@@ -452,6 +449,59 @@ class DriverLogbookTracker(
             } else {
                 pendingCountry = null
                 pendingCountryStreak = 0
+            }
+
+            // Sub-region (canton / Bundesland) boundary crossing check with 2-fix hysteresis
+            if (subKey == null) {
+                if (crossedCountryBorder) {
+                    confirmedSubRegion = null
+                    pendingSubRegion = null
+                    pendingSubRegionStreak = 0
+                }
+            } else if (confirmedSubRegion == null) {
+                if (crossedCountryBorder) {
+                    confirmedSubRegion = subKey
+                    pendingSubRegion = null
+                    pendingSubRegionStreak = 0
+                    val isNewSub = knownSubRegions.add(subKey)
+                    if (isNewSub && !announcedNewCountryThisTick && resolved.subRegionName != null) {
+                        val regionWord = if (resolved.countryCode == "CH") "canton" else "state"
+                        moments += createMoment(
+                            kind = LogbookMomentKind.NEW_REGION,
+                            title = "New $regionWord: ${resolved.subRegionName}",
+                            subtitle = "${resolved.countryCode} Heatmap +1",
+                            now = now,
+                        )
+                    }
+                } else {
+                    confirmedSubRegion = subKey
+                    knownSubRegions += subKey
+                }
+            } else if (subKey != confirmedSubRegion) {
+                if (pendingSubRegion == subKey) {
+                    pendingSubRegionStreak++
+                } else {
+                    pendingSubRegion = subKey
+                    pendingSubRegionStreak = 1
+                }
+                if (pendingSubRegionStreak >= 2) {
+                    confirmedSubRegion = subKey
+                    pendingSubRegion = null
+                    pendingSubRegionStreak = 0
+                    val isNewSub = knownSubRegions.add(subKey)
+                    if (isNewSub && !announcedNewCountryThisTick && resolved.subRegionName != null) {
+                        val regionWord = if (resolved.countryCode == "CH") "canton" else "state"
+                        moments += createMoment(
+                            kind = LogbookMomentKind.NEW_REGION,
+                            title = "New $regionWord: ${resolved.subRegionName}",
+                            subtitle = "${resolved.countryCode} Heatmap +1",
+                            now = now,
+                        )
+                    }
+                }
+            } else {
+                pendingSubRegion = null
+                pendingSubRegionStreak = 0
             }
         }
 
